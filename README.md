@@ -35,7 +35,7 @@
 
 > [!WARNING]
 > **Not a Finished Product — Active Early Development Notice**
-> **Velox WM (`v0.6.0`)** is **under active development** (the project started just yesterday, on **2026-11-26**). Expect rapid changes, rough edges, and occasional bugs, glitches, or stutters.
+> **Velox WM (`v0.6.0`)** is **under active development** (the project started on **2026-11-26**). Expect rapid changes, rough edges, and occasional bugs, glitches, or stutters.
 > Please **report any bugs, visual glitches, memory spikes, XWayland issues, or frame stutters** in [GitHub Issues](../../issues) using the [Bug / Glitch / Stutter Report template](.github/ISSUE_TEMPLATE/bug_report.md) and attach `~/.local/state/velox-wm/velox.log`.
 
 ---
@@ -294,7 +294,7 @@ Licensed under the **GNU General Public License v3.0** — see the [LICENSE](LIC
 **Velox WM** to płynny, adaptacyjny kompozytor **Wayland** oraz zintegrowane środowisko pulpitu napisane w języku **Rust** (`smithay`), działające na dowolnym odświeżaniu monitora (**60Hz, 75Hz, 120Hz, 144Hz, 240Hz+** oraz **VRR**). Zamiast łączyć kilkanaście osobnych programów, łączy pasek, launcher, powiadomienia, ekran blokady i ustawienia w jednej spójnej całości przy bardzo niskim zużyciu pamięci **VRAM**.
 
 > ⚠️ **Wczesny etap rozwoju / Produkt nieukończony:**  
-> Projekt powstał **wczoraj (2026-11-26)** i znajduje się we wczesnej fazie rozwoju (`v0.6.0`). Mogą zdarzać się błędy, artefakty graficzne, przycięcia lub wycieki pamięci. Jeśli coś nie działa jak należy — **zgłoś błąd, glitch lub stutter w zakładce [Issues](../../issues)** i dołącz log `~/.local/state/velox-wm/velox.log`.
+> Projekt powstał **(2026-11-26)** i znajduje się we wczesnej fazie rozwoju (`v0.6.0`). Mogą zdarzać się błędy, artefakty graficzne, przycięcia lub wycieki pamięci. Jeśli coś nie działa jak należy — **zgłoś błąd, glitch lub stutter w zakładce [Issues](../../issues)** i dołącz log `~/.local/state/velox-wm/velox.log`.
 
 ### 📰 Aktualności
 - **2026-11-27** 🚀 **Publikacja i rozbudowa dokumentacji, sekcja Znanych Błędów, GPL-3.0 oraz polskie poprawki (`v0.6.0`)**: Dodano **Minimal View** dla zbyt małych okien, personalizację kafelków na pasku zadań, `wp_fractional_scale_manager_v1`, naprawę pozycji kursora przy skalowaniu w `velox-settings`, obsługę symboli `︱`/Nerd/Emoji, badge `>_` dla terminali (w tym Alacritty), poprawki powrotu z pełnego ekranu oraz wykrywanie wideo 24/60fps w Video Battery Saver.
