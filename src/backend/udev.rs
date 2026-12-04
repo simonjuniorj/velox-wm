@@ -48,12 +48,17 @@ use smithay::{
 };
 
 use crate::{
-    backend::{compose_output_elements, VeloxRenderElement},
+    backend::{
+        compose_output_elements,
+        post_process::OledPostProcessor,
+        VeloxRenderElement,
+    },
     config::{
         compute_effective_refresh_plan, pick_nearest_mode_hz, Config, DisplaySleepMode,
         OutputTelemetry, ResolutionModes, VrrMode,
     },
     cursor::CursorManager,
+    dynamic_display::IdleDimStage,
     handlers::input::{process_input_event, spawn_detached},
     state::{new_client_data, VeloxState},
     wallpaper::Wallpaper,
@@ -108,17 +113,22 @@ struct GpuState {
     output_manager: GbmDrmOutputManager,
     renderer: GlesRenderer,
     surfaces: HashMap<crtc::Handle, OutputSurface>,
+    post_processor: OledPostProcessor,
 }
 
 struct UdevApp {
     state: VeloxState,
     display: Display<VeloxState>,
     session: LibSeatSession,
+    session_paused: bool,
+    session_resume_until: Option<Instant>,
+    pending_hotplug_on_resume: bool,
     gpus: HashMap<DrmNode, GpuState>,
     cursor_mgr: CursorManager,
     start_time: Instant,
     clients: Vec<smithay::reexports::wayland_server::Client>,
     hotplug_recovery_until: Option<Instant>,
+    last_policy_reconcile: Instant,
 }
 
 crate::delegate_app_xwayland!(UdevApp);
@@ -180,21 +190,79 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
     let mut libinput_for_session = libinput_context;
     loop_handle.insert_source(notifier, move |event, _, app| match event {
         SessionEvent::PauseSession => {
+            tracing::info!("VT session paused (LightDM/VT switch); suspending libinput and pausing DRM");
+            app.session_paused = true;
+            app.session_resume_until = None;
+            app.state.last_input_at = Instant::now();
             libinput_for_session.suspend();
             for gpu in app.gpus.values_mut() {
                 gpu.output_manager.pause();
+                for surf in gpu.surfaces.values_mut() {
+                    surf.pending_vblank = false;
+                    surf.dpms_sleeping = false;
+                    let _ = surf.drm_output.with_compositor(|c| {
+                        let _ = c.frame_submitted();
+                    });
+                }
             }
         }
         SessionEvent::ActivateSession => {
+            tracing::info!("VT session activated; resuming libinput and resetting DRM compositors");
+            app.session_paused = false;
+            app.session_resume_until = Some(Instant::now() + Duration::from_secs(3));
+            app.state.screen_locked = false;
+            app.state.idle_dim_alpha = 0.0;
+            app.state.idle_dim_target = 0.0;
+            app.state.idle_highlight_cap = 1.0;
+            app.state.idle_highlight_cap_target = 1.0;
+            app.state.idle_shift_px = (0.0, 0.0);
+            app.state.idle_dim_stage = IdleDimStage::Active;
+            app.state.theater_dim_alpha = 0.0;
+            app.state.wake_from_user_input();
             let _ = libinput_for_session.resume();
-            for gpu in app.gpus.values_mut() {
-                let _ = gpu.output_manager.device_mut().activate(false);
+
+            let mut gpu_nodes = Vec::new();
+            for (&node, gpu) in &mut app.gpus {
+                gpu_nodes.push(node);
                 for surf in gpu.surfaces.values_mut() {
                     surf.pending_vblank = false;
+                    surf.dpms_sleeping = false;
+                    let _ = surf.drm_output.with_compositor(|c| {
+                        let _ = c.frame_submitted();
+                    });
+                }
+                if let Err(err) = gpu.output_manager.activate(true) {
+                    tracing::warn!(?err, ?node, "DrmOutputManager::activate(true) failed on VT resume; trying activate(false)");
+                    if let Err(err2) = gpu.output_manager.activate(false) {
+                        tracing::warn!(?err2, ?node, "DrmOutputManager::activate(false) also failed on VT resume");
+                    }
+                }
+                for surf in gpu.surfaces.values_mut() {
+                    let _ = surf.drm_output.with_compositor(|c| {
+                        let _ = c.frame_submitted();
+                        let _ = c.reset_state();
+                        c.reset_buffers();
+                        c.reset_buffer_ages();
+                    });
+                    surf.pending_vblank = false;
+                    surf.dpms_sleeping = false;
                     surf.needs_redraw = true;
+                    surf.wallpaper_dirty = true;
+                    surf.cursor_dirty = true;
+                    surf.next_frame_due = Instant::now();
+                    surf.next_client_frame_due = Instant::now();
                 }
             }
             app.state.needs_redraw = true;
+            app.state.display_config_dirty = true;
+            if std::mem::take(&mut app.pending_hotplug_on_resume) {
+                for node in &gpu_nodes {
+                    reconcile_drm_connectors(app, *node);
+                }
+            }
+            reconcile_display_policies(app);
+            render_ready_outputs(app);
+            let _ = app.display.flush_clients();
         }
     })?;
 
@@ -202,11 +270,15 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
         state,
         display,
         session,
+        session_paused: false,
+        session_resume_until: None,
+        pending_hotplug_on_resume: false,
         gpus: HashMap::new(),
         cursor_mgr: CursorManager::new(),
         start_time: Instant::now(),
         clients: Vec::new(),
         hotplug_recovery_until: None,
+        last_policy_reconcile: Instant::now() - Duration::from_secs(1),
     };
 
     let udev_backend = UdevBackend::new(&seat_name)?;
@@ -258,12 +330,21 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
                     .args(["--systemd", "DISPLAY"])
                     .spawn();
                 match X11Wm::start_wm(loop_for_xw.clone(), x11_socket, xw_client.clone()) {
-                    Ok(wm) => app.state.xwm = Some(wm),
+                    Ok(wm) => {
+                        app.state.xwm = Some(wm);
+                        app.state.apply_keyboard_config();
+                    }
                     Err(err) => tracing::warn!(?err, "Failed to start X11Wm"),
                 }
+                app.state.spawn_restored_windows();
             }
-            XWaylandEvent::Error => tracing::warn!("XWayland failed to start"),
+            XWaylandEvent::Error => {
+                tracing::warn!("XWayland failed to start");
+                app.state.spawn_restored_windows();
+            }
         });
+    } else {
+        app.state.spawn_restored_windows();
     }
 
     let loop_handle_udev = loop_handle.clone();
@@ -279,8 +360,13 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
         }
         UdevEvent::Changed { device_id } => {
             if let Ok(node) = DrmNode::from_dev_id(device_id) {
-                tracing::info!(?node, "DRM hotplug/change detected; reconciling monitors");
-                reconcile_drm_connectors(app, node);
+                if app.session_paused {
+                    app.pending_hotplug_on_resume = true;
+                    tracing::debug!(?node, "Deferring DRM hotplug reconciliation while session is paused");
+                } else {
+                    tracing::info!(?node, "DRM hotplug/change detected; reconciling monitors");
+                    reconcile_drm_connectors(app, node);
+                }
             }
         }
         UdevEvent::Removed { device_id } => {
@@ -307,24 +393,34 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
 
     // Periodic housekeeping timer: config hot-reload check, confirm countdown, & HPD/FreeSync monitor recovery.
     let mut last_cfg_mtime = Config::config_modified_nanos();
-    let timer = Timer::from_duration(Duration::from_millis(400));
+    let timer = Timer::from_duration(Duration::from_millis(150));
     loop_handle.insert_source(timer, move |_, _, app| {
+        if !app.state.restored_windows_spawned && app.start_time.elapsed() >= Duration::from_millis(1200) {
+            app.state.spawn_restored_windows();
+        }
         app.state.hot_reload_config_if_needed(&mut last_cfg_mtime);
         app.state.sync_display_confirm_timeout();
-        app.state.refresh_system_snapshot();
-        app.state
-            .send_hidden_window_keepalives(app.start_time.elapsed());
-        if let Some(until) = app.hotplug_recovery_until {
-            if Instant::now() <= until {
-                let gpu_nodes: Vec<DrmNode> = app.gpus.keys().copied().collect();
-                for node in gpu_nodes {
-                    reconcile_drm_connectors(app, node);
+        if app.session_paused {
+            // Keep inactivity timers paused while the seat belongs to LightDM / another VT
+            // so velox-wm never enters DPMS sleep or triggers auto-lock in the background.
+            app.state.last_input_at = Instant::now();
+        } else {
+            app.state.refresh_system_snapshot();
+            app.state.perform_periodic_memory_hygiene(false);
+            app.state
+                .send_hidden_window_keepalives(app.start_time.elapsed());
+            if let Some(until) = app.hotplug_recovery_until {
+                if Instant::now() <= until {
+                    let gpu_nodes: Vec<DrmNode> = app.gpus.keys().copied().collect();
+                    for node in gpu_nodes {
+                        reconcile_drm_connectors(app, node);
+                    }
+                } else {
+                    app.hotplug_recovery_until = None;
                 }
-            } else {
-                app.hotplug_recovery_until = None;
             }
         }
-        TimeoutAction::ToDuration(Duration::from_millis(400))
+        TimeoutAction::ToDuration(Duration::from_millis(150))
     })?;
 
     for cmd in app.state.config.autostart.clone() {
@@ -336,7 +432,6 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
             spawn_detached(&term);
         }
     }
-    app.state.spawn_restored_windows();
 
     reconcile_display_policies(&mut app);
     // Kick off initial render immediately so outputs show up on frame 1.
@@ -346,7 +441,11 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
 
     while !app.state.should_quit {
         let now = Instant::now();
-        let animating = app.state.animator.any_active() || app.state.ui.is_animating();
+        let animating = app.state.any_compositor_animating()
+        || app
+            .gpus
+            .values()
+            .any(|g| g.post_processor.is_animating_any(&app.state));
         let global_dirty = app.state.needs_redraw
             || app.state.cursor_dirty
             || app.state.wallpaper_dirty
@@ -387,14 +486,29 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
             });
         }
         crate::xwayland::flush_pending_x11_selections(&mut app.state, &loop_handle);
-        app.state.refresh_system_snapshot();
-        if app.state.cadence.expire_if_idle() {
-            app.state.display_config_dirty = true;
+        if app.session_paused {
+            app.state.last_input_at = Instant::now();
+        } else {
+            if app
+                .session_resume_until
+                .is_some_and(|dl| Instant::now() > dl)
+            {
+                app.session_resume_until = None;
+            }
+            app.state.refresh_system_snapshot();
+            if app.state.cadence.expire_if_idle() {
+                app.state.display_config_dirty = true;
+            }
+            if app.state.display_config_dirty
+                || app.last_policy_reconcile.elapsed() >= Duration::from_millis(100)
+            {
+                reconcile_display_policies(&mut app);
+                app.last_policy_reconcile = Instant::now();
+            }
+            flush_due_client_frames(&mut app);
+            let _ = app.display.flush_clients();
+            render_ready_outputs(&mut app);
         }
-        reconcile_display_policies(&mut app);
-        flush_due_client_frames(&mut app);
-        let _ = app.display.flush_clients();
-        render_ready_outputs(&mut app);
         app.display.flush_clients()?;
     }
 
@@ -485,6 +599,14 @@ fn add_gpu(
 
     loop_handle.insert_source(drm_notifier, move |event, _, app| match event {
         DrmEvent::VBlank(crtc) => {
+            if app.session_paused {
+                if let Some(gpu) = app.gpus.get_mut(&node) {
+                    if let Some(surf) = gpu.surfaces.get_mut(&crtc) {
+                        surf.pending_vblank = false;
+                    }
+                }
+                return;
+            }
             let elapsed = app.start_time.elapsed();
             let now = Instant::now();
             let content_active = is_content_active(&app.state);
@@ -523,11 +645,22 @@ fn add_gpu(
             }
         }
         DrmEvent::Error(err) => {
-            tracing::warn!(?err, "DRM device error — recovering VBlank and connector state");
+            if app.session_paused {
+                return;
+            }
+            tracing::warn!(?err, "DRM device error — reactivating and resetting DRM compositor state");
             if let Some(gpu) = app.gpus.get_mut(&node) {
+                let _ = gpu.output_manager.activate(true);
                 for surf in gpu.surfaces.values_mut() {
                     surf.pending_vblank = false;
+                    let _ = surf.drm_output.with_compositor(|c| {
+                        let _ = c.frame_submitted();
+                        let _ = c.reset_state();
+                        c.reset_buffers();
+                        c.reset_buffer_ages();
+                    });
                     surf.needs_redraw = true;
+                    surf.next_frame_due = Instant::now();
                 }
             }
             app.hotplug_recovery_until = Some(Instant::now() + Duration::from_secs(6));
@@ -541,6 +674,7 @@ fn add_gpu(
             output_manager,
             renderer,
             surfaces: HashMap::new(),
+            post_processor: OledPostProcessor::default(),
         },
     );
 
@@ -987,9 +1121,8 @@ fn send_surface_frame_callbacks(state: &VeloxState, output: &Output, elapsed: Du
 const ACTIVE_CONTENT_WINDOW_SECS: f32 = 2.5;
 
 fn is_content_active(state: &VeloxState) -> bool {
-    if state.animator.any_active()
-        || state.ui.is_animating()
-        || state.pointer.is_grabbed()
+    if state.any_compositor_animating()
+        || state.is_pointer_grabbed()
         || state.last_input_at.elapsed().as_secs_f32() < 1.2
     {
         return true;
@@ -1038,8 +1171,12 @@ fn reconcile_display_policies(app: &mut UdevApp) {
         app.state.promote_primary_output(&primary_name);
     }
 
-    let animating = app.state.animator.any_active() || app.state.ui.is_animating();
-    let dragging = app.state.pointer.is_grabbed() || app.state.pointer_button_down;
+    let animating = app.state.any_compositor_animating()
+        || app
+            .gpus
+            .values()
+            .any(|g| g.post_processor.is_animating_any(&app.state));
+    let dragging = app.state.is_pointer_grabbed() || app.state.pointer_button_down;
     let idle_secs = app.state.last_input_at.elapsed().as_secs_f32();
     let video_fps = app.state.cadence.detected_video_fps;
     let visible_content_active =
@@ -1256,12 +1393,55 @@ fn reconcile_display_policies(app: &mut UdevApp) {
         app.state.sync_fractional_scales();
     }
 
+    let live_out_names: Vec<String> = app.state.outputs.iter().map(|o| o.name()).collect();
+    let mut agg_report = None;
+    for gpu in app.gpus.values_mut() {
+        gpu.post_processor.retain_outputs(&live_out_names);
+        if agg_report.is_none() {
+            agg_report = gpu.post_processor.aggregate_report(&app.state);
+        }
+    }
+    if let Some(rep) = agg_report {
+        app.state.apply_dynamic_report(
+            rep.apl_pct,
+            rep.gain_pct,
+            rep.power_saved_pct,
+            rep.hw_backlight_pct,
+        );
+    }
+    let dyn_active = app.state.config.dynamic_brightness_mode.is_active();
+    let dyn_mode_lbl = app.state.config.dynamic_brightness_mode.label().to_string();
+    let stage_lbl = app.state.idle_dim_stage.label().to_string();
+    let cur_apl = app.state.live_dyn_apl_pct;
+    let cur_gain = app.state.live_dyn_gain_pct;
+    let cur_saved = app.state.live_dyn_power_saved_pct;
+    let cur_bl = if app.state.config.dynamic_power_backlight_sync && app.state.sys_snap.brightness_supported {
+        app.state.live_dyn_hw_backlight_pct
+    } else {
+        app.state.sys_snap.brightness_pct
+    };
+    let dyn_tele_changed = app.state.display_telemetry.dynamic_brightness_active != dyn_active
+        || app.state.display_telemetry.dynamic_brightness_mode_label != dyn_mode_lbl
+        || app.state.display_telemetry.idle_dim_stage_label != stage_lbl
+        || app.state.display_telemetry.dynamic_scene_apl_pct.abs_diff(cur_apl) >= 2
+        || app.state.display_telemetry.dynamic_gain_pct.abs_diff(cur_gain) >= 2
+        || app.state.display_telemetry.dynamic_power_saved_pct.abs_diff(cur_saved) >= 2
+        || app.state.display_telemetry.effective_backlight_pct.abs_diff(cur_bl) >= 2;
+
     if force_sync
         || app.state.display_telemetry.outputs != telemetry_outputs
         || app.state.display_telemetry.detected_video_fps != video_fps
+        || dyn_tele_changed
     {
         app.state.display_telemetry.outputs = telemetry_outputs;
         app.state.display_telemetry.detected_video_fps = video_fps;
+        app.state.display_telemetry.dynamic_brightness_active = dyn_active;
+        app.state.display_telemetry.dynamic_brightness_mode_label = dyn_mode_lbl;
+        app.state.display_telemetry.dynamic_scene_apl_pct = cur_apl;
+        app.state.display_telemetry.dynamic_gain_pct = cur_gain;
+        app.state.display_telemetry.dynamic_power_saved_pct = cur_saved;
+        app.state.display_telemetry.effective_backlight_pct = cur_bl;
+        app.state.display_telemetry.idle_dim_stage_label = stage_lbl;
         app.state.display_telemetry.save();
         app.state.ui.display_telemetry = app.state.display_telemetry.clone();
         app.state.needs_redraw = true;
@@ -1340,10 +1520,11 @@ fn apply_crtc_mode_switch(
         prev_size != next_mode.size()
     };
 
+    let clear = app.state.config.background_color;
     let Some(gpu) = app.gpus.get_mut(&node) else {
         return;
     };
-    let elements = compose_output_elements(
+    let raw_elements = compose_output_elements(
         &mut app.state,
         &mut gpu.renderer,
         &output,
@@ -1351,6 +1532,15 @@ fn apply_crtc_mode_switch(
         wallpaper.as_ref(),
         Some(&app.cursor_mgr),
         0.008,
+    );
+    let elements = gpu.post_processor.process_elements(
+        &mut app.state,
+        &mut gpu.renderer,
+        &output,
+        size,
+        clear,
+        0.008,
+        raw_elements,
     );
     let mut drm_elems = DrmOutputRenderElements::new();
     drm_elems.add_output(&crtc, color, elements);
@@ -1394,7 +1584,14 @@ fn apply_crtc_mode_switch(
 }
 
 fn render_ready_outputs(app: &mut UdevApp) {
-    let animating = app.state.animator.any_active() || app.state.ui.is_animating();
+    if app.session_paused {
+        return;
+    }
+    let animating = app.state.any_compositor_animating()
+        || app
+            .gpus
+            .values()
+            .any(|g| g.post_processor.is_animating_any(&app.state));
     let global_redraw = std::mem::take(&mut app.state.needs_redraw) || animating;
     let global_wp = std::mem::take(&mut app.state.wallpaper_dirty);
     let global_cursor = std::mem::take(&mut app.state.cursor_dirty);
@@ -1467,10 +1664,17 @@ fn render_crtc(app: &mut UdevApp, node: DrmNode, crtc: crtc::Handle) {
         None
     };
 
+    let resuming = app.session_resume_until.is_some();
     let Some(gpu) = app.gpus.get_mut(&node) else {
         return;
     };
-    let Some(surf) = gpu.surfaces.get_mut(&crtc) else {
+    let GpuState {
+        renderer,
+        surfaces,
+        post_processor,
+        ..
+    } = gpu;
+    let Some(surf) = surfaces.get_mut(&crtc) else {
         return;
     };
 
@@ -1482,7 +1686,7 @@ fn render_crtc(app: &mut UdevApp, node: DrmNode, crtc: crtc::Handle) {
 
     if surf.wallpaper_dirty || surf.wallpaper.as_ref().is_some_and(|w| !w.matches_size(size)) {
         surf.wallpaper = Wallpaper::load_or_generate(
-            &mut gpu.renderer,
+            renderer,
             &app.state.config.wallpaper_preset,
             wp_path.as_deref(),
             size,
@@ -1525,45 +1729,56 @@ fn render_crtc(app: &mut UdevApp, node: DrmNode, crtc: crtc::Handle) {
         surf.pacing_hz
     };
 
-    let elements = compose_output_elements(
+    let raw_elements = compose_output_elements(
         &mut app.state,
-        &mut gpu.renderer,
+        renderer,
         &surf.output,
         size,
         surf.wallpaper.as_ref(),
         Some(&app.cursor_mgr),
         dt,
     );
+    let elements = post_processor.process_elements(
+        &mut app.state,
+        renderer,
+        &surf.output,
+        size,
+        clear,
+        dt,
+        raw_elements,
+    );
 
-    let mut frame_flags =
+    let frame_flags =
         FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
-    if surf.vrr_active && cursor_only {
-        frame_flags |= FrameFlags::SKIP_CURSOR_ONLY_UPDATES;
-    }
+    // Note: never set SKIP_CURSOR_ONLY_UPDATES even when VRR is active; skipping cursor
+    // flips freezes pointer movement on stationary screens.
 
     let mut queued_vblank = false;
     let mut output_for_empty_frame: Option<Output> = None;
+    let mut recover_drm = false;
     match surf
         .drm_output
-        .render_frame(&mut gpu.renderer, &elements, color, frame_flags)
+        .render_frame(renderer, &elements, color, frame_flags)
     {
         Ok(res) => {
             if res.needs_sync() {
                 if let PrimaryPlaneElement::Swapchain(ref elem) = res.primary_element {
                     // Schedule non-blocking GPU fence wait (EGL_KHR_wait_sync) cleanly without stalling CPU/libinput.
-                    let _ = gpu.renderer.wait(&elem.sync);
+                    let _ = renderer.wait(&elem.sync);
                 }
             }
             let is_empty = res.is_empty;
             drop(res);
             if !is_empty {
-                if surf.drm_output.queue_frame(()).is_ok() {
-                    surf.pending_vblank = true;
-                    queued_vblank = true;
-                } else {
-                    surf.next_frame_due = now + Duration::from_millis(2);
-                    surf.needs_redraw = true;
-                    surf.pending_client_frame = true;
+                match surf.drm_output.queue_frame(()) {
+                    Ok(()) => {
+                        surf.pending_vblank = true;
+                        queued_vblank = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, output = %surf.name, "queue_frame failed — resetting DRM state for recovery");
+                        recover_drm = true;
+                    }
                 }
             } else if now >= surf.next_client_frame_due {
                 surf.pending_client_frame = false;
@@ -1576,8 +1791,29 @@ fn render_crtc(app: &mut UdevApp, node: DrmNode, crtc: crtc::Handle) {
             }
         }
         Err(err) => {
-            tracing::debug!(?err, "render_frame skipped");
-            surf.next_frame_due = now + Duration::from_millis(2);
+            tracing::warn!(?err, output = %surf.name, "render_frame failed — scheduling DRM reactivation and reset");
+            recover_drm = true;
+        }
+    }
+
+    if recover_drm {
+        if resuming || !gpu.output_manager.device().is_active() {
+            let _ = gpu.output_manager.activate(true);
+        }
+        if let Some(surf) = gpu.surfaces.get_mut(&crtc) {
+            surf.pending_vblank = false;
+            let _ = surf.drm_output.with_compositor(|c| {
+                let _ = c.frame_submitted();
+                let _ = c.reset_state();
+                c.reset_buffers();
+                c.reset_buffer_ages();
+            });
+            surf.next_frame_due = now + Duration::from_millis(8);
+            if cursor_only {
+                surf.cursor_dirty = true;
+            } else {
+                surf.needs_redraw = true;
+            }
             surf.pending_client_frame = true;
         }
     }

@@ -11,7 +11,7 @@ use smithay::{
     },
     utils::{Rectangle, Serial},
     wayland::shell::xdg::{
-        PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+        PopupSurface, PositionerState, ShellClient, ToplevelSurface, XdgShellHandler, XdgShellState,
     },
 };
 
@@ -25,6 +25,10 @@ impl XdgShellHandler for VeloxState {
         &mut self.xdg_shell_state
     }
 
+    fn client_pong(&mut self, client: ShellClient) {
+        self.record_window_pong_for_client(&client);
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface.clone());
         VeloxState::window_meta_mut(&window).taskbar_order = self.alloc_window_seq();
@@ -36,8 +40,13 @@ impl XdgShellHandler for VeloxState {
             .map_element(window.clone(), (usable.loc.x + offset, usable.loc.y + offset), true);
 
         if !self.try_apply_window_restore(&window, false) {
+            let target_out = self.output_for_window(&window);
+            self.promote_full_sized_windows_for_multitasking(target_out);
+            self.smart_place_new_window(&window);
             self.relayout_active_workspace();
-            if !self.has_pending_focused_restore_missing() {
+            if !self.has_pending_focused_restore_missing()
+                && !self.should_block_background_focus_steal(&window)
+            {
                 self.focus_window(Some(window));
             }
         }
@@ -75,8 +84,8 @@ impl XdgShellHandler for VeloxState {
             .element_location(&window)
             .unwrap_or_default();
         let usable = self.usable_rect_for_window(&window);
-        let grab = MoveSurfaceGrab::start(start_data, window, initial_window_location, usable);
-        pointer.set_grab(self, grab, serial, Focus::Clear);
+        let grab = MoveSurfaceGrab::start(self, start_data, window, initial_window_location, usable);
+        self.pointer_set_grab(grab, serial, Focus::Clear);
     }
 
     fn resize_request(
@@ -101,13 +110,6 @@ impl XdgShellHandler for VeloxState {
         else {
             return;
         };
-        {
-            let mut meta = VeloxState::window_meta_mut(&window);
-            meta.floating = true;
-            meta.maximized = false;
-            meta.snapped = None;
-        }
-        let _ = surface.with_pending_state(|s| s.states.unset(xdg_toplevel::State::Maximized));
         let initial_loc = self
             .active_space()
             .element_location(&window)
@@ -116,12 +118,13 @@ impl XdgShellHandler for VeloxState {
         let initial_rect = Rectangle::new(initial_loc, initial_size);
 
         let grab = ResizeSurfaceGrab::start(
+            self,
             start_data,
             window,
             ResizeEdge::from(edges),
             initial_rect,
         );
-        pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.pointer_set_grab(grab, serial, Focus::Clear);
     }
 
     fn grab(&mut self, surface: PopupSurface, _seat: wl_seat::WlSeat, serial: Serial) {
@@ -132,8 +135,7 @@ impl XdgShellHandler for VeloxState {
         let seat = self.seat.clone();
         if let Ok(grab) = self.popups.grab_popup(root.into(), popup, &seat, serial) {
             let kbd = self.keyboard.clone();
-            let ptr = self.pointer.clone();
-            ptr.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+            self.pointer_set_grab(PopupPointerGrab::new(&grab), serial, Focus::Keep);
             if let Some(focus) = grab.current_grab() {
                 kbd.set_focus(self, Some(focus), serial);
                 kbd.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
@@ -220,7 +222,6 @@ fn unconstrain_popup(state: &VeloxState, popup: &PopupSurface, positioner: Posit
 /// Starts a compositor-initiated move grab (e.g. Super/Alt + Left Click).
 pub fn start_move_grab(state: &mut VeloxState, window: Window, serial: Serial, button: u32) {
     state.prepare_move_grab(&window, state.pointer_location);
-    let pointer = state.pointer.clone();
     let initial_window_location = state
         .active_space()
         .element_location(&window)
@@ -231,24 +232,12 @@ pub fn start_move_grab(state: &mut VeloxState, window: Window, serial: Serial, b
         location: state.pointer_location,
     };
     let usable = state.usable_rect_for_window(&window);
-    let grab = MoveSurfaceGrab::start(start_data, window, initial_window_location, usable);
-    pointer.set_grab(state, grab, serial, Focus::Clear);
+    let grab = MoveSurfaceGrab::start(state, start_data, window, initial_window_location, usable);
+    state.pointer_set_grab(grab, serial, Focus::Clear);
 }
 
 /// Starts a compositor-initiated resize grab (e.g. Super/Alt + Right Click).
 pub fn start_resize_grab(state: &mut VeloxState, window: Window, serial: Serial, button: u32) {
-    {
-        let mut meta = VeloxState::window_meta_mut(&window);
-        meta.floating = true;
-        meta.maximized = false;
-        meta.snapped = None;
-    }
-    if let Some(tl) = window.toplevel() {
-        tl.with_pending_state(|s| {
-            s.states.unset(xdg_toplevel::State::Maximized);
-        });
-    }
-    let pointer = state.pointer.clone();
     let initial_loc = state
         .active_space()
         .element_location(&window)
@@ -261,8 +250,8 @@ pub fn start_resize_grab(state: &mut VeloxState, window: Window, serial: Serial,
         location: state.pointer_location,
     };
     let edges = nearest_resize_edges(state.pointer_location, initial_rect);
-    let grab = ResizeSurfaceGrab::start(start_data, window, edges, initial_rect);
-    pointer.set_grab(state, grab, serial, Focus::Clear);
+    let grab = ResizeSurfaceGrab::start(state, start_data, window, edges, initial_rect);
+    state.pointer_set_grab(grab, serial, Focus::Clear);
 }
 
 delegate_xdg_shell!(VeloxState);

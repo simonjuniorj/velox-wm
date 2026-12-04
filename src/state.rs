@@ -22,7 +22,7 @@ use smithay::{
     delegate_relative_pointer, delegate_viewporter,
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{
-        keyboard::{KeyboardHandle, KeyboardTarget, KeysymHandle, ModifiersState},
+        keyboard::{KeyboardHandle, KeyboardTarget, KeysymHandle, ModifiersState, XkbConfig},
         pointer::{
             AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
             GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
@@ -78,19 +78,20 @@ use smithay::{
         viewporter::ViewporterState,
         xwayland_shell::XWaylandShellState,
     },
-    xwayland::{X11Surface, X11Wm},
+    xwayland::{xwm::WmWindowType, X11Surface, X11Wm},
 };
 
 use crate::{
     animation::WindowAnimator,
     apps::{
-        executable_exists, is_terminal_emulator_id, scan_desktop_apps, AppCategory,
-        AppLibraryStore, AppOverrideEntry, DesktopApp,
+        desktop_dirs_signature, diff_new_app_ids, executable_exists, is_terminal_emulator_id,
+        scan_desktop_apps, AppCategory, AppLibraryStore, AppOverrideEntry, DesktopApp,
     },
     config::{
-        Config, DisplayTelemetry, LayoutMode, PanelPosition, ShelfStyle, WALLPAPER_PRESETS,
+        Config, DisplayTelemetry, LayoutMode, MultiMonitorTaskbarMode, PanelPosition, ShelfStyle,
+        TaskbarAppTileStyle, WALLPAPER_PRESETS, WindowTelemetrySummary, WorkspaceTelemetry,
     },
-    grabs::{rect_for_snap_zone, SnapZone},
+    grabs::{complementary_rect_for_snap, rect_for_snap_zone, rect_for_snap_zone_with_min, SnapZone},
     handlers::input::spawn_detached,
     mem_cache::trim_process_heaps,
     notifications::{
@@ -98,7 +99,8 @@ use crate::{
         NotificationUrgency, SuggestedActionKind,
     },
     shell_ui::{
-        ActivePopup, GlobalWindowInfo, ShellUi, SliderTarget, TaskWindowInfo, UiAction,
+        ActivePopup, GlobalWindowInfo, PanelSpanRole, ShellUi, SliderTarget, TaskWindowInfo,
+        UiAction,
     },
     system_ctrl::{collect_process_tree, SysCommand, SystemController, SystemSnapshot},
     updates::{
@@ -195,6 +197,7 @@ impl KeyboardTarget<VeloxState> for FocusTarget {
 
 impl PointerTarget<VeloxState> for FocusTarget {
     fn enter(&self, seat: &Seat<VeloxState>, data: &mut VeloxState, event: &MotionEvent) {
+        data.last_pointer_focus_wl = self.wl_surface().map(Cow::into_owned);
         match self {
             Self::Wayland(s) => PointerTarget::enter(s, seat, data, event),
             Self::X11(x) => PointerTarget::enter(x, seat, data, event),
@@ -293,6 +296,7 @@ impl PointerTarget<VeloxState> for FocusTarget {
     }
 
     fn leave(&self, seat: &Seat<VeloxState>, data: &mut VeloxState, serial: Serial, time: u32) {
+        data.last_pointer_focus_wl = None;
         match self {
             Self::Wayland(s) => PointerTarget::leave(s, seat, data, serial, time),
             Self::X11(x) => PointerTarget::leave(x, seat, data, serial, time),
@@ -314,7 +318,10 @@ pub struct WindowMeta {
     pub last_configured_rect: Option<Rectangle<i32, Logical>>,
     pub order_hint: Option<usize>,
     pub taskbar_order: u64,
+    pub taskbar_manual_order: Option<usize>,
     pub is_game: Option<bool>,
+    pub game_probe_sig: String,
+    pub multitask_checked: bool,
     pub restore_fallback_checks: u8,
     pub restore_clamp_commits: u8,
     pub minimal_view: bool,
@@ -331,10 +338,21 @@ pub struct WindowMeta {
     pub dim_size: Size<i32, Logical>,
     pub dim_color: [f32; 4],
     pub last_bg_frame_at: Instant,
+    pub last_alive_at: Instant,
+    pub ping_sent_at: Option<Instant>,
+    pub last_input_at: Option<Instant>,
+    pub last_commit_at: Instant,
+    pub last_video_commit_at: Option<Instant>,
+    pub detected_video_fps: u32,
+    pub freeze_snoozed_until: Option<Instant>,
+    pub frozen_input_since: Option<Instant>,
+    pub unresponsive_since: Option<Instant>,
+    pub close_requested_at: Option<Instant>,
 }
 
 impl Default for WindowMeta {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             floating: false,
             always_on_top: false,
@@ -348,7 +366,10 @@ impl Default for WindowMeta {
             last_configured_rect: None,
             order_hint: None,
             taskbar_order: 0,
+            taskbar_manual_order: None,
             is_game: None,
+            game_probe_sig: String::new(),
+            multitask_checked: false,
             restore_fallback_checks: 0,
             restore_clamp_commits: 0,
             minimal_view: false,
@@ -364,7 +385,17 @@ impl Default for WindowMeta {
             dim_buf: SolidColorBuffer::default(),
             dim_size: (0, 0).into(),
             dim_color: [0.0, 0.0, 0.0, 0.0],
-            last_bg_frame_at: Instant::now(),
+            last_bg_frame_at: now,
+            last_alive_at: now,
+            ping_sent_at: None,
+            last_input_at: None,
+            last_commit_at: now,
+            last_video_commit_at: None,
+            detected_video_fps: 0,
+            freeze_snoozed_until: None,
+            frozen_input_since: None,
+            unresponsive_since: None,
+            close_requested_at: None,
         }
     }
 }
@@ -414,13 +445,13 @@ pub struct CommitCadenceTracker {
 impl CommitCadenceTracker {
     pub fn classify_dt_ms(ema_dt_ms: f32) -> u32 {
         match ema_dt_ms {
-            d if (37.5..=46.0).contains(&d) => {
+            d if (37.5..=46.5).contains(&d) => {
                 if d < 40.9 { 25 } else { 24 }
             }
             d if (28.5..37.5).contains(&d) => 30,
             d if (19.6..=23.5).contains(&d) => 50,
             // Include 13.5..=19.6ms so 60fps video quantized to 144Hz vsync (2 ticks = 13.89ms,
-            // avg 16.67ms) is reliably detected instead of falling into a dead zone.
+            // avg 16.67ms) is cleanly detected without false-triggering on 72-144Hz UI animations.
             d if (13.5..19.6).contains(&d) => 60,
             _ => 0,
         }
@@ -442,7 +473,7 @@ impl CommitCadenceTracker {
             }
             return;
         }
-        if animating || area < 240 * 140 {
+        if animating || area < 320 * 180 {
             return;
         }
 
@@ -460,22 +491,22 @@ impl CommitCadenceTracker {
             let slot = &mut self.slots[pos];
             slot.last_commit_at = now;
             slot.area = area;
-            if (13.5..=66.0).contains(&dt_ms) {
+            if (13.0..=55.0).contains(&dt_ms) {
                 if slot.steady_count == 0 {
                     slot.ema_dt_ms = dt_ms;
                     slot.steady_count = 1;
                 } else {
                     slot.ema_dt_ms = slot.ema_dt_ms * 0.80 + dt_ms * 0.20;
-                    if (dt_ms - slot.ema_dt_ms).abs() <= 11.0 {
+                    if (dt_ms - slot.ema_dt_ms).abs() <= 13.5 {
                         slot.steady_count = slot.steady_count.saturating_add(1);
                     } else {
                         slot.steady_count /= 2;
                     }
                 }
-                if slot.steady_count >= 12 {
+                if slot.steady_count >= 20 {
                     slot.detected_video_fps = Self::classify_dt_ms(slot.ema_dt_ms);
                 }
-            } else if dt_ms > 180.0 {
+            } else if dt_ms > 220.0 {
                 slot.steady_count = 0;
                 slot.detected_video_fps = 0;
             }
@@ -509,7 +540,7 @@ impl CommitCadenceTracker {
 
     fn refresh_summary(&mut self, active_surf_id: u64, now: Instant) {
         self.slots
-            .retain(|s| now.saturating_duration_since(s.last_commit_at).as_secs_f32() <= 2.8);
+            .retain(|s| now.saturating_duration_since(s.last_commit_at).as_secs_f32() <= 3.5);
         if let Some(best) = self
             .slots
             .iter()
@@ -534,7 +565,7 @@ impl CommitCadenceTracker {
         let now = Instant::now();
         let prev = self.detected_video_fps;
         self.slots
-            .retain(|s| now.saturating_duration_since(s.last_commit_at).as_secs_f32() <= 2.5);
+            .retain(|s| now.saturating_duration_since(s.last_commit_at).as_secs_f32() <= 3.5);
         self.detected_video_fps = self
             .slots
             .iter()
@@ -552,6 +583,17 @@ impl CommitCadenceTracker {
             self.steady_count = 0;
         }
         prev != 0 && self.detected_video_fps == 0
+    }
+
+    pub fn window_video_fps_for_surface(&self, surf_id: u64, commit_area: i32) -> u32 {
+        if commit_area < 180 * 100 {
+            return 0;
+        }
+        self.slots
+            .iter()
+            .find(|s| s.surf_id == surf_id && s.detected_video_fps > 0)
+            .map(|s| s.detected_video_fps)
+            .unwrap_or(0)
     }
 }
 
@@ -622,6 +664,28 @@ fn create_pipe_pair() -> Option<(OwnedFd, OwnedFd)> {
     unsafe { Some((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapPreviewRole {
+    Primary,
+    Companion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapPreviewBox {
+    pub rect: Rectangle<i32, Logical>,
+    pub role: SnapPreviewRole,
+}
+
+#[derive(Debug, Clone)]
+pub struct MoveGrabBackup {
+    pub window: Window,
+    pub initial_rect: Rectangle<i32, Logical>,
+    pub was_floating: bool,
+    pub was_maximized: bool,
+    pub was_fullscreen: bool,
+    pub was_snapped: Option<SnapZone>,
+}
+
 pub struct VeloxState {
     pub display_handle: DisplayHandle,
     pub config: Config,
@@ -635,6 +699,7 @@ pub struct VeloxState {
     pub last_visible_commit_at: Instant,
     pub cadence: CommitCadenceTracker,
     pub display_telemetry: DisplayTelemetry,
+    pub last_workspace_telemetry_sig: String,
 
     pub wayland_display: Option<String>,
     pub x11_display: Option<String>,
@@ -649,19 +714,33 @@ pub struct VeloxState {
     pub animator: WindowAnimator,
     pub sys: SystemController,
     pub sys_snap: SystemSnapshot,
+    pub last_bt_connect_seq: u64,
+    pub last_bt_pairing_prompt_id: u64,
+    pub last_device_restore_seq: u64,
     pub notif_svc: Arc<NotificationService>,
     pub notif_snap: NotificationSnapshot,
     pub cooldown_saved_volume: Option<u8>,
     pub update_watcher: UpdateWatcher,
     pub update_status: UpdateStatus,
     pub update_seen_ver: u64,
+    pub last_update_prompt_seq: u64,
     pub pending_restores: Vec<PendingWindowRestore>,
     pub restore_deadline: Option<Instant>,
+    pub restored_windows_spawned: bool,
     pub next_window_seq: u64,
-    pub snap_preview: Option<Rectangle<i32, Logical>>,
-    pub snap_preview_buf: SolidColorBuffer,
+    pub snap_previews: Vec<SnapPreviewBox>,
+    pub snap_preview_fill_bufs: Vec<SolidColorBuffer>,
+    pub snap_preview_edge_bufs: Vec<SolidColorBuffer>,
+    pub active_move_backup: Option<MoveGrabBackup>,
+    pub last_multitask_suggest_at: Option<Instant>,
+    pub dismissed_multitask_pairs: std::collections::HashSet<(u64, u64)>,
+    pub forwarded_down_keys: std::collections::HashSet<u32>,
     pub ignore_reload_mtime: u128,
     pub last_app_library_mtime: u128,
+    pub last_apps_dir_sig: String,
+    pub last_apps_dir_check: Instant,
+    pub last_mem_hygiene_at: Instant,
+    pub last_freeze_check_at: Instant,
     pub hardware_dirty: bool,
 
     pub compositor_state: CompositorState,
@@ -698,6 +777,9 @@ pub struct VeloxState {
     #[allow(dead_code)]
     pub seat: Seat<Self>,
     pub pointer: PointerHandle<Self>,
+    pub pointer_mutex_depth: u32,
+    pub active_wm_grab: bool,
+    pub last_pointer_focus_wl: Option<WlSurface>,
     pub keyboard: KeyboardHandle<Self>,
     pub pointer_location: Point<f64, Logical>,
     pub pointer_button_down: bool,
@@ -706,11 +788,32 @@ pub struct VeloxState {
     pub screen_locked: bool,
     pub lock_password_input: String,
     pub lock_error_msg: String,
-    pub lock_auth_pending: Option<Arc<std::sync::Mutex<Option<bool>>>>,
+    pub lock_auth_pending: Option<Arc<std::sync::Mutex<Option<Result<bool, &'static str>>>>>,
     pub idle_dimmed: bool,
+    pub theater_dimmed: bool,
+    pub taskbar_dimmed: bool,
     pub idle_asleep: bool,
+    pub idle_dim_stage: crate::dynamic_display::IdleDimStage,
+    pub idle_dim_alpha: f32,
+    pub idle_dim_target: f32,
+    pub idle_highlight_cap: f32,
+    pub idle_highlight_cap_target: f32,
+    pub idle_shift_px: (f32, f32),
+    pub theater_dim_alpha: f32,
+    pub theater_dim_target: f32,
+    pub taskbar_dim_alpha: f32,
+    pub taskbar_dim_target: f32,
+    pub post_process_shader_failed: bool,
+    pub live_dyn_apl_pct: u8,
+    pub live_dyn_gain_pct: u8,
+    pub live_dyn_power_saved_pct: u8,
+    pub live_dyn_hw_backlight_pct: u8,
+    pub last_sent_dyn_backlight_pct: Option<u8>,
+    pub last_dim_step: Instant,
     pub idle_dim_buf: SolidColorBuffer,
     pub idle_sleep_buf: SolidColorBuffer,
+    pub theater_bg_dim_buf: SolidColorBuffer,
+    pub fs_scrim_bufs: std::collections::BTreeMap<String, SolidColorBuffer>,
 }
 
 impl VeloxState {
@@ -742,17 +845,33 @@ impl VeloxState {
         );
 
         let mut seat = seat_state.new_wl_seat(&display_handle, "velox-seat");
+        let kb_layouts = config.effective_kb_layouts_csv();
+        let kb_variants = config.effective_kb_variants_csv();
+        let kb_model = if config.kb_model.trim().is_empty() {
+            "pc105"
+        } else {
+            config.kb_model.trim()
+        };
+        let kb_opts = if config.kb_options.trim().is_empty() {
+            None
+        } else {
+            Some(config.kb_options.trim().to_string())
+        };
+        let xkb_cfg = XkbConfig {
+            rules: "",
+            model: kb_model,
+            layout: &kb_layouts,
+            variant: &kb_variants,
+            options: kb_opts,
+        };
         let keyboard = seat
-            .add_keyboard(Default::default(), 200, 25)
+            .add_keyboard(xkb_cfg, 200, 25)
+            .or_else(|_| seat.add_keyboard(Default::default(), 200, 25))
             .expect("Failed to initialize keyboard on seat");
         let pointer = seat.add_pointer();
 
         let apps = scan_desktop_apps();
-        let sys = SystemController::start(
-            config.comms_output_device.clone(),
-            config.media_output_device.clone(),
-            config.auto_route_audio_roles,
-        );
+        let sys = SystemController::start_with_config(&config);
         sys.send(SysCommand::SetShowSystemProcesses {
             enabled: config.show_system_processes,
         });
@@ -804,6 +923,7 @@ impl VeloxState {
             last_visible_commit_at: Instant::now(),
             cadence: CommitCadenceTracker::default(),
             display_telemetry: DisplayTelemetry::default(),
+            last_workspace_telemetry_sig: String::new(),
             wayland_display: None,
             x11_display: None,
             workspaces: std::array::from_fn(|_| Space::default()),
@@ -815,19 +935,33 @@ impl VeloxState {
             animator: WindowAnimator::default(),
             sys,
             sys_snap,
+            last_bt_connect_seq: 0,
+            last_bt_pairing_prompt_id: 0,
+            last_device_restore_seq: 0,
             notif_svc,
             notif_snap,
             cooldown_saved_volume: None,
             update_watcher,
             update_status,
             update_seen_ver,
+            last_update_prompt_seq: 0,
             pending_restores,
             restore_deadline,
+            restored_windows_spawned: false,
             next_window_seq: 1,
-            snap_preview: None,
-            snap_preview_buf: SolidColorBuffer::default(),
+            snap_previews: Vec::new(),
+            snap_preview_fill_bufs: Vec::new(),
+            snap_preview_edge_bufs: Vec::new(),
+            active_move_backup: None,
+            last_multitask_suggest_at: None,
+            dismissed_multitask_pairs: std::collections::HashSet::new(),
+            forwarded_down_keys: std::collections::HashSet::new(),
             ignore_reload_mtime: Config::config_modified_nanos(),
             last_app_library_mtime: AppLibraryStore::modified_nanos(),
+            last_apps_dir_sig: desktop_dirs_signature(),
+            last_apps_dir_check: Instant::now(),
+            last_mem_hygiene_at: Instant::now(),
+            last_freeze_check_at: Instant::now(),
             hardware_dirty: false,
             compositor_state,
             xdg_shell_state,
@@ -856,6 +990,9 @@ impl VeloxState {
             last_terminal_right_click: None,
             seat,
             pointer,
+            pointer_mutex_depth: 0,
+            active_wm_grab: false,
+            last_pointer_focus_wl: None,
             keyboard,
             pointer_location: (640.0, 400.0).into(),
             pointer_button_down: false,
@@ -866,42 +1003,291 @@ impl VeloxState {
             lock_error_msg: String::new(),
             lock_auth_pending: None,
             idle_dimmed: false,
+            theater_dimmed: false,
+            taskbar_dimmed: false,
             idle_asleep: false,
+            idle_dim_stage: crate::dynamic_display::IdleDimStage::Active,
+            idle_dim_alpha: 0.0,
+            idle_dim_target: 0.0,
+            idle_highlight_cap: 1.0,
+            idle_highlight_cap_target: 1.0,
+            idle_shift_px: (0.0, 0.0),
+            theater_dim_alpha: 0.0,
+            theater_dim_target: 0.0,
+            taskbar_dim_alpha: 0.0,
+            taskbar_dim_target: 0.0,
+            post_process_shader_failed: false,
+            live_dyn_apl_pct: 45,
+            live_dyn_gain_pct: 100,
+            live_dyn_power_saved_pct: 0,
+            live_dyn_hw_backlight_pct: 80,
+            last_sent_dyn_backlight_pct: None,
+            last_dim_step: Instant::now(),
             idle_dim_buf: SolidColorBuffer::default(),
             idle_sleep_buf: SolidColorBuffer::default(),
+            theater_bg_dim_buf: SolidColorBuffer::default(),
+            fs_scrim_bufs: std::collections::BTreeMap::new(),
         }
     }
 
-    pub fn effective_idle_secs(&self) -> u64 {
-        if self.config.idle_inhibit_on_video
-            && self.cadence.detected_video_fps > 0
-            && self.last_visible_commit_at.elapsed().as_secs() < 3
-        {
-            return 0;
+    pub fn any_window_playing_video(&self) -> bool {
+        self.active_space().elements().any(|w| {
+            let m = Self::window_meta(w);
+            !m.override_redirect
+                && !m.minimized
+                && !m.show_desktop_hidden
+                && self.is_window_playing_video(w)
+        })
+    }
+
+    pub fn output_has_playing_video(&self, output: &Output) -> bool {
+        self.active_space().elements().any(|w| {
+            let m = Self::window_meta(w);
+            !m.override_redirect
+                && !m.minimized
+                && !m.show_desktop_hidden
+                && self.output_for_window(w).as_ref() == Some(output)
+                && self.is_window_playing_video(w)
+        })
+    }
+
+    pub fn has_fullscreen_game_on_output(&self, output: &Output) -> bool {
+        if self.screen_locked || self.ui.is_popup_open() || self.is_pointer_grabbed() {
+            return false;
         }
-        self.last_input_at.elapsed().as_secs()
+        let Some(win) = self.focused_window() else {
+            return false;
+        };
+        if Self::window_meta(&win).unresponsive_since.is_some() {
+            return false;
+        }
+        self.is_window_fullscreen_or_borderless_game(&win)
+            && self.output_for_window(&win).as_ref() == Some(output)
+    }
+
+    pub fn should_post_process_output(&self, output: &Output) -> bool {
+        if self.post_process_shader_failed || self.screen_locked || self.idle_asleep {
+            return false;
+        }
+        if !self.config.dynamic_brightness_in_games
+            && !self.idle_dim_stage.is_idle_dimmed()
+            && self.has_fullscreen_game_on_output(output)
+        {
+            return false;
+        }
+        self.config.dynamic_brightness_mode.is_active()
+            || (self.config.va_burnin_guard
+                && (self.idle_highlight_cap < 0.995
+                    || self.idle_highlight_cap_target < 0.995
+                    || self.idle_shift_px.0.abs() > 0.01
+                    || self.idle_shift_px.1.abs() > 0.01))
     }
 
     pub fn wake_from_user_input(&mut self) {
         self.last_input_at = Instant::now();
-        if self.idle_dimmed || self.idle_asleep {
+        let was_active_idle = self.idle_dimmed
+            || self.theater_dimmed
+            || self.taskbar_dimmed
+            || self.idle_asleep
+            || self.idle_dim_stage != crate::dynamic_display::IdleDimStage::Active
+            || self.idle_dim_target > 0.001
+            || self.idle_highlight_cap_target < 0.995
+            || self.idle_shift_px.0.abs() > 0.01
+            || self.idle_shift_px.1.abs() > 0.01;
+        if was_active_idle {
             self.idle_dimmed = false;
+            self.theater_dimmed = false;
+            self.taskbar_dimmed = false;
             self.idle_asleep = false;
+            self.idle_dim_stage = crate::dynamic_display::IdleDimStage::Active;
+            self.idle_dim_target = 0.0;
+            self.idle_highlight_cap_target = 1.0;
+            self.theater_dim_target = 0.0;
+            self.taskbar_dim_target = 0.0;
+            self.idle_shift_px = (0.0, 0.0);
+            self.sync_dynamic_backlight_target(None);
             self.needs_redraw = true;
         }
     }
 
+    pub fn sync_dynamic_backlight_target(&mut self, next_hw_pct: Option<u8>) {
+        if next_hw_pct != self.last_sent_dyn_backlight_pct {
+            self.last_sent_dyn_backlight_pct = next_hw_pct;
+            if self.sys_snap.brightness_supported {
+                self.sys
+                    .send(SysCommand::SetDynamicBacklight { pct: next_hw_pct });
+            }
+        }
+        self.live_dyn_hw_backlight_pct = next_hw_pct.unwrap_or(self.sys_snap.brightness_pct);
+    }
+
+    pub fn apply_dynamic_report(
+        &mut self,
+        apl_pct: u8,
+        gain_pct: u8,
+        power_saved_pct: u8,
+        hw_backlight_pct: u8,
+    ) {
+        self.live_dyn_apl_pct = apl_pct;
+        self.live_dyn_gain_pct = gain_pct;
+        self.live_dyn_power_saved_pct = power_saved_pct;
+        if self.config.dynamic_power_backlight_sync && self.sys_snap.brightness_supported {
+            let want_opt = if hw_backlight_pct < self.sys_snap.brightness_pct {
+                Some(hw_backlight_pct)
+            } else {
+                None
+            };
+            self.sync_dynamic_backlight_target(want_opt);
+        } else {
+            self.sync_dynamic_backlight_target(None);
+        }
+    }
+
+    pub fn is_dim_animating(&self) -> bool {
+        (self.idle_dim_alpha - self.idle_dim_target).abs() > 0.004
+            || (self.idle_highlight_cap - self.idle_highlight_cap_target).abs() > 0.004
+            || (self.theater_dim_alpha - self.theater_dim_target).abs() > 0.004
+            || (self.taskbar_dim_alpha - self.taskbar_dim_target).abs() > 0.004
+    }
+
+    pub fn any_compositor_animating(&self) -> bool {
+        self.animator.any_active() || self.ui.is_animating() || self.is_dim_animating()
+    }
+
+    pub fn step_idle_dim_animations(&mut self, fallback_dt: f32) {
+        let elapsed = self.last_dim_step.elapsed().as_secs_f32();
+        if elapsed < 0.002
+            && (self.idle_dim_alpha > 0.0
+                || self.theater_dim_alpha > 0.0
+                || self.taskbar_dim_alpha > 0.0
+                || (self.idle_highlight_cap - 1.0).abs() > 0.004)
+        {
+            return;
+        }
+        let dt = elapsed.clamp(0.004, 0.05).max(fallback_dt.min(0.05));
+        self.last_dim_step = Instant::now();
+
+        let step_towards = |cur: &mut f32, target: f32, animations: bool, up_spd: f32, dn_spd: f32, min_v: f32, max_v: f32| {
+            if !animations || (*cur - target).abs() <= 0.005 {
+                *cur = target.clamp(min_v, max_v);
+            } else {
+                let speed = if target > *cur { up_spd } else { dn_spd };
+                let factor = (dt * speed).clamp(0.02, 0.72);
+                *cur = (*cur + (target - *cur) * factor).clamp(min_v, max_v);
+            }
+        };
+        step_towards(
+            &mut self.idle_dim_alpha,
+            self.idle_dim_target,
+            self.config.animations_enabled,
+            2.2,
+            16.0,
+            0.0,
+            0.96,
+        );
+        step_towards(
+            &mut self.idle_highlight_cap,
+            self.idle_highlight_cap_target,
+            self.config.animations_enabled,
+            16.0,
+            2.4,
+            0.20,
+            1.0,
+        );
+        step_towards(
+            &mut self.theater_dim_alpha,
+            self.theater_dim_target,
+            self.config.animations_enabled,
+            2.4,
+            14.0,
+            0.0,
+            0.90,
+        );
+        step_towards(
+            &mut self.taskbar_dim_alpha,
+            self.taskbar_dim_target,
+            self.config.animations_enabled,
+            2.4,
+            14.0,
+            0.0,
+            0.92,
+        );
+    }
+
     pub fn update_idle_power_states(&mut self) -> bool {
-        let idle = self.effective_idle_secs();
-        let next_dim = self.config.idle_dim_secs > 0 && idle >= self.config.idle_dim_secs as u64;
-        let next_sleep =
-            self.config.idle_sleep_secs > 0 && idle >= self.config.idle_sleep_secs as u64;
-        if next_sleep && self.config.lock_on_sleep && !self.screen_locked {
+        let raw_idle = self.last_input_at.elapsed().as_secs();
+        let video_playing = !self.is_pointer_grabbed() && self.any_window_playing_video();
+        let suppress_taskbar_dim = self.ui.is_popup_open()
+            || self.ui.taskbar_edit_mode
+            || self.ui.panel_hit_at_panel_geo(self.pointer_location).is_some();
+        let plan = crate::dynamic_display::compute_progressive_idle_plan(
+            raw_idle,
+            self.config.idle_dim_secs,
+            self.config.idle_sleep_secs,
+            self.config.idle_inhibit_on_video,
+            video_playing,
+            self.config.va_burnin_guard,
+            self.config.idle_dim_level,
+            suppress_taskbar_dim,
+        );
+        if plan.sleep_due && self.config.lock_on_sleep && !self.screen_locked {
             self.lock_screen();
         }
-        if next_dim != self.idle_dimmed || next_sleep != self.idle_asleep {
+        let next_dim = plan.stage.is_idle_dimmed();
+        let next_theater = plan.theater_dim_alpha > 0.01;
+        let next_taskbar_dim = plan.taskbar_dim_alpha > 0.01;
+        let next_sleep = plan.sleep_due;
+        let next_shift = crate::dynamic_display::compute_pixel_orbit_offset(
+            plan.burnin_elapsed_secs,
+            plan.burnin_orbit_active && self.config.va_burnin_guard,
+        );
+        let shift_changed = (next_shift.0 - self.idle_shift_px.0).abs() > 0.12
+            || (next_shift.1 - self.idle_shift_px.1).abs() > 0.12;
+
+        if self.config.dynamic_power_backlight_sync
+            && (!self.config.dynamic_brightness_mode.is_active() || self.post_process_shader_failed)
+        {
+            let target_hw = crate::dynamic_display::compute_backlight_target_pct(
+                self.sys_snap.brightness_pct,
+                self.config.dynamic_brightness_mode,
+                self.config.dynamic_power_backlight_sync,
+                0.50,
+                0.30,
+                plan.stage,
+                self.config.va_burnin_guard,
+            );
+            let want_opt = if target_hw < self.sys_snap.brightness_pct {
+                Some(target_hw)
+            } else {
+                None
+            };
+            self.sync_dynamic_backlight_target(want_opt);
+        } else if !self.config.dynamic_power_backlight_sync {
+            self.sync_dynamic_backlight_target(None);
+        }
+
+        let targets_changed = plan.stage != self.idle_dim_stage
+            || next_dim != self.idle_dimmed
+            || next_theater != self.theater_dimmed
+            || next_taskbar_dim != self.taskbar_dimmed
+            || next_sleep != self.idle_asleep
+            || (plan.screen_dim_alpha - self.idle_dim_target).abs() > 0.005
+            || (plan.highlight_cap - self.idle_highlight_cap_target).abs() > 0.005
+            || (plan.theater_dim_alpha - self.theater_dim_target).abs() > 0.005
+            || (plan.taskbar_dim_alpha - self.taskbar_dim_target).abs() > 0.005
+            || shift_changed;
+
+        if targets_changed {
+            self.idle_dim_stage = plan.stage;
             self.idle_dimmed = next_dim;
+            self.theater_dimmed = next_theater;
+            self.taskbar_dimmed = next_taskbar_dim;
             self.idle_asleep = next_sleep;
+            self.idle_dim_target = plan.screen_dim_alpha;
+            self.idle_highlight_cap_target = plan.highlight_cap;
+            self.theater_dim_target = plan.theater_dim_alpha;
+            self.taskbar_dim_target = plan.taskbar_dim_alpha;
+            self.idle_shift_px = next_shift;
             self.needs_redraw = true;
             return true;
         }
@@ -911,8 +1297,178 @@ impl VeloxState {
     pub fn lock_screen(&mut self) {
         self.deactivate_focused_pointer_constraint();
         self.ui.close_popup();
+        if self.config.lock_screen_mode == crate::config::LockScreenMode::LightDm {
+            // Hand the seat to the LightDM greeter (real PAM auth outside the compositor).
+            // Try official LightDM CLI + System D-Bus routes with explicit XDG_SEAT_PATH / Seat0 fallback.
+            std::thread::Builder::new()
+                .name("velox-dm-lock".to_string())
+                .spawn(|| {
+                    use std::os::unix::process::CommandExt;
+                    let dbus_addr = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "unix:path=/run/dbus/system_bus_socket".to_string());
+
+                    let seat_path = std::env::var("XDG_SEAT_PATH")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            // Attempt dynamic seat discovery on DisplayManager D-Bus object.
+                            let out = std::process::Command::new("/usr/bin/gdbus")
+                                .args([
+                                    "call",
+                                    "--system",
+                                    "--dest",
+                                    "org.freedesktop.DisplayManager",
+                                    "--object-path",
+                                    "/org/freedesktop/DisplayManager",
+                                    "--method",
+                                    "org.freedesktop.DBus.Properties.Get",
+                                    "org.freedesktop.DisplayManager",
+                                    "Seats",
+                                ])
+                                .env("DBUS_SYSTEM_BUS_ADDRESS", &dbus_addr)
+                                .output()
+                                .ok();
+                            if let Some(o) = out {
+                                let txt = String::from_utf8_lossy(&o.stdout);
+                                if let Some(idx) = txt.find("/org/freedesktop/DisplayManager/Seat") {
+                                    let tail = &txt[idx..];
+                                    let end = tail
+                                        .find(['\'', '"', ',', ']'])
+                                        .unwrap_or(tail.len());
+                                    if end > 0 {
+                                        return tail[..end].to_string();
+                                    }
+                                }
+                            }
+                            "/org/freedesktop/DisplayManager/Seat0".to_string()
+                        });
+
+                    let run_cmd = |bin: &str, args: &[&str]| -> Result<(), String> {
+                        let mut cmd = std::process::Command::new(bin);
+                        cmd.args(args)
+                            .env("XDG_SEAT_PATH", &seat_path)
+                            .env("DBUS_SYSTEM_BUS_ADDRESS", &dbus_addr);
+                        unsafe {
+                            cmd.pre_exec(|| {
+                                for sig in [
+                                    libc::SIGTERM,
+                                    libc::SIGHUP,
+                                    libc::SIGQUIT,
+                                    libc::SIGINT,
+                                ] {
+                                    libc::signal(sig, libc::SIG_DFL);
+                                }
+                                Ok(())
+                            });
+                        }
+                        match cmd.output() {
+                            Ok(o) if o.status.success() => Ok(()),
+                            Ok(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                Err(format!(
+                                    "{} ({}): {}",
+                                    bin,
+                                    o.status.code().unwrap_or(-1),
+                                    if !err.is_empty() { err } else { out }
+                                ))
+                            }
+                            Err(e) => Err(format!("{bin}: {e}")),
+                        }
+                    };
+
+                    let attempts: [(&str, &[&str]); 5] = [
+                        ("/usr/bin/dm-tool", &["lock"]),
+                        ("/usr/bin/dm-tool", &["switch-to-greeter"]),
+                        (
+                            "/usr/bin/gdbus",
+                            &[
+                                "call",
+                                "--system",
+                                "--dest",
+                                "org.freedesktop.DisplayManager",
+                                "--object-path",
+                                seat_path.as_str(),
+                                "--method",
+                                "org.freedesktop.DisplayManager.Seat.Lock",
+                            ],
+                        ),
+                        (
+                            "/usr/bin/gdbus",
+                            &[
+                                "call",
+                                "--system",
+                                "--dest",
+                                "org.freedesktop.DisplayManager",
+                                "--object-path",
+                                seat_path.as_str(),
+                                "--method",
+                                "org.freedesktop.DisplayManager.Seat.SwitchToGreeter",
+                            ],
+                        ),
+                        (
+                            "/usr/bin/dbus-send",
+                            &[
+                                "--system",
+                                "--print-reply",
+                                "--dest=org.freedesktop.DisplayManager",
+                                seat_path.as_str(),
+                                "org.freedesktop.DisplayManager.Seat.SwitchToGreeter",
+                            ],
+                        ),
+                    ];
+                    let mut last_err = String::new();
+                    for (bin, args) in attempts {
+                        match run_cmd(bin, args) {
+                            Ok(()) => {
+                                tracing::info!(bin, ?args, %seat_path, "Locked/switched to LightDM greeter");
+                                return;
+                            }
+                            Err(err) => {
+                                tracing::warn!(bin, ?args, %err, "LightDM lock attempt failed");
+                                last_err = err;
+                            }
+                        }
+                    }
+                    tracing::error!(%last_err, "All LightDM lock attempts failed; falling back to built-in lock");
+                    let short: String = last_err.chars().take(120).collect();
+                    crate::updates::send_external_cmd(&format!("lock-builtin-warn:{short}"));
+                })
+                .ok();
+            self.needs_redraw = true;
+            return;
+        }
+        self.lock_screen_builtin();
+    }
+
+    pub fn clear_lock_password_input(&mut self) {
+        zeroize_string(&mut self.lock_password_input);
+    }
+
+    pub fn pop_lock_password_char(&mut self) {
+        if self.lock_password_input.pop().is_some() {
+            let new_len = self.lock_password_input.len();
+            let cap = self.lock_password_input.capacity();
+            if cap > new_len {
+                // Safety: `new_len..cap` is valid owned spare capacity inside the `String` buffer.
+                unsafe {
+                    let ptr = self.lock_password_input.as_mut_vec().as_mut_ptr();
+                    for i in new_len..cap {
+                        std::ptr::write_volatile(ptr.add(i), 0);
+                    }
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn lock_screen_builtin(&mut self) {
+        self.deactivate_focused_pointer_constraint();
+        self.ui.close_popup();
         self.screen_locked = true;
-        self.lock_password_input.clear();
+        self.clear_lock_password_input();
         self.lock_error_msg.clear();
         self.lock_auth_pending = None;
         self.needs_redraw = true;
@@ -922,7 +1478,7 @@ impl VeloxState {
         if !self.screen_locked || self.lock_auth_pending.is_some() {
             return;
         }
-        let pwd = self.lock_password_input.clone();
+        let mut pwd = self.lock_password_input.clone();
         self.lock_error_msg.clear();
         let result_slot = Arc::new(std::sync::Mutex::new(None));
         let slot_bg = Arc::clone(&result_slot);
@@ -932,12 +1488,54 @@ impl VeloxState {
         std::thread::Builder::new()
             .name("velox-lock-auth".to_string())
             .spawn(move || {
-                let ok = verify_user_password_unix_chkpwd(&pwd);
+                let outcome = verify_user_password_unix_chkpwd(&pwd);
+                zeroize_string(&mut pwd);
                 if let Ok(mut guard) = slot_bg.lock() {
-                    *guard = Some(ok);
+                    *guard = Some(outcome);
                 }
             })
             .ok();
+    }
+
+    pub fn perform_periodic_memory_hygiene(&mut self, force: bool) {
+        let under_pressure = self
+            .sys_snap
+            .memory
+            .is_under_memory_pressure(self.config.ram_cache_threshold_pct);
+        let interval = if under_pressure {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(12)
+        };
+        if !force && self.last_mem_hygiene_at.elapsed() < interval {
+            return;
+        }
+        self.last_mem_hygiene_at = Instant::now();
+
+        self.ui.trim_caches();
+        if !self.screen_locked {
+            self.ui.release_lock_buffers();
+        }
+        let output_names: Vec<String> = self.outputs.iter().map(|o| o.name()).collect();
+        self.ui.retain_extra_panel_outputs(&output_names);
+
+        let minimal_enabled = self.config.minimal_view_enabled;
+        let active_ws = self.active_workspace;
+        for (ws_idx, space) in self.workspaces.iter().enumerate() {
+            if !minimal_enabled || ws_idx != active_ws || force {
+                for win in space.elements() {
+                    let mut meta = Self::window_meta_mut(win);
+                    if meta.minimal_card_buf.is_some() {
+                        meta.minimal_card_buf = None;
+                        meta.minimal_card_sig.clear();
+                        meta.minimal_card_size = (0, 0);
+                    }
+                }
+            }
+        }
+
+        crate::apps::trim_icon_cache(if force || under_pressure { 32 } else { 64 });
+        trim_process_heaps();
     }
 
     pub fn poll_lock_auth(&mut self) {
@@ -945,18 +1543,376 @@ impl VeloxState {
             .lock_auth_pending
             .as_ref()
             .and_then(|slot| slot.lock().ok().and_then(|g| *g));
-        if let Some(ok) = outcome {
+        if let Some(result) = outcome {
             self.lock_auth_pending = None;
-            self.lock_password_input.clear();
-            if ok {
-                self.screen_locked = false;
-                self.lock_error_msg.clear();
-                self.wake_from_user_input();
-                self.sync_focused_pointer_constraint();
-            } else {
-                self.lock_error_msg = "Incorrect password — try again".to_string();
+            self.clear_lock_password_input();
+            match result {
+                Ok(true) => {
+                    self.screen_locked = false;
+                    self.lock_error_msg.clear();
+                    self.ui.release_lock_buffers();
+                    self.wake_from_user_input();
+                    self.sync_focused_pointer_constraint();
+                }
+                Ok(false) => {
+                    self.lock_error_msg = "Incorrect password — try again".to_string();
+                }
+                Err(reason) => {
+                    self.lock_error_msg = reason.to_string();
+                }
             }
             self.needs_redraw = true;
+        }
+    }
+
+    pub fn is_window_unresponsive(&self, win: &Window) -> bool {
+        Self::window_meta(win).unresponsive_since.is_some()
+    }
+
+    pub fn x11_unresponsive_wait_secs(
+        close_wait_secs: Option<u64>,
+        since_commit_secs: u64,
+        unanswered_input_secs: Option<u64>,
+        is_stopped_t: bool,
+        is_game: bool,
+    ) -> Option<u64> {
+        if let Some(cw) = close_wait_secs {
+            if cw >= 5 {
+                return Some(cw);
+            }
+        }
+        let (min_commit, min_input, min_stopped) = if is_game { (30, 25, 25) } else { (10, 8, 12) };
+        if let Some(inp_wait) = unanswered_input_secs {
+            if since_commit_secs >= min_commit && inp_wait >= min_input {
+                return Some(since_commit_secs);
+            }
+        }
+        if is_stopped_t && since_commit_secs >= min_stopped {
+            return Some(since_commit_secs);
+        }
+        None
+    }
+
+    pub fn note_window_commit_alive(&mut self, win: &Window, now: Instant) {
+        let win_id = (win.user_data() as *const _) as usize as u64;
+        let is_x11 = win.x11_surface().is_some();
+        let was_unresp = {
+            let mut m = Self::window_meta_mut(win);
+            m.last_commit_at = now;
+            m.frozen_input_since = None;
+            if is_x11 {
+                m.last_alive_at = now;
+            }
+            let prev = m.unresponsive_since.take().is_some();
+            if is_x11 && prev {
+                m.freeze_snoozed_until = None;
+            }
+            prev
+        };
+        if was_unresp
+            && self.ui.active_popup == ActivePopup::UnresponsiveApp
+            && self.ui.unresponsive_app.as_ref().is_some_and(|u| u.win_id == win_id)
+        {
+            self.ui.unresponsive_app = None;
+            self.ui.close_popup();
+            self.sync_focused_pointer_constraint();
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn record_window_pong_for_client(
+        &mut self,
+        client: &smithay::wayland::shell::xdg::ShellClient,
+    ) {
+        let now = Instant::now();
+        let mut recovered_ids = Vec::new();
+        for ws in &self.workspaces {
+            for win in ws.elements() {
+                if let Some(tl) = win.toplevel() {
+                    if &tl.client() == client {
+                        let mut m = Self::window_meta_mut(win);
+                        m.last_alive_at = now;
+                        m.ping_sent_at = None;
+                        m.frozen_input_since = None;
+                        m.freeze_snoozed_until = None;
+                        if m.unresponsive_since.take().is_some() {
+                            let wid = (win.user_data() as *const _) as usize as u64;
+                            recovered_ids.push(wid);
+                        }
+                    }
+                }
+            }
+        }
+        if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+            if let Some(ref u) = self.ui.unresponsive_app {
+                if recovered_ids.contains(&u.win_id) {
+                    self.ui.unresponsive_app = None;
+                    self.ui.close_popup();
+                    self.sync_focused_pointer_constraint();
+                    self.needs_redraw = true;
+                }
+            }
+        }
+    }
+
+    pub fn wait_unresponsive_app(&mut self) {
+        if let Some(info) = self.ui.unresponsive_app.take() {
+            let snooze = Instant::now() + Duration::from_secs(35);
+            for ws in &self.workspaces {
+                for win in ws.elements() {
+                    let wid = (win.user_data() as *const _) as usize as u64;
+                    if wid == info.win_id {
+                        let mut m = Self::window_meta_mut(win);
+                        m.freeze_snoozed_until = Some(snooze);
+                        m.close_requested_at = None;
+                        m.frozen_input_since = None;
+                        if m.ping_sent_at.is_some() {
+                            m.ping_sent_at = Some(Instant::now());
+                        }
+                        if m.last_input_at.is_some() {
+                            m.last_input_at = Some(Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+        if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+            self.ui.close_popup();
+        }
+        self.sync_focused_pointer_constraint();
+        self.needs_redraw = true;
+    }
+
+    pub fn kill_unresponsive_app(&mut self) {
+        let Some(info) = self.ui.unresponsive_app.take() else {
+            if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+                self.ui.close_popup();
+            }
+            return;
+        };
+        if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+            self.ui.close_popup();
+        }
+        let target_win = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.elements())
+            .find(|w| ((w.user_data() as *const _) as usize as u64) == info.win_id)
+            .cloned();
+
+        let kill_pid = target_win
+            .as_ref()
+            .and_then(|w| self.safe_host_window_pid(w))
+            .or_else(|| {
+                info.pid.filter(|&p| {
+                    target_win.as_ref().is_some_and(|w| w.toplevel().is_some())
+                        || Self::is_verified_host_x11_pid(p, &info.app_id, info.is_fullscreen_game)
+                })
+            });
+        if let Some(pid) = kill_pid {
+            self.sys.send(SysCommand::KillProcess {
+                pids: vec![pid],
+                force: true,
+            });
+        }
+        if let Some(win) = target_win {
+            if let Some(x11) = win.x11_surface() {
+                let _ = x11.close();
+            }
+            if let Some(tl) = win.toplevel() {
+                let _ = tl.client().unresponsive();
+            }
+            self.remove_window_elem(&win);
+        }
+        self.sync_focused_pointer_constraint();
+        self.needs_redraw = true;
+    }
+
+    pub fn tick_window_freeze_monitor(&mut self) {
+        if self.last_freeze_check_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        let now = Instant::now();
+        self.last_freeze_check_at = now;
+
+        // Auto-dismiss modal if the tracked window disappeared.
+        if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+            if let Some(ref info) = self.ui.unresponsive_app {
+                let still_exists = self.active_space().elements().any(|w| {
+                    ((w.user_data() as *const _) as usize as u64) == info.win_id
+                });
+                if !still_exists {
+                    self.ui.unresponsive_app = None;
+                    self.ui.close_popup();
+                    self.sync_focused_pointer_constraint();
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
+        let focused = self.focused_window();
+        let wins: Vec<Window> = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                let m = Self::window_meta(w);
+                !m.override_redirect && !m.minimized && !m.show_desktop_hidden
+            })
+            .cloned()
+            .collect();
+
+        let mut worst_frozen: Option<(u64, Window, u64)> = None;
+        for win in wins {
+            let wid = (win.user_data() as *const _) as usize as u64;
+            let (
+                snoozed,
+                ping_sent,
+                close_req,
+                last_input,
+                last_commit,
+                frozen_input_since,
+                unresp_since,
+            ) = {
+                let m = Self::window_meta(&win);
+                (
+                    m.freeze_snoozed_until,
+                    m.ping_sent_at,
+                    m.close_requested_at,
+                    m.last_input_at,
+                    m.last_commit_at,
+                    m.frozen_input_since,
+                    m.unresponsive_since,
+                )
+            };
+            if snoozed.is_some_and(|dl| now < dl) {
+                continue;
+            }
+            let win_is_game = self.is_game_window(&win);
+            let mut frozen_secs: Option<u64> = None;
+
+            if let Some(tl) = win.toplevel() {
+                if ping_sent.is_none() {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    match tl.client().send_ping(serial) {
+                        Ok(())
+                        | Err(smithay::wayland::shell::PingError::PingAlreadyPending(_)) => {
+                            Self::window_meta_mut(&win).ping_sent_at = Some(now);
+                        }
+                        Err(_) => {}
+                    }
+                } else if let Some(sent_at) = ping_sent {
+                    let wait = now.saturating_duration_since(sent_at).as_secs();
+                    let close_wait = close_req
+                        .map(|c| now.saturating_duration_since(c).as_secs())
+                        .unwrap_or(0);
+                    let min_wait = if win_is_game { 30 } else { 12 };
+                    if wait >= min_wait || (close_req.is_some() && close_wait >= 5 && wait >= 4) {
+                        frozen_secs = Some(wait.max(close_wait));
+                    }
+                }
+            } else if win.x11_surface().is_some() {
+                let close_wait_secs =
+                    close_req.map(|c| now.saturating_duration_since(c).as_secs());
+                let since_commit = now.saturating_duration_since(last_commit).as_secs();
+                let latched_inp = if focused.as_ref() == Some(&win) {
+                    if let Some(anchor) = frozen_input_since {
+                        Some(anchor)
+                    } else if let Some(inp_at) = last_input {
+                        if inp_at > last_commit + Duration::from_millis(500) {
+                            Self::window_meta_mut(&win).frozen_input_since = Some(inp_at);
+                            Some(inp_at)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    frozen_input_since
+                };
+                let unanswered_input_secs =
+                    latched_inp.map(|t| now.saturating_duration_since(t).as_secs());
+                let is_stopped_t = self.safe_host_window_pid(&win).is_some_and(|pid| {
+                    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|stat| {
+                            stat.rfind(')').and_then(|rp| {
+                                stat[rp + 1..].trim_start().chars().next()
+                            })
+                        })
+                        == Some('T')
+                });
+                frozen_secs = Self::x11_unresponsive_wait_secs(
+                    close_wait_secs,
+                    since_commit,
+                    unanswered_input_secs,
+                    is_stopped_t,
+                    win_is_game,
+                );
+            }
+
+            if let Some(secs) = frozen_secs {
+                let first_marked = unresp_since.unwrap_or(now);
+                if unresp_since.is_none() {
+                    Self::window_meta_mut(&win).unresponsive_since = Some(first_marked);
+                }
+                if worst_frozen
+                    .as_ref()
+                    .is_none_or(|(_, _, prev_s)| secs > *prev_s)
+                {
+                    worst_frozen = Some((wid, win.clone(), secs));
+                }
+            } else if unresp_since.is_some() {
+                Self::window_meta_mut(&win).unresponsive_since = None;
+            }
+        }
+
+        if let Some((wid, win, secs)) = worst_frozen {
+            let can_prompt = matches!(
+                self.ui.active_popup,
+                ActivePopup::None | ActivePopup::UnresponsiveApp
+            );
+            if can_prompt && !self.screen_locked {
+                let is_fs_game =
+                    Self::window_meta(&win).fullscreen && self.is_game_window(&win);
+                let out_name = self
+                    .output_for_window(&win)
+                    .map(|o| o.name())
+                    .unwrap_or_default();
+                let next_info = crate::shell_ui::UnresponsiveAppInfo {
+                    win_id: wid,
+                    title: Self::window_title(&win),
+                    app_id: Self::window_app_id(&win),
+                    pid: self.safe_host_window_pid(&win),
+                    frozen_secs: secs,
+                    is_fullscreen_game: is_fs_game,
+                    output_name: out_name,
+                };
+                if self.ui.unresponsive_app.as_ref() != Some(&next_info)
+                    || self.ui.active_popup != ActivePopup::UnresponsiveApp
+                {
+                    self.deactivate_focused_pointer_constraint();
+                    self.cursor_status = CursorImageStatus::default_named();
+                    self.ui.unresponsive_app = Some(next_info);
+                    if self.ui.active_popup != ActivePopup::UnresponsiveApp {
+                        self.ui.open_popup(ActivePopup::UnresponsiveApp);
+                    }
+                    self.needs_redraw = true;
+                }
+            }
+        } else if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+            let still_exists = self.ui.unresponsive_app.as_ref().is_some_and(|info| {
+                self.workspaces
+                    .iter()
+                    .flat_map(|ws| ws.elements())
+                    .any(|w| Self::window_id(w) == info.win_id)
+            });
+            if !still_exists {
+                self.ui.unresponsive_app = None;
+                self.ui.close_popup();
+                self.sync_focused_pointer_constraint();
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -965,10 +1921,153 @@ impl VeloxState {
         let was_cooling = self.notif_snap.cooldown_active;
         self.notif_svc.tick(&self.config);
         self.poll_lock_auth();
+        self.tick_window_freeze_monitor();
+        self.tick_multitask_suggestion();
         if self.update_idle_power_states() {
             changed = true;
         }
         if let Some(latest) = self.sys.snapshot_if_changed(self.sys_snap.version) {
+            if latest.bt_connect_event_seq != self.last_bt_connect_seq {
+                self.last_bt_connect_seq = latest.bt_connect_event_seq;
+                if let Some(ref bt) = latest.last_bt_connected {
+                    let default_key = if bt.active_mode == "mic_audio"
+                        || bt.active_mode == "audio_only"
+                        || bt.active_mode == "mic_only"
+                    {
+                        format!("bt:{}:{}", bt.mac, bt.active_mode)
+                    } else if bt.has_audio {
+                        format!("bt:{}:audio_only", bt.mac)
+                    } else if bt.has_mic {
+                        format!("bt:{}:mic_only", bt.mac)
+                    } else {
+                        format!("bt:{}:keep", bt.mac)
+                    };
+                    let options = vec![
+                        crate::notifications::NotificationOption {
+                            key: format!("bt:{}:mic_audio", bt.mac),
+                            label: "Mic + Audio (Headset)".to_string(),
+                            available: bt.has_audio && bt.has_mic,
+                            checked: bt.active_mode == "mic_audio",
+                        },
+                        crate::notifications::NotificationOption {
+                            key: format!("bt:{}:audio_only", bt.mac),
+                            label: "HD Audio (Stereo)".to_string(),
+                            available: bt.has_audio,
+                            checked: bt.active_mode == "audio_only",
+                        },
+                        crate::notifications::NotificationOption {
+                            key: format!("bt:{}:mic_only", bt.mac),
+                            label: "Mic Only (Keep Speakers)".to_string(),
+                            available: bt.has_mic,
+                            checked: bt.active_mode == "mic_only",
+                        },
+                        crate::notifications::NotificationOption {
+                            key: format!("bt:{}:keep", bt.mac),
+                            label: "Keep Current Audio Source".to_string(),
+                            available: true,
+                            checked: bt.active_mode.is_empty(),
+                        },
+                    ];
+                    let actions = vec![
+                        crate::notifications::NotificationAction {
+                            key: default_key,
+                            label: "Switch Audio".to_string(),
+                        },
+                        crate::notifications::NotificationAction {
+                            key: format!("bt:{}:keep", bt.mac),
+                            label: "Keep Current".to_string(),
+                        },
+                    ];
+                    let body = match bt.active_mode.as_str() {
+                        "mic_audio" => "Mic + Audio (Headset) active — Discord/call mic ready",
+                        "audio_only" => "HD Stereo audio active with saved profile",
+                        "mic_only" => "Bluetooth microphone active with current speakers",
+                        _ => "Switch active audio source or expand options",
+                    };
+                    self.notif_svc.push_internal_with_options(
+                        "Bluetooth Audio",
+                        &format!("{} connected", bt.name),
+                        body,
+                        NotificationUrgency::Normal,
+                        actions,
+                        true,
+                        options,
+                        14_000,
+                    );
+                }
+            }
+            let prompt_id = latest.bt_pairing_prompt.as_ref().map(|p| p.id).unwrap_or(0);
+            if prompt_id != self.last_bt_pairing_prompt_id {
+                self.last_bt_pairing_prompt_id = prompt_id;
+                self.ui.bt_pin_draft.clear();
+                if let Some(ref prompt) = latest.bt_pairing_prompt {
+                    if matches!(
+                        self.ui.active_popup,
+                        ActivePopup::None | ActivePopup::QuickSettings
+                    ) {
+                        self.ui.open_popup(ActivePopup::Bluetooth);
+                    }
+                    let prompt_desc = match &prompt.kind {
+                        crate::system_ctrl::BtPairingPromptKind::ConfirmPasskey(code) => {
+                            format!("Confirm passkey {code} in Bluetooth popup to finish pairing.")
+                        }
+                        crate::system_ctrl::BtPairingPromptKind::EnterPin => {
+                            "Enter Bluetooth PIN in the Bluetooth popup (or choose 0000 / 1234)."
+                                .to_string()
+                        }
+                        crate::system_ctrl::BtPairingPromptKind::EnterPasskey => {
+                            "Enter Bluetooth passkey in the Bluetooth popup to pair.".to_string()
+                        }
+                    };
+                    self.notif_svc.push_internal(
+                        "Bluetooth Pairing",
+                        &format!("Pairing required for {}", prompt.device_name),
+                        &prompt_desc,
+                        NotificationUrgency::Normal,
+                        vec![],
+                        false,
+                        12_000,
+                    );
+                }
+            }
+            if latest.device_restore_event_seq != self.last_device_restore_seq {
+                self.last_device_restore_seq = latest.device_restore_event_seq;
+                if let Some(ref sink) = latest.restored_device_sink {
+                    self.config.record_recent_output_device(sink);
+                }
+                if let Some(ref st) = latest.restored_device_state {
+                    self.config.apply_saved_device_audio_state(st);
+                    if let Some(v) = st.volume_pct {
+                        self.config.saved_volume_pct = Some(v);
+                    }
+                    if let Some(m) = st.muted {
+                        self.config.saved_muted = Some(m);
+                    }
+                } else if let Some(ref sink) = latest.restored_device_sink {
+                    if let Some(prof_id) = latest.device_profiles.get(sink).cloned() {
+                        self.config.audio_active_device_profile = prof_id;
+                    }
+                }
+                for (k, v) in &latest.device_states {
+                    self.config.audio_device_states.insert(k.clone(), v.clone());
+                }
+                if !latest.recent_output_devices.is_empty() {
+                    self.config.audio_recent_output_devices =
+                        latest.recent_output_devices.clone();
+                }
+                if !latest.device_switch_banner.is_empty() {
+                    self.notif_svc.push_internal(
+                        "Audio Device Restored",
+                        &latest.device_switch_banner,
+                        "Per-device DSP profile and volume applied.",
+                        NotificationUrgency::Normal,
+                        vec![],
+                        false,
+                        4_500,
+                    );
+                }
+                self.save_config_with_feedback();
+            }
             self.sys_snap = latest;
             self.needs_redraw = true;
             changed = true;
@@ -1000,6 +2099,18 @@ impl VeloxState {
         if uver != self.update_seen_ver {
             self.update_seen_ver = uver;
             self.update_status = self.update_watcher.status();
+            let st = &self.update_status;
+            if st.new_release_seq != self.last_update_prompt_seq {
+                self.last_update_prompt_seq = st.new_release_seq;
+                let tag = st.github_latest_tag.clone().unwrap_or_default();
+                if !tag.is_empty()
+                    && self.config.dismissed_update_tag != tag
+                    && matches!(self.ui.active_popup, ActivePopup::None)
+                {
+                    self.deactivate_focused_pointer_constraint();
+                    self.ui.open_popup(ActivePopup::UpdateAvailable);
+                }
+            }
             self.needs_redraw = true;
             changed = true;
         }
@@ -1010,12 +2121,12 @@ impl VeloxState {
         if let Some(cmd) = take_external_cmd() {
             match cmd.as_str() {
                 "confirm-reload" | "reload" => {
-                    self.deactivate_focused_pointer_constraint();
-                    self.ui.prompt_reload_confirm("Update installed or reload requested");
+                    self.prompt_reload_with_preflight("Update installed or reload requested");
                 }
                 "reload-now" => self.trigger_seamless_reload(),
                 "check-updates" => self.update_watcher.trigger_check(),
                 "lock-screen" => self.lock_screen(),
+                "lock-builtin" => self.lock_screen_builtin(),
                 "test-notif" => {
                     self.notif_svc.push_internal(
                         "Velox Notifications",
@@ -1027,12 +2138,144 @@ impl VeloxState {
                         5000,
                     );
                 }
-                _ => {}
+                other => {
+                    if let Some(reason) = other.strip_prefix("lock-builtin-warn:") {
+                        let msg = if reason.trim().is_empty() {
+                            "LightDM could not be contacted; using built-in lock fallback.".to_string()
+                        } else {
+                            format!("LightDM failed ({}); using built-in lock.", reason.trim())
+                        };
+                        self.notif_svc.push_internal(
+                            "LightDM Lock Fallback",
+                            "Switched to built-in lock screen",
+                            &msg,
+                            NotificationUrgency::Critical,
+                            vec![],
+                            false,
+                            8000,
+                        );
+                        self.lock_screen_builtin();
+                    } else if let Some(target) = other.strip_prefix("dsp-target:") {
+                        let name = target.trim().to_string();
+                        if !name.is_empty() {
+                            self.sys.send(SysCommand::SetDefaultSink { name });
+                            self.refresh_system_snapshot();
+                        }
+                    }
+                }
             }
             self.needs_redraw = true;
             changed = true;
         }
+        self.sync_workspace_telemetry_if_needed();
         changed
+    }
+
+    pub fn workspace_telemetry(&self) -> WorkspaceTelemetry {
+        let focused_out = self.focused_output();
+        let focused_output = focused_out.as_ref().map(|o| o.name()).unwrap_or_default();
+        let focused_output_width = focused_out
+            .as_ref()
+            .and_then(|o| self.active_space().output_geometry(o))
+            .map(|g| g.size.w)
+            .unwrap_or(1920);
+        let windows: Vec<WindowTelemetrySummary> = self
+            .active_ws_ordered_windows()
+            .into_iter()
+            .map(|win| {
+                let (floating, snapped, maximized, fullscreen, minimized) = {
+                    let meta = Self::window_meta(&win);
+                    (
+                        meta.floating,
+                        meta.snapped.is_some(),
+                        meta.maximized,
+                        meta.fullscreen,
+                        meta.minimized,
+                    )
+                };
+                let app_id = Self::window_app_id(&win);
+                let title = Self::window_title(&win);
+                let is_comms = crate::system_ctrl::classify_auto_comms_stream(
+                    &app_id,
+                    &app_id,
+                    &title,
+                    "",
+                );
+                let output_name = self
+                    .output_for_window(&win)
+                    .map(|o| o.name())
+                    .unwrap_or_default();
+                let is_terminal = self.is_terminal_window(&win);
+                let is_game = self.is_game_window(&win);
+                WindowTelemetrySummary {
+                    app_id,
+                    title,
+                    is_terminal,
+                    is_comms,
+                    is_game,
+                    floating,
+                    snapped,
+                    maximized,
+                    fullscreen,
+                    minimized,
+                    output_name,
+                }
+            })
+            .collect();
+        let scoped: Vec<WindowTelemetrySummary> = if windows
+            .iter()
+            .any(|w| w.output_name == focused_output && !w.minimized)
+        {
+            windows
+                .iter()
+                .filter(|w| w.output_name == focused_output)
+                .cloned()
+                .collect()
+        } else {
+            windows.clone()
+        };
+        let advice = crate::config::recommend_layout_mode(
+            &scoped,
+            focused_output_width,
+            self.config.layout_mode,
+        );
+        WorkspaceTelemetry {
+            active_workspace: self.active_workspace,
+            monitor_count: self.outputs.len().max(1),
+            focused_output,
+            focused_output_width,
+            current_layout: self.config.layout_mode,
+            windows,
+            advice,
+        }
+    }
+
+    pub fn sync_workspace_telemetry_if_needed(&mut self) {
+        let tel = self.workspace_telemetry();
+        let win_sig: Vec<String> = tel
+            .windows
+            .iter()
+            .map(|w| {
+                format!(
+                    "{}:{}:{}:{}:{}:{}",
+                    w.app_id, w.title, w.floating, w.snapped, w.minimized, w.output_name
+                )
+            })
+            .collect();
+        let sig = format!(
+            "{}:{}:{}:{}:{:?}:{:?}:{}",
+            tel.active_workspace,
+            tel.monitor_count,
+            tel.focused_output,
+            tel.focused_output_width,
+            tel.current_layout,
+            tel.advice.recommended_mode,
+            win_sig.join(";")
+        );
+        if sig != self.last_workspace_telemetry_sig {
+            self.last_workspace_telemetry_sig = sig;
+            let _ = tel.save();
+        }
     }
 
     pub fn has_pending_focused_restore_missing(&self) -> bool {
@@ -1046,17 +2289,19 @@ impl VeloxState {
 
     pub fn is_taskbar_locked(&self) -> bool {
         self.config.lock_fullscreen_taskbar
-            && self
-                .focused_window()
-                .is_some_and(|w| Self::window_meta(&w).fullscreen)
+            && self.focused_window().is_some_and(|w| {
+                let m = Self::window_meta(&w);
+                m.fullscreen && m.unresponsive_since.is_none()
+            })
     }
 
     pub fn is_taskbar_locked_for_output(&self, output: &Output) -> bool {
         self.config.lock_fullscreen_taskbar
             && self.has_fullscreen_on_output(output)
-            && self
-                .focused_window()
-                .is_some_and(|w| Self::window_meta(&w).fullscreen)
+            && self.focused_window().is_some_and(|w| {
+                let m = Self::window_meta(&w);
+                m.fullscreen && m.unresponsive_since.is_none()
+            })
     }
 
     pub fn deactivate_focused_pointer_constraint(&self) {
@@ -1094,12 +2339,139 @@ impl VeloxState {
         });
     }
 
+    /// Returns true when a pointer grab is active without re-entering Smithay's `PointerHandle` mutex
+    /// while inside a `PointerGrab` or `PointerTarget` callback.
+    pub fn is_pointer_grabbed(&self) -> bool {
+        if self.active_wm_grab {
+            return true;
+        }
+        if self.pointer_mutex_depth > 0 {
+            return false;
+        }
+        self.pointer.is_grabbed()
+    }
+
+    /// Runs `f` with `pointer_mutex_depth` incremented while Smithay's `PointerHandle` mutex is held.
+    pub fn with_pointer_lock<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self, PointerHandle<Self>) -> R,
+    ) -> R {
+        self.pointer_mutex_depth = self.pointer_mutex_depth.saturating_add(1);
+        let ptr = self.pointer.clone();
+        let res = f(self, ptr);
+        self.pointer_mutex_depth = self.pointer_mutex_depth.saturating_sub(1);
+        res
+    }
+
+    pub fn pointer_motion(
+        &mut self,
+        under: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        self.with_pointer_lock(|state, ptr| {
+            ptr.motion(state, under, event);
+            ptr.frame(state);
+        });
+    }
+
+    pub fn pointer_relative_motion(
+        &mut self,
+        under: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        self.with_pointer_lock(|state, ptr| ptr.relative_motion(state, under, event));
+    }
+
+    pub fn pointer_button(&mut self, event: &ButtonEvent) {
+        self.with_pointer_lock(|state, ptr| {
+            ptr.button(state, event);
+            ptr.frame(state);
+        });
+    }
+
+    pub fn pointer_axis(&mut self, frame: AxisFrame) {
+        self.with_pointer_lock(|state, ptr| {
+            ptr.axis(state, frame);
+            ptr.frame(state);
+        });
+    }
+
+    pub fn pointer_set_grab<G: smithay::input::pointer::PointerGrab<Self> + 'static>(
+        &mut self,
+        grab: G,
+        serial: Serial,
+        focus: smithay::input::pointer::Focus,
+    ) {
+        if matches!(focus, smithay::input::pointer::Focus::Clear) {
+            self.last_pointer_focus_wl = None;
+        }
+        self.with_pointer_lock(|state, ptr| ptr.set_grab(state, grab, serial, focus));
+    }
+
+    pub fn pointer_unset_grab(&mut self, serial: Serial, time: u32) {
+        self.with_pointer_lock(|state, ptr| ptr.unset_grab(state, serial, time));
+    }
+
+    pub fn window_id(win: &Window) -> u64 {
+        (win.user_data() as *const _) as usize as u64
+    }
+
     pub fn window_pid(&self, win: &Window) -> Option<u32> {
         win.toplevel()
             .and_then(|tl| self.display_handle.get_client(tl.wl_surface().id()).ok())
             .and_then(|c| c.get_credentials(&self.display_handle).ok())
             .map(|cred| cred.pid as u32)
             .or_else(|| win.x11_surface().and_then(|x| x.pid()))
+    }
+
+    pub fn is_verified_host_x11_pid(pid: u32, app_id: &str, is_game: bool) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if pid <= 300 {
+            return false;
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        let Ok(meta) = std::fs::metadata(format!("/proc/{pid}")) else {
+            return false;
+        };
+        if meta.uid() != my_uid {
+            return false;
+        }
+        let exe_base = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        if exe_base.is_empty() || exe_base == "velox-wm" || exe_base == "xwayland" {
+            return false;
+        }
+        let app_low = app_id.to_ascii_lowercase();
+        let expects_game = is_game
+            || app_low.contains("proton")
+            || app_low.contains("wine")
+            || app_low.contains(".exe")
+            || app_low.contains("steam_app_");
+        if expects_game {
+            return Self::pid_or_ancestors_is_game(pid).0;
+        }
+        true
+    }
+
+    pub fn safe_host_window_pid(&self, win: &Window) -> Option<u32> {
+        if win.toplevel().is_some() {
+            return self.window_pid(win).filter(|&p| p > 1);
+        }
+        let x11 = win.x11_surface()?;
+        let pid = x11.pid()?;
+        let app_id = Self::window_app_id(win);
+        let is_game = Self::window_meta(win).is_game.unwrap_or(false)
+            || Self::app_or_title_matches_game_tokens(
+                &app_id.to_ascii_lowercase(),
+                &Self::window_title(win).to_ascii_lowercase(),
+            );
+        Self::is_verified_host_x11_pid(pid, &app_id, is_game).then_some(pid)
     }
 
     pub fn window_app_id(win: &Window) -> String {
@@ -1128,56 +2500,488 @@ impl VeloxState {
         String::new()
     }
 
-    pub fn is_game_window(&self, win: &Window) -> bool {
-        if let Some(surf) = Self::window_wl_surface(win) {
-            let has_constraint = with_pointer_constraint(&surf, &self.pointer, |c| c.is_some());
-            if has_constraint {
-                return true;
-            }
-        }
-        if let Some(cached) = Self::window_meta(win).is_game {
-            return cached;
-        }
-
-        let app_id = Self::window_app_id(win).to_ascii_lowercase();
-        let title = Self::window_title(win).to_ascii_lowercase();
-        let pid = self.window_pid(win);
-
-        let excluded_names = [
+    fn excluded_non_game_name(name: &str) -> bool {
+        const EXCLUDED_NAMES: &[&str] = &[
             "zen-browser",
             "zen",
             "firefox",
+            "librewolf",
+            "floorp",
             "chromium",
             "google-chrome",
             "brave",
+            "vivaldi",
+            "opera",
             "discord",
+            "vesktop",
             "alacritty",
             "kitty",
             "wezterm",
             "foot",
+            "konsole",
+            "gnome-terminal",
+            "xfce4-terminal",
+            "tilix",
+            "qterminal",
             "velox-settings",
+            "velox-wm",
             "thunar",
             "dolphin",
             "nautilus",
             "btop",
+            "htop",
             "steamwebhelper",
+            "mpv",
+            "vlc",
+            "celluloid",
+            "totem",
+            "haruna",
+            "smplayer",
+            "showtime",
+            "obs",
+            "pavucontrol",
+            "easyeffects",
+            "imv",
+            "feh",
+            "loupe",
+            "gwenview",
+            "eog",
+            "sxiv",
+            "nsxiv",
+            "pqiv",
+            "zathura",
+            "evince",
+            "okular",
+            "libreoffice",
+            "gimp",
+            "krita",
+            "blender",
+            "kdenlive",
+            "spotify",
+            "thunderbird",
+            "slack",
+            "telegram-desktop",
+            "signal-desktop",
+            "code",
+            "codium",
+            "zed",
+            "neovide",
+            "emacs",
         ];
-
-        let mut is_game = false;
-        let mut explicit_exclude = excluded_names
+        EXCLUDED_NAMES
             .iter()
-            .any(|ex| app_id == *ex || app_id.ends_with(&format!(".{ex}")));
+            .any(|ex| {
+                name == *ex
+                    || name.ends_with(&format!(".{ex}"))
+                    || name.starts_with(&format!("{ex}-"))
+            })
+    }
 
-        if !explicit_exclude && !app_id.is_empty() {
-            if let Some(matched) = self.apps.iter().find(|app| {
-                !app.hidden
-                    && (app.name.to_ascii_lowercase() == app_id
-                        || app
-                            .exec_args
-                            .first()
-                            .and_then(|e| std::path::Path::new(e).file_name())
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.to_ascii_lowercase() == app_id))
+    fn proc_matches_game_markers(pid: u32, check_own_exclude: bool) -> (bool, bool, bool) {
+        let exe_lower = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|pb| pb.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let cmd_lower = read_proc_cmdline(pid)
+            .map(|v| v.join(" ").to_ascii_lowercase())
+            .unwrap_or_default();
+        let comm_lower = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let cgroup_lower = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .ok()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let readable = !exe_lower.is_empty() || !cmd_lower.is_empty();
+        let proc_base = std::path::Path::new(&exe_lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+
+        if check_own_exclude
+            && (Self::excluded_non_game_name(proc_base)
+                || Self::excluded_non_game_name(&comm_lower)
+                || proc_base == "steam")
+        {
+            return (false, true, readable);
+        }
+
+        const GAME_MARKERS: &[&str] = &[
+            "steamapps/common",
+            "/steamapps/",
+            "steam_app_",
+            "pressure-vessel",
+            "gamescope",
+            "proton",
+            ".exe",
+            "-win64-shipping",
+            "-win32-shipping",
+            "win64-shipping",
+            "unrealwindow",
+            "wine64-preloader",
+            "wine-preloader",
+            "wine64",
+            "umu-run",
+            "gamemoderun",
+            "retroarch",
+            "rpcs3",
+            "dolphin-emu",
+            "pcsx2",
+            "yuzu",
+            "ryujinx",
+            "cemu",
+            "ppsspp",
+            "duckstation",
+            "cities",
+            "transportfever",
+            "bussim",
+            "eurotrucks2",
+            "amtrucks",
+            "factorio",
+            "minecraft",
+            "prismlauncher",
+            "modrinth",
+            "lutris",
+            "heroic",
+            "sober",
+            "roblox",
+            "godot",
+            "unityplayer",
+            ".x86_64",
+            "_linux64",
+        ];
+        if GAME_MARKERS
+            .iter()
+            .any(|m| {
+                exe_lower.contains(m)
+                    || cmd_lower.contains(m)
+                    || comm_lower.contains(m)
+                    || cgroup_lower.contains(m)
+            })
+            || cgroup_lower.contains("app-steam")
+            || cgroup_lower.contains("gamemode")
+            || (!check_own_exclude && proc_base == "reaper" && cmd_lower.contains("steamlaunch"))
+        {
+            return (true, false, readable);
+        }
+
+        if let Ok(env_bytes) = std::fs::read(format!("/proc/{pid}/environ")) {
+            for entry in env_bytes.split(|&b| b == 0) {
+                let Ok(kv) = std::str::from_utf8(entry) else {
+                    continue;
+                };
+                if let Some(val) = kv.strip_prefix("SteamAppId=") {
+                    if !val.is_empty() && val != "0" {
+                        return (true, false, true);
+                    }
+                } else if kv.starts_with("SteamGameId=")
+                    || kv.starts_with("PROTON_VERSION=")
+                    || kv.starts_with("PROTON_")
+                    || kv.starts_with("LUTRIS_GAME_UUID=")
+                    || kv.starts_with("HEROIC_APP_NAME=")
+                    || kv.starts_with("WINEPREFIX=")
+                    || kv.starts_with("WINELOADER=")
+                    || kv.starts_with("DXVK_")
+                    || kv.starts_with("VKD3D_")
+                    || kv.starts_with("GAMEMODERUNEXEC=")
+                    || kv.starts_with("PRESSURE_VESSEL_")
+                {
+                    return (true, false, true);
+                }
+            }
+        }
+        (false, false, readable)
+    }
+
+    fn pid_or_ancestors_is_game(pid: u32) -> (bool, bool, bool) {
+        let mut cur = pid;
+        let mut any_readable = false;
+        for depth in 0..12 {
+            let (is_game, explicit_exclude, readable) = Self::proc_matches_game_markers(cur, depth == 0);
+            any_readable |= readable;
+            if explicit_exclude {
+                return (false, true, any_readable);
+            }
+            if is_game {
+                return (true, false, any_readable);
+            }
+            let Some(ppid) = crate::updates::read_proc_parent_pid(cur) else {
+                break;
+            };
+            if ppid <= 1 {
+                break;
+            }
+            cur = ppid;
+        }
+        (false, false, any_readable)
+    }
+
+    fn has_active_host_game_process() -> bool {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten().take(512) {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid <= 300 {
+                continue;
+            }
+            let Ok(env_bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
+                continue;
+            };
+            for kv_bytes in env_bytes.split(|&b| b == 0) {
+                let Ok(kv) = std::str::from_utf8(kv_bytes) else {
+                    continue;
+                };
+                if let Some(val) = kv.strip_prefix("SteamAppId=") {
+                    if !val.is_empty() && val != "0" {
+                        return true;
+                    }
+                } else if kv.starts_with("PROTON_VERSION=")
+                    || kv.starts_with("LUTRIS_GAME_UUID=")
+                    || kv.starts_with("HEROIC_APP_NAME=")
+                    || kv.starts_with("GAMESCOPE_")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn has_pointer_constraint_on_window(&self, win: &Window) -> bool {
+        if let Some(surf) = Self::window_wl_surface(win) {
+            if with_pointer_constraint(&surf, &self.pointer, |c| c.is_some()) {
+                return true;
+            }
+        }
+        if self.focused_window().as_ref() == Some(win) {
+            let focus_surf = self.last_pointer_focus_wl.clone().or_else(|| {
+                if self.pointer_mutex_depth == 0 {
+                    self.pointer
+                        .current_focus()
+                        .and_then(|f| f.wl_surface().map(|cow| cow.into_owned()))
+                } else {
+                    None
+                }
+            });
+            if let Some(focus_surf) = focus_surf {
+                if with_pointer_constraint(&focus_surf, &self.pointer, |c| c.is_some()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn app_or_title_matches_game_tokens(app_id_lower: &str, title_lower: &str) -> bool {
+        const GAME_APP_TOKENS: &[&str] = &[
+            "steam_app_",
+            "steam_proton",
+            "gamescope",
+            ".exe",
+            "-win64-shipping",
+            "-win32-shipping",
+            "win64-shipping",
+            "unrealwindow",
+            "wine",
+            "proton",
+            "lutris",
+            "bottles",
+            "heroic",
+            "legendary",
+            "sober",
+            "roblox",
+            "minecraft",
+            "prismlauncher",
+            "modrinth",
+            "atlauncher",
+            "retroarch",
+            "pcsx2",
+            "rpcs3",
+            "dolphin-emu",
+            "duckstation",
+            "ppsspp",
+            "cemu",
+            "yuzu",
+            "ryujinx",
+            "cs2",
+            "dota2",
+            "bussim",
+            "eurotrucks2",
+            "amtrucks",
+            "factorio",
+            "rimworld",
+            "terraria",
+            "valheim",
+            "hollow_knight",
+            "celeste",
+            "stardew",
+            "supertuxkart",
+            "xonotic",
+            "genshin",
+            "hoyopass",
+            "zfbrowser",
+            "webview2",
+        ];
+        GAME_APP_TOKENS.iter().any(|tok| {
+            (!app_id_lower.is_empty() && app_id_lower.contains(tok))
+                || (!title_lower.is_empty() && title_lower.contains(tok))
+        })
+    }
+
+    pub fn fullscreen_window_should_confine(
+        is_game: bool,
+        is_fullscreen: bool,
+        covers_borderless: bool,
+        game_pointer_lock: bool,
+        app_id_lower: &str,
+        is_playing_video: bool,
+    ) -> bool {
+        if is_game {
+            return is_fullscreen || (game_pointer_lock && covers_borderless);
+        }
+        is_fullscreen
+            && game_pointer_lock
+            && !is_playing_video
+            && !Self::excluded_non_game_name(app_id_lower)
+            && app_id_lower != "steam"
+    }
+
+    pub fn should_block_background_focus_steal_pair(
+        active_fs_game_pid: Option<u32>,
+        active_fs_game_app: &str,
+        incoming_pid: Option<u32>,
+        incoming_app: &str,
+        incoming_override_redirect: bool,
+        incoming_is_game: bool,
+        incoming_is_fullscreen: bool,
+    ) -> bool {
+        if incoming_override_redirect {
+            return true;
+        }
+        let b = incoming_app.to_ascii_lowercase();
+        let b_excluded = Self::excluded_non_game_name(&b) || b == "steam";
+        if b_excluded {
+            return true;
+        }
+        if incoming_is_game || incoming_is_fullscreen {
+            return false;
+        }
+        if let (Some(ap), Some(ip)) = (active_fs_game_pid, incoming_pid) {
+            if ap == ip {
+                return false;
+            }
+        }
+        let a = active_fs_game_app.to_ascii_lowercase();
+        if !a.is_empty() && a == b {
+            return false;
+        }
+        true
+    }
+
+    pub fn should_block_background_focus_steal(&self, incoming: &Window) -> bool {
+        if !self.is_focused_fullscreen_game_active() {
+            return false;
+        }
+        let Some(focused) = self.focused_window() else {
+            return false;
+        };
+        if &focused == incoming {
+            return false;
+        }
+        let is_transient_child = incoming.x11_surface().is_some_and(|ix| {
+            ix.is_transient_for()
+                .is_some_and(|parent| focused.x11_surface().is_some_and(|fx| fx.window_id() == parent))
+        });
+        if is_transient_child {
+            return false;
+        }
+        let incoming_meta = Self::window_meta(incoming);
+        let incoming_or = incoming_meta.override_redirect;
+        let incoming_fs = incoming_meta.fullscreen
+            || incoming.x11_surface().is_some_and(|x| x.is_fullscreen());
+        drop(incoming_meta);
+        let incoming_app = Self::window_app_id(incoming);
+        let incoming_is_dialog = incoming
+            .x11_surface()
+            .is_some_and(|x| x.window_type() == Some(WmWindowType::Dialog))
+            && focused.x11_surface().is_some()
+            && incoming_app.trim().is_empty();
+        let incoming_is_game = self.is_game_window(incoming) || incoming_is_dialog;
+        Self::should_block_background_focus_steal_pair(
+            self.window_pid(&focused),
+            &Self::window_app_id(&focused),
+            self.window_pid(incoming),
+            &incoming_app,
+            incoming_or,
+            incoming_is_game,
+            incoming_fs,
+        )
+    }
+
+    pub fn is_game_window(&self, win: &Window) -> bool {
+        if self.has_pointer_constraint_on_window(win) {
+            return true;
+        }
+        let app_id = Self::window_app_id(win).to_ascii_lowercase();
+        let title = Self::window_title(win).to_ascii_lowercase();
+        let explicit_exclude_app =
+            Self::excluded_non_game_name(&app_id) || app_id == "steam";
+        let covers_borderless = self.window_covers_output_borderless(win);
+        let (cached, cached_sig, is_fs, is_max, snapped, has_x11) = {
+            let m = Self::window_meta(win);
+            (
+                m.is_game,
+                m.game_probe_sig.clone(),
+                m.fullscreen,
+                m.maximized,
+                m.snapped,
+                win.x11_surface().is_some(),
+            )
+        };
+        let probe_sig = format!(
+            "{}|{}|{}|{}",
+            app_id,
+            if title == "window" { "" } else { title.as_str() },
+            is_fs as u8,
+            covers_borderless as u8
+        );
+        if let Some(c) = cached {
+            if c {
+                return !explicit_exclude_app;
+            }
+            if explicit_exclude_app || cached_sig == probe_sig {
+                return false;
+            }
+        }
+
+        let pid = self.window_pid(win);
+        let mut is_game = false;
+        let mut explicit_exclude = explicit_exclude_app;
+
+        if !explicit_exclude {
+            if Self::app_or_title_matches_game_tokens(&app_id, &title) {
+                is_game = true;
+            } else if let Some(matched) = self.apps.iter().find(|app| {
+                !app.hidden && {
+                    let name_low = app.name.to_ascii_lowercase();
+                    (!app_id.is_empty() && name_low == app_id)
+                        || (!title.is_empty() && title != "window" && name_low == title)
+                        || (!app_id.is_empty()
+                            && app
+                                .exec_args
+                                .first()
+                                .and_then(|e| std::path::Path::new(e).file_name())
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.to_ascii_lowercase() == app_id))
+                }
             }) {
                 if let Some(forced) = matched.is_game_override {
                     is_game = forced;
@@ -1190,108 +2994,166 @@ impl VeloxState {
             }
         }
 
+        let mut proc_readable = false;
         if let Some(p) = pid {
-            let exe_lower = std::fs::read_link(format!("/proc/{p}/exe"))
-                .ok()
-                .map(|pb| pb.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            let cmd_lower = read_proc_cmdline(p)
-                .map(|v| v.join(" ").to_ascii_lowercase())
-                .unwrap_or_default();
-            let proc_base = std::path::Path::new(&exe_lower)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-
-            if excluded_names.iter().any(|ex| proc_base == *ex)
-                || proc_base == "steam"
-                || app_id == "steam"
-            {
-                explicit_exclude = true;
-            }
-
-            if !explicit_exclude {
-                let game_markers = [
-                    "steamapps/common",
-                    "gamescope",
-                    "proton",
-                    ".exe",
-                    "retroarch",
-                    "rpcs3",
-                    "dolphin-emu",
-                    "pcsx2",
-                    "yuzu",
-                    "ryujinx",
-                    "cemu",
-                    "ppsspp",
-                    "cities",
-                    "transportfever",
-                    "factorio",
-                    "minecraft",
-                    "prismlauncher",
-                    "lutris-wrapper",
-                ];
-                if game_markers
-                    .iter()
-                    .any(|m| exe_lower.contains(m) || cmd_lower.contains(m))
-                {
+            let safe_pid = if has_x11 {
+                use std::os::unix::fs::MetadataExt;
+                let my_uid = unsafe { libc::geteuid() };
+                p > 300
+                    && std::fs::metadata(format!("/proc/{p}"))
+                        .ok()
+                        .is_some_and(|m| m.uid() == my_uid)
+            } else {
+                true
+            };
+            if safe_pid {
+                let (pid_game, pid_exclude, readable) = Self::pid_or_ancestors_is_game(p);
+                proc_readable = readable;
+                if pid_exclude && !(has_x11 && is_game) {
+                    explicit_exclude = true;
+                }
+                if pid_game && !explicit_exclude {
                     is_game = true;
-                } else if let Ok(env_bytes) = std::fs::read(format!("/proc/{p}/environ")) {
-                    for entry in env_bytes.split(|&b| b == 0) {
-                        let Ok(kv) = std::str::from_utf8(entry) else {
-                            continue;
-                        };
-                        if let Some(val) = kv.strip_prefix("SteamAppId=") {
-                            if !val.is_empty() && val != "0" {
-                                is_game = true;
-                                break;
-                            }
-                        } else if kv.starts_with("SteamGameId=")
-                            || kv.starts_with("PROTON_VERSION=")
-                            || kv.starts_with("LUTRIS_GAME_UUID=")
-                            || kv.starts_with("HEROIC_APP_NAME=")
-                        {
-                            is_game = true;
-                            break;
-                        }
-                    }
                 }
             }
         }
 
         if explicit_exclude {
             is_game = false;
+        } else if !is_game
+            && !is_max
+            && snapped.is_none()
+            && !self.is_window_playing_video(win)
+            && (is_fs || covers_borderless)
+            && (has_x11 || !proc_readable)
+            && Self::has_active_host_game_process()
+        {
+            is_game = true;
         }
-        if is_game || pid.is_some() || !app_id.is_empty() || (!title.is_empty() && title != "window") {
-            Self::window_meta_mut(win).is_game = Some(is_game);
+
+        let mut meta = Self::window_meta_mut(win);
+        meta.game_probe_sig = probe_sig;
+        if explicit_exclude || is_game || proc_readable || !app_id.is_empty() {
+            meta.is_game = Some(is_game);
         }
         is_game
     }
 
+    pub fn window_covers_output_borderless(&self, win: &Window) -> bool {
+        let m = Self::window_meta(win);
+        if m.maximized || m.snapped.is_some() {
+            return false;
+        }
+        drop(m);
+        let Some(out) = self.output_for_window(win) else {
+            return false;
+        };
+        let Some(out_geo) = self.active_space().output_geometry(&out) else {
+            return false;
+        };
+        let Some(win_rect) = self.active_space().element_geometry(win) else {
+            return false;
+        };
+        (win_rect.loc.x - out_geo.loc.x).abs() <= 4
+            && (win_rect.loc.y - out_geo.loc.y).abs() <= 4
+            && (win_rect.size.w - out_geo.size.w).abs() <= 4
+            && (win_rect.size.h - out_geo.size.h).abs() <= 4
+    }
+
+    pub fn is_window_fullscreen_or_borderless_game(&self, win: &Window) -> bool {
+        let m = Self::window_meta(win);
+        if m.minimized || m.show_desktop_hidden || m.override_redirect {
+            return false;
+        }
+        let is_fs = m.fullscreen;
+        drop(m);
+        let is_game = self.is_game_window(win);
+        let app_id = Self::window_app_id(win).to_ascii_lowercase();
+        let covers = self.window_covers_output_borderless(win);
+        let playing_video = self.is_window_playing_video(win);
+        Self::fullscreen_window_should_confine(
+            is_game,
+            is_fs,
+            covers,
+            self.config.game_pointer_lock,
+            &app_id,
+            playing_video,
+        )
+    }
+
+    pub fn is_focused_fullscreen_game_active(&self) -> bool {
+        if self.screen_locked || self.ui.is_popup_open() || self.is_pointer_grabbed() {
+            return false;
+        }
+        let Some(win) = self.focused_window() else {
+            return false;
+        };
+        let unresp = Self::window_meta(&win).unresponsive_since.is_some();
+        !unresp && self.is_window_fullscreen_or_borderless_game(&win)
+    }
+
     pub fn active_game_pointer_bounds(&self) -> Option<Rectangle<i32, Logical>> {
-        if !self.config.game_pointer_lock || self.ui.is_popup_open() || self.pointer.is_grabbed() {
+        if self.ui.is_popup_open() || self.is_pointer_grabbed() || self.screen_locked {
             return None;
         }
         let win = self.focused_window()?;
-        if !self.is_game_window(&win) {
+        if Self::window_meta(&win).unresponsive_since.is_some() {
             return None;
         }
-        if Self::window_meta(&win).fullscreen {
+        if self.is_window_fullscreen_or_borderless_game(&win) {
+            // Strict fullscreen / borderless game cursor confinement: never allow pointer to escape monitor.
             return self
                 .output_for_window(&win)
                 .and_then(|o| self.active_space().output_geometry(&o));
+        }
+        if !self.config.game_pointer_lock || !self.is_game_window(&win) {
+            return None;
         }
         self.active_space()
             .element_geometry(&win)
             .filter(|r| r.size.w > 0 && r.size.h > 0)
     }
 
+    pub fn clamp_pointer_to_active_game_bounds(&mut self) {
+        if let Some(bounds) = self.active_game_pointer_bounds() {
+            let min_x = bounds.loc.x as f64;
+            let min_y = bounds.loc.y as f64;
+            let max_x = (bounds.loc.x + bounds.size.w - 1).max(bounds.loc.x) as f64;
+            let max_y = (bounds.loc.y + bounds.size.h - 1).max(bounds.loc.y) as f64;
+            let cx = self.pointer_location.x.clamp(min_x, max_x);
+            let cy = self.pointer_location.y.clamp(min_y, max_y);
+            let dx = (self.pointer_location.x - cx).abs();
+            let dy = (self.pointer_location.y - cy).abs();
+            let next: Point<f64, Logical> = if dx > 32.0 || dy > 32.0 {
+                (
+                    (bounds.loc.x + bounds.size.w / 2) as f64,
+                    (bounds.loc.y + bounds.size.h / 2) as f64,
+                )
+                    .into()
+            } else {
+                (cx, cy).into()
+            };
+            if next != self.pointer_location {
+                self.pointer_location = next;
+                self.cursor_dirty = true;
+            }
+        }
+    }
+
     pub fn pointer_lock_mode(&self) -> PointerLockMode {
-        if self.ui.is_popup_open() || self.pointer.is_grabbed() {
+        if self.ui.is_popup_open() || self.is_pointer_grabbed() || self.screen_locked {
             return PointerLockMode::Free;
         }
         if let Some(win) = self.focused_window() {
+            if self.is_window_unresponsive(&win) {
+                return PointerLockMode::Free;
+            }
+            let fs_game_bounds = if self.is_window_fullscreen_or_borderless_game(&win) {
+                self.output_for_window(&win)
+                    .and_then(|o| self.active_space().output_geometry(&o))
+            } else {
+                None
+            };
             if let Some(surf) = Self::window_wl_surface(&win) {
                 let win_rect = self.active_space().element_geometry(&win);
                 let out_rect = self
@@ -1306,20 +3168,54 @@ impl VeloxState {
                     }
                     match &*c {
                         PointerConstraint::Locked(_) => Some(PointerLockMode::Locked),
-                        PointerConstraint::Confined(_) => {
-                            win_rect.or(out_rect).map(PointerLockMode::Confined)
-                        }
+                        PointerConstraint::Confined(_) => fs_game_bounds
+                            .or(win_rect)
+                            .or(out_rect)
+                            .map(PointerLockMode::Confined),
                     }
                 });
                 if let Some(m) = mode {
                     return m;
                 }
             }
+            if let Some(bounds) = fs_game_bounds {
+                return PointerLockMode::Confined(bounds);
+            }
         }
         if let Some(bounds) = self.active_game_pointer_bounds() {
             return PointerLockMode::Confined(bounds);
         }
         PointerLockMode::Free
+    }
+
+    pub fn has_expanded_non_game_on_output(&self, output: &Output) -> bool {
+        let Some(out_geo) = self.active_space().output_geometry(output) else {
+            return false;
+        };
+        for w in self.active_space().elements().rev() {
+            let meta = Self::window_meta(w);
+            if meta.minimized || meta.show_desktop_hidden || meta.override_redirect {
+                continue;
+            }
+            let is_fs = meta.fullscreen;
+            let is_max = meta.maximized;
+            drop(meta);
+            if self
+                .active_space()
+                .element_geometry(w)
+                .is_some_and(|g| g.overlaps(out_geo))
+            {
+                let is_game = self.is_game_window(w);
+                if is_fs {
+                    // Fullscreen game keeps overlay behavior; fullscreen non-game gets opaque classic dock.
+                    return !is_game;
+                }
+                if is_max && !is_game {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn has_fullscreen_on_output(&self, output: &Output) -> bool {
@@ -1338,10 +3234,32 @@ impl VeloxState {
                 .element_geometry(w)
                 .is_some_and(|g| g.overlaps(out_geo))
             {
-                return is_fs;
+                return is_fs
+                    || (self.focused_window().as_ref() == Some(w)
+                        && self.is_window_fullscreen_or_borderless_game(w));
             }
         }
         false
+    }
+
+    pub fn prompt_reload_with_preflight(&mut self, reason: impl Into<String>) {
+        self.deactivate_focused_pointer_constraint();
+        let mut inspect = Vec::new();
+        for ws in self.workspaces.iter() {
+            for win in ws.elements() {
+                if Self::window_meta(win).override_redirect {
+                    continue;
+                }
+                inspect.push(crate::updates::ReloadInspectWindow {
+                    app_id: Self::window_app_id(win),
+                    title: Self::window_title(win),
+                    pid: self.window_pid(win),
+                    is_game_hint: self.is_game_window(win),
+                });
+            }
+        }
+        self.ui.reload_report = Some(crate::updates::build_reload_preflight_report(&inspect));
+        self.ui.prompt_reload_confirm(reason);
     }
 
     pub fn trigger_seamless_reload(&mut self) {
@@ -1403,25 +3321,58 @@ impl VeloxState {
                 });
             }
         }
-        save_reload_snapshot(&ReloadSessionSnapshot {
+        let snapshot = ReloadSessionSnapshot {
             created_epoch,
             active_workspace: self.active_workspace,
             windows: entries,
             notifications: self.notif_snap.items.clone(),
-        });
+        };
+        // Verified rollback snapshot FIRST (checksummed, read back). Abort the reload if it can't be trusted.
+        if let Err(err) = crate::updates::create_verified_rollback_snapshot(&snapshot) {
+            tracing::error!(%err, "Reload aborted: rollback snapshot failed verification");
+            self.notif_svc.push_internal(
+                "Velox Reload Aborted",
+                "Safety snapshot could not be verified",
+                &format!("{err}. Nothing was restarted."),
+                NotificationUrgency::Critical,
+                vec![],
+                false,
+                12_000,
+            );
+            self.ui.close_popup();
+            return;
+        }
+        save_reload_snapshot(&snapshot);
         self.notif_svc.shutdown();
         self.update_watcher.shutdown();
         self.reload_requested = true;
         self.should_quit = true;
     }
 
-    /// Hot-reloads `config.toml` and `app_library.toml` when modified externally (e.g. from `velox-settings`).
+    /// Refreshes indexed `.desktop` applications and flags newly discovered apps on the taskbar.
+    pub fn refresh_apps_from_disk(&mut self) {
+        let next_apps = scan_desktop_apps();
+        let added = diff_new_app_ids(&self.apps, &next_apps);
+        self.apps = next_apps;
+        self.last_app_library_mtime = AppLibraryStore::modified_nanos();
+        self.last_apps_dir_sig = desktop_dirs_signature();
+        if !added.is_empty() {
+            self.ui.mark_apps_updated(&added);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Hot-reloads `config.toml` and `app_library.toml` (plus newly installed `.desktop` entries) when modified externally.
     pub fn hot_reload_config_if_needed(&mut self, last_mtime: &mut u128) {
         let app_mtime = AppLibraryStore::modified_nanos();
         if app_mtime != self.last_app_library_mtime {
-            self.last_app_library_mtime = app_mtime;
-            self.apps = scan_desktop_apps();
-            self.needs_redraw = true;
+            self.refresh_apps_from_disk();
+        } else if self.last_apps_dir_check.elapsed() >= Duration::from_secs(2) {
+            self.last_apps_dir_check = Instant::now();
+            let dir_sig = desktop_dirs_signature();
+            if dir_sig != self.last_apps_dir_sig {
+                self.refresh_apps_from_disk();
+            }
         }
         let mtime = Config::config_modified_nanos();
         if mtime == 0 || mtime == *last_mtime {
@@ -1435,13 +3386,18 @@ impl VeloxState {
         let wp_changed = next.wallpaper_preset != self.config.wallpaper_preset
             || next.wallpaper_path != self.config.wallpaper_path
             || next.use_custom_wallpaper != self.config.use_custom_wallpaper;
+        let multi_bar_changed = next.multi_monitor_taskbar != self.config.multi_monitor_taskbar
+            || next.taskbar_single_tray != self.config.taskbar_single_tray;
         let layout_changed = next.panel_position != self.config.panel_position
             || next.shelf_style != self.config.shelf_style
             || next.panel_height != self.config.panel_height
             || next.gap_px != self.config.gap_px
             || (next.master_ratio - self.config.master_ratio).abs() > 0.005
             || next.layout_mode != self.config.layout_mode
-            || next.auto_tile != self.config.auto_tile;
+            || next.auto_tile != self.config.auto_tile
+            || multi_bar_changed
+            || next.taskbar_dynamic_width != self.config.taskbar_dynamic_width
+            || next.min_window_size != self.config.min_window_size;
 
         self.sys.send(SysCommand::SetAutoRouteRoles {
             enabled: next.auto_route_audio_roles,
@@ -1457,6 +3413,22 @@ impl VeloxState {
             is_comms: false,
             target_sink: next.media_output_device.clone(),
         });
+        self.sys.send(SysCommand::RouteInputRole {
+            is_comms: true,
+            target_source: next.comms_input_device.clone(),
+        });
+        self.sys.send(SysCommand::RouteInputRole {
+            is_comms: false,
+            target_source: next.media_input_device.clone(),
+        });
+        self.sys.send(SysCommand::SetVirtualRoleDevices {
+            enabled: next.enable_virtual_role_devices,
+        });
+        if next.audio_app_role_overrides != self.config.audio_app_role_overrides {
+            self.sys.send(SysCommand::SetAudioRoleOverrides {
+                overrides: next.audio_app_role_overrides.clone(),
+            });
+        }
         if next.disabled_audio_sinks != self.config.disabled_audio_sinks
             || next.disabled_audio_sources != self.config.disabled_audio_sources
         {
@@ -1509,6 +3481,14 @@ impl VeloxState {
             || next.battery_saver_modeset != self.config.battery_saver_modeset
             || next.seamless_refresh_overlay != self.config.seamless_refresh_overlay
             || next.show_refresh_overlay != self.config.show_refresh_overlay
+            || next.dynamic_brightness_mode != self.config.dynamic_brightness_mode
+            || (next.dynamic_contrast_strength - self.config.dynamic_contrast_strength).abs() > 0.005
+            || (next.dynamic_black_floor - self.config.dynamic_black_floor).abs() > 0.005
+            || (next.dynamic_visibility_boost - self.config.dynamic_visibility_boost).abs() > 0.005
+            || next.dynamic_power_backlight_sync != self.config.dynamic_power_backlight_sync
+            || next.dynamic_brightness_in_games != self.config.dynamic_brightness_in_games
+            || next.va_burnin_guard != self.config.va_burnin_guard
+            || (next.idle_dim_level - self.config.idle_dim_level).abs() > 0.005
             || next.monitors != self.config.monitors;
         let mem_changed = next.auto_clean_ram_cache != self.config.auto_clean_ram_cache
             || next.ram_cache_threshold_pct != self.config.ram_cache_threshold_pct
@@ -1517,7 +3497,33 @@ impl VeloxState {
         let freeze_changed = next.freeze_hidden_windows != self.config.freeze_hidden_windows;
         let update_changed = next.github_update_repo != self.config.github_update_repo
             || next.check_github_updates != self.config.check_github_updates;
+        let kb_changed = next.kb_layout != self.config.kb_layout
+            || next.kb_variant != self.config.kb_variant
+            || next.kb_model != self.config.kb_model
+            || next.kb_options != self.config.kb_options
+            || next.kb_extra_layouts != self.config.kb_extra_layouts;
+        let dsp_changed = next.audio_prevent_clipping != self.config.audio_prevent_clipping
+            || next.audio_dsp_enabled != self.config.audio_dsp_enabled
+            || next.audio_dsp_apply_to_comms != self.config.audio_dsp_apply_to_comms
+            || next.audio_dsp_quantum != self.config.audio_dsp_quantum
+            || next.audio_dsp_sample_rate != self.config.audio_dsp_sample_rate
+            || next.audio_active_device_profile != self.config.audio_active_device_profile
+            || next.audio_device_profiles != self.config.audio_device_profiles
+            || next.audio_device_states != self.config.audio_device_states
+            || next.audio_recent_output_devices != self.config.audio_recent_output_devices
+            || next.audio_custom_profile_overrides != self.config.audio_custom_profile_overrides
+            || next.to_dsp_params() != self.config.to_dsp_params();
         self.config = next;
+        if dsp_changed {
+            self.sys.sync_audio_dsp_from_config(&self.config);
+            self.refresh_system_snapshot();
+        }
+        if multi_bar_changed {
+            self.ui.clear_extra_panels();
+        }
+        if kb_changed {
+            self.apply_keyboard_config();
+        }
         self.notif_svc.apply_config(&self.config);
         self.notif_snap = self.notif_svc.snapshot();
         if freeze_changed {
@@ -1554,6 +3560,15 @@ impl VeloxState {
                 .map(|m| m.name.clone())
             {
                 self.promote_primary_output(&primary);
+            }
+            if !self.config.dynamic_brightness_mode.is_active()
+                || !self.config.dynamic_power_backlight_sync
+            {
+                self.sync_dynamic_backlight_target(None);
+            }
+            if !self.config.dynamic_brightness_mode.is_active() {
+                self.live_dyn_power_saved_pct = 0;
+                self.live_dyn_gain_pct = 100;
             }
             self.display_config_dirty = true;
         }
@@ -1596,9 +3611,11 @@ impl VeloxState {
     }
 
     pub fn spawn_restored_windows(&mut self) {
-        if self.pending_restores.is_empty() {
+        if self.restored_windows_spawned || self.pending_restores.is_empty() {
             return;
         }
+        self.restored_windows_spawned = true;
+        self.restore_deadline = Some(Instant::now() + Duration::from_secs(35));
         for i in 0..self.pending_restores.len() {
             let cmd = self.pending_restores[i].entry.cmdline.clone();
             if let Some(pid) = self.spawn_command_with_env(&cmd) {
@@ -1753,6 +3770,51 @@ impl VeloxState {
         self.is_terminal_window(win)
     }
 
+    pub fn apply_keyboard_config(&mut self) {
+        let kb_layouts = self.config.effective_kb_layouts_csv();
+        let kb_variants = self.config.effective_kb_variants_csv();
+        let kb_model = if self.config.kb_model.trim().is_empty() {
+            "pc105".to_string()
+        } else {
+            self.config.kb_model.trim().to_string()
+        };
+        let kb_opts = if self.config.kb_options.trim().is_empty() {
+            None
+        } else {
+            Some(self.config.kb_options.trim().to_string())
+        };
+        let xkb_cfg = XkbConfig {
+            rules: "",
+            model: &kb_model,
+            layout: &kb_layouts,
+            variant: &kb_variants,
+            options: kb_opts,
+        };
+        let kbd = self.keyboard.clone();
+        if let Err(err) = kbd.set_xkb_config(self, xkb_cfg) {
+            tracing::warn!(
+                ?err,
+                layout = %kb_layouts,
+                variant = %kb_variants,
+                "Failed to apply XKB keyboard layout; retaining current keymap"
+            );
+        } else {
+            tracing::info!(
+                layout = %kb_layouts,
+                variant = %kb_variants,
+                "Applied live XKB keyboard layout"
+            );
+        }
+        crate::keyboard::sync_xwayland_keymap(
+            self.x11_display.as_deref(),
+            &kb_model,
+            &kb_layouts,
+            &kb_variants,
+            &self.config.kb_options,
+        );
+        self.needs_redraw = true;
+    }
+
     fn read_selection_into_slot(
         &mut self,
         from_primary: bool,
@@ -1887,9 +3949,7 @@ impl VeloxState {
             .map(|d| d.as_millis() as u32)
             .unwrap_or(0);
         let under = self.surface_under(pos);
-        let pointer = self.pointer.clone();
-        pointer.motion(
-            self,
+        self.pointer_motion(
             under,
             &MotionEvent {
                 location: pos,
@@ -1897,27 +3957,18 @@ impl VeloxState {
                 time,
             },
         );
-        pointer.frame(self);
-        pointer.button(
-            self,
-            &ButtonEvent {
-                button: 0x112,
-                state: ButtonState::Pressed,
-                serial: serial1,
-                time,
-            },
-        );
-        pointer.frame(self);
-        pointer.button(
-            self,
-            &ButtonEvent {
-                button: 0x112,
-                state: ButtonState::Released,
-                serial: serial2,
-                time: time.saturating_add(1),
-            },
-        );
-        pointer.frame(self);
+        self.pointer_button(&ButtonEvent {
+            button: 0x112,
+            state: ButtonState::Pressed,
+            serial: serial1,
+            time,
+        });
+        self.pointer_button(&ButtonEvent {
+            button: 0x112,
+            state: ButtonState::Released,
+            serial: serial2,
+            time: time.saturating_add(1),
+        });
         self.needs_redraw = true;
     }
 
@@ -2164,9 +4215,36 @@ impl VeloxState {
         }
     }
 
+    pub fn remember_current_device_audio_state(&mut self, bt_mode: Option<&str>) {
+        let hw_sink = self.sys_snap.effective_hardware_output_sink_name();
+        if hw_sink.is_empty() {
+            return;
+        }
+        let (vol, muted) = self.sys_snap.default_output_vol();
+        let eff_vol = self.config.saved_volume_pct.or(Some(vol));
+        let eff_muted = self.config.saved_muted.or(Some(muted));
+        let resolved_bt_mode = bt_mode.map(str::to_string).or_else(|| {
+            let key = crate::config::canonical_audio_device_key(&hw_sink);
+            self.sys_snap
+                .bt_audio_devices
+                .iter()
+                .find(|b| key.contains(&b.mac.replace(':', "_").to_ascii_lowercase()))
+                .map(|b| b.active_mode.clone())
+        });
+        self.config.record_recent_output_device(&hw_sink);
+        self.config.remember_device_audio_state(
+            &hw_sink,
+            eff_vol,
+            eff_muted,
+            resolved_bt_mode.as_deref(),
+        );
+    }
+
     pub fn persist_hardware_if_dirty(&mut self) {
         if std::mem::take(&mut self.hardware_dirty) {
+            self.remember_current_device_audio_state(None);
             self.save_config_with_feedback();
+            self.sys.sync_audio_dsp_from_config(&self.config);
         }
     }
 
@@ -2295,14 +4373,119 @@ impl VeloxState {
             .or_else(|| self.outputs.first().cloned())
     }
 
+    pub fn taskbar_outputs_and_roles(&self) -> Vec<(Output, PanelSpanRole)> {
+        if self.outputs.is_empty() {
+            return Vec::new();
+        }
+        if self.outputs.len() == 1 || self.config.multi_monitor_taskbar == MultiMonitorTaskbarMode::PrimaryOnly {
+            return vec![(self.outputs[0].clone(), PanelSpanRole::Full)];
+        }
+        match self.config.multi_monitor_taskbar {
+            MultiMonitorTaskbarMode::PrimaryOnly => {
+                vec![(self.outputs[0].clone(), PanelSpanRole::Full)]
+            }
+            MultiMonitorTaskbarMode::IndependentAll => {
+                let mut ordered: Vec<(i32, Output)> = self
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| {
+                        let x = self
+                            .active_space()
+                            .output_geometry(o)
+                            .map(|g| g.loc.x)
+                            .unwrap_or(i as i32 * 1920);
+                        (x, o.clone())
+                    })
+                    .collect();
+                ordered.sort_by_key(|(x, _)| *x);
+                let len = ordered.len();
+                ordered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (_, out))| {
+                        let role = if self.config.taskbar_single_tray && len > 1 && idx + 1 < len {
+                            PanelSpanRole::AppsOnlyLeft
+                        } else {
+                            PanelSpanRole::Full
+                        };
+                        (out, role)
+                    })
+                    .collect()
+            }
+            MultiMonitorTaskbarMode::SpannedAcross => {
+                let mut ordered: Vec<(i32, Output)> = self
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| {
+                        let x = self
+                            .active_space()
+                            .output_geometry(o)
+                            .map(|g| g.loc.x)
+                            .unwrap_or(i as i32 * 1920);
+                        (x, o.clone())
+                    })
+                    .collect();
+                ordered.sort_by_key(|(x, _)| *x);
+                let len = ordered.len();
+                ordered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (_, out))| {
+                        let role = if len <= 1 {
+                            PanelSpanRole::Full
+                        } else if idx == 0 {
+                            PanelSpanRole::SpanLeft
+                        } else if idx + 1 == len {
+                            PanelSpanRole::SpanRight
+                        } else {
+                            PanelSpanRole::SpanMiddle
+                        };
+                        (out, role)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub fn panel_role_for_output(&self, output: &Output) -> Option<PanelSpanRole> {
+        self.taskbar_outputs_and_roles()
+            .into_iter()
+            .find(|(o, _)| o == output)
+            .map(|(_, role)| role)
+    }
+
+    pub fn output_has_taskbar(&self, output: &Output) -> bool {
+        self.panel_role_for_output(output).is_some()
+    }
+
+    pub fn panel_output_filter_for_output(&self, output: &Output) -> Option<String> {
+        if self.config.taskbar_per_monitor_windows
+            && self.outputs.len() > 1
+            && self.config.multi_monitor_taskbar != MultiMonitorTaskbarMode::PrimaryOnly
+        {
+            Some(output.name())
+        } else {
+            None
+        }
+    }
+
     pub fn usable_rect_for_output(&self, output: &Output) -> Rectangle<i32, Logical> {
         let Some(out_geo) = self.active_space().output_geometry(output) else {
             return Rectangle::new((0, 0).into(), (1280, 720).into());
         };
         let non_exclusive = layer_map_for_output(output).non_exclusive_zone();
-        let is_primary = self.outputs.first() == Some(output);
-        let (panel_top, panel_bottom) = if is_primary {
-            let extra = if self.config.shelf_style == ShelfStyle::Floating {
+        let has_panel = self.output_has_taskbar(output);
+        let (panel_top, panel_bottom) = if has_panel {
+            let dynamic_classic = self.config.dynamic_classic_on_expand
+                && self.has_expanded_non_game_on_output(output);
+            let effective_style = if dynamic_classic {
+                ShelfStyle::Full
+            } else {
+                self.config.shelf_style
+            };
+            let extra = if effective_style == ShelfStyle::Floating {
                 10
             } else {
                 0
@@ -2383,7 +4566,12 @@ impl VeloxState {
             Some(out) => self.usable_rect_for_output(&out),
             None => self.usable_rect_for_window(win),
         };
-        clamp_rect_to_bounds(rect, bounds)
+        let (min_w, min_h) = if fullscreen {
+            (200, 140)
+        } else {
+            self.config.effective_min_window_size()
+        };
+        clamp_rect_to_bounds_with_min(rect, bounds, min_w, min_h)
     }
 
     /// Constrains interactive window drag positions so the titlebar/grab strip stays reachable on outputs.
@@ -2452,10 +4640,10 @@ impl VeloxState {
             .and_then(|o| self.active_space().output_geometry(&o))
             .unwrap_or(usable);
 
-        // Skip pulling origin during an in-flight pre-unfullscreen frame while resize configure is pending.
+        // Skip pulling origin during an in-flight pre-unfullscreen or snap frame while resize configure is pending.
+        let is_snapped = Self::window_meta(win).snapped.is_some();
         let waiting_for_resize_ack = configured.is_some_and(|c| c.size != geom.size)
-            && geom.size.w >= out_geo.size.w
-            && geom.size.h >= out_geo.size.h;
+            && (is_snapped || (geom.size.w >= out_geo.size.w && geom.size.h >= out_geo.size.h));
         if waiting_for_resize_ack {
             Self::window_meta_mut(win).restore_clamp_commits = clamp_commits.max(2);
             return;
@@ -2463,7 +4651,8 @@ impl VeloxState {
         Self::window_meta_mut(win).unfullscreen_hold_until = None;
 
         let current_rect = Rectangle::new(loc, geom.size);
-        let clamped = clamp_rect_to_bounds(current_rect, usable);
+        let (cfg_min_w, cfg_min_h) = self.config.effective_min_window_size();
+        let clamped = clamp_rect_to_bounds_with_min(current_rect, usable, cfg_min_w, cfg_min_h);
         if clamped.loc != loc {
             self.active_space_mut()
                 .map_element(win.clone(), clamped.loc, false);
@@ -2594,6 +4783,151 @@ impl VeloxState {
             .map(|tl| FocusTarget::Wayland(tl.wl_surface().clone()))
     }
 
+    pub fn is_focusable_x11_override_redirect_parts(
+        window_type: Option<WmWindowType>,
+        w: i32,
+        h: i32,
+        input_hint: Option<bool>,
+    ) -> bool {
+        let type_ok = matches!(
+            window_type,
+            None | Some(WmWindowType::Normal | WmWindowType::Dialog)
+        );
+        let size_ok = w >= 140 && h >= 80;
+        let input_ok = input_hint.unwrap_or(true);
+        type_ok && size_ok && input_ok
+    }
+
+    pub fn is_focusable_x11_override_redirect_for_output(
+        window_type: Option<WmWindowType>,
+        w: i32,
+        h: i32,
+        input_hint: Option<bool>,
+        output_size: Option<Size<i32, Logical>>,
+    ) -> bool {
+        if !Self::is_focusable_x11_override_redirect_parts(window_type, w, h, input_hint) {
+            return false;
+        }
+        // Fullscreen-covering untyped override-redirect layers (e.g. compositor/game overlays or
+        // hidden Wine frame proxies) must never capture click/keyboard focus over the game itself.
+        if window_type != Some(WmWindowType::Dialog) {
+            if let Some(os) = output_size {
+                if os.w > 0 && os.h > 0 && w >= os.w - 4 && h >= os.h - 4 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn is_focusable_x11_override_redirect(x11: &X11Surface) -> bool {
+        let sz = x11.geometry().size;
+        let app_low = x11.class().to_ascii_lowercase();
+        let inst_low = x11.instance().to_ascii_lowercase();
+        if app_low == "steam"
+            || app_low == "steamwebhelper"
+            || inst_low == "steam"
+            || inst_low == "steamwebhelper"
+        {
+            return false;
+        }
+        Self::is_focusable_x11_override_redirect_parts(
+            x11.window_type(),
+            sz.w,
+            sz.h,
+            x11.hints().and_then(|h| h.input),
+        )
+    }
+
+    pub fn is_focusable_x11_override_redirect_in_state(&self, x11: &X11Surface) -> bool {
+        if !Self::is_focusable_x11_override_redirect(x11) {
+            return false;
+        }
+        let sz = x11.geometry().size;
+        let out_sz = self
+            .active_space()
+            .elements()
+            .find(|w| w.x11_surface() == Some(x11))
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.focused_output())
+            .and_then(|o| self.active_space().output_geometry(&o))
+            .map(|g| g.size);
+        Self::is_focusable_x11_override_redirect_for_output(
+            x11.window_type(),
+            sz.w,
+            sz.h,
+            x11.hints().and_then(|h| h.input),
+            out_sz,
+        )
+    }
+
+    fn target_matches_window(win: &Window, target: &FocusTarget) -> bool {
+        match target {
+            FocusTarget::X11(x) => win.x11_surface() == Some(x),
+            FocusTarget::Wayland(s) => {
+                Self::window_wl_surface(win).is_some_and(|root| root == Self::root_wl_surface(s))
+            }
+        }
+    }
+
+    /// Returns true if `target` belongs to `game_win`, an `override_redirect` X11 popup,
+    /// or a workspace window stacked above `game_win` (such as an in-game verification dialog).
+    pub fn target_is_game_or_overlay(&self, game_win: &Window, target: &FocusTarget) -> bool {
+        if Self::target_matches_window(game_win, target) {
+            return true;
+        }
+        if let FocusTarget::X11(x) = target {
+            if x.is_override_redirect() {
+                return true;
+            }
+        }
+        for w in self.active_space().elements().rev() {
+            if w == game_win {
+                break;
+            }
+            let m = Self::window_meta(w);
+            let hidden = m.minimized || m.show_desktop_hidden;
+            drop(m);
+            if !hidden && Self::target_matches_window(w, target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn focus_override_redirect_x11(&mut self, x11: &X11Surface) {
+        if !self.is_focusable_x11_override_redirect_in_state(x11) {
+            return;
+        }
+        if let Some(prev) = self.focused_window() {
+            if let Some(old_surf) = Self::window_wl_surface(&prev) {
+                with_pointer_constraint(&old_surf, &self.pointer, |constraint| {
+                    if let Some(c) = constraint {
+                        if c.is_active() {
+                            c.deactivate();
+                        }
+                    }
+                });
+            }
+        }
+        let target_win = self
+            .active_space()
+            .elements()
+            .find(|w| w.x11_surface() == Some(x11))
+            .cloned();
+        if let Some(ref win) = target_win {
+            self.active_space_mut().raise_element(win, false);
+        }
+        if let Some(ref mut xwm) = self.xwm {
+            let _ = xwm.raise_window(x11);
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let kbd = self.keyboard.clone();
+        kbd.set_focus(self, Some(FocusTarget::X11(x11.clone())), serial);
+        self.sync_focused_pointer_constraint();
+        self.needs_redraw = true;
+    }
+
     pub fn workspace_counts(&self) -> [usize; NUM_WORKSPACES] {
         std::array::from_fn(|i| {
             self.workspaces[i]
@@ -2610,7 +4944,7 @@ impl VeloxState {
     }
 
     pub fn active_ws_ordered_windows(&self) -> Vec<Window> {
-        let mut wins: Vec<(usize, u64, usize, Window)> = self
+        let mut wins: Vec<(usize, usize, u64, usize, Window)> = self
             .active_space()
             .elements()
             .filter(|w| !Self::window_meta(w).override_redirect)
@@ -2618,6 +4952,7 @@ impl VeloxState {
             .map(|(idx, win)| {
                 let meta = Self::window_meta(win);
                 (
+                    meta.taskbar_manual_order.unwrap_or(usize::MAX),
                     meta.order_hint.unwrap_or(usize::MAX),
                     meta.taskbar_order,
                     idx,
@@ -2625,17 +4960,67 @@ impl VeloxState {
                 )
             })
             .collect();
-        wins.sort_by_key(|(hint, seq, idx, _)| (*hint, *seq, *idx));
-        wins.into_iter().map(|(_, _, _, w)| w).collect()
+        wins.sort_by_key(|(manual, hint, seq, idx, _)| (*manual, *hint, *seq, *idx));
+        wins.into_iter().map(|(_, _, _, _, w)| w).collect()
+    }
+
+    /// Reorders an open window button horizontally on the taskbar without disturbing on-screen layout panes.
+    pub fn move_window_taskbar_slot(&mut self, from_ws_idx: usize, to_ws_idx: usize) -> Option<usize> {
+        let mut ordered = self.active_ws_ordered_windows();
+        if from_ws_idx >= ordered.len() || ordered.len() < 2 {
+            return None;
+        }
+        let target = to_ws_idx.min(ordered.len() - 1);
+        if from_ws_idx == target {
+            return Some(target);
+        }
+        let moved = ordered.remove(from_ws_idx);
+        ordered.insert(target, moved);
+        for (slot, win) in ordered.iter().enumerate() {
+            Self::window_meta_mut(win).taskbar_manual_order = Some(slot);
+        }
+        self.needs_redraw = true;
+        Some(target)
     }
 
     pub fn taskbar_windows(&self) -> Vec<TaskWindowInfo> {
         let focused = self.focused_window();
         self.active_ws_ordered_windows()
             .into_iter()
-            .map(|win| {
+            .enumerate()
+            .map(|(ws_index, win)| {
                 let meta = Self::window_meta(&win);
                 let is_terminal = self.is_terminal_window(&win);
+                let app_id = Self::window_app_id(&win);
+                let app_lower = app_id.to_ascii_lowercase();
+                let stem = app_lower.strip_suffix(".desktop").unwrap_or(&app_lower);
+                let icon_name = self
+                    .apps
+                    .iter()
+                    .find(|a| {
+                        let a_stem = a
+                            .id
+                            .strip_suffix(".desktop")
+                            .unwrap_or(&a.id)
+                            .to_ascii_lowercase();
+                        let exec_base = a
+                            .exec_args
+                            .first()
+                            .and_then(|e| std::path::Path::new(e).file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        !stem.is_empty()
+                            && (a_stem == stem
+                                || exec_base == stem
+                                || a.name.to_ascii_lowercase() == stem)
+                    })
+                    .map(|a| a.icon_name.clone())
+                    .unwrap_or_default();
+                let output_name = self
+                    .output_for_window(&win)
+                    .map(|o| o.name())
+                    .unwrap_or_default();
                 TaskWindowInfo {
                     title: Self::window_title(&win),
                     focused: !meta.minimized && focused.as_ref() == Some(&win),
@@ -2645,6 +5030,10 @@ impl VeloxState {
                     maximized: meta.maximized || meta.fullscreen,
                     is_terminal,
                     minimal_view: meta.minimal_view && self.config.minimal_view_enabled,
+                    app_id,
+                    icon_name,
+                    ws_index,
+                    output_name,
                 }
             })
             .collect()
@@ -2662,6 +5051,10 @@ impl VeloxState {
             for (idx_in_ws, win) in elems.iter().enumerate().rev() {
                 let meta = Self::window_meta(win);
                 let is_terminal = self.is_terminal_window(win);
+                let output_name = self
+                    .output_for_window_in_ws(ws_idx, win)
+                    .map(|o| o.name())
+                    .unwrap_or_default();
                 out.push(GlobalWindowInfo {
                     workspace: ws_idx,
                     index_in_ws: idx_in_ws,
@@ -2673,6 +5066,7 @@ impl VeloxState {
                     maximized: meta.maximized || meta.fullscreen,
                     is_terminal,
                     minimal_view: meta.minimal_view && self.config.minimal_view_enabled,
+                    output_name,
                 });
             }
         };
@@ -2683,6 +5077,41 @@ impl VeloxState {
             }
         }
         out
+    }
+
+    pub fn active_alt_tab_output_name(&self) -> Option<String> {
+        if !self.ui.active_alt_tab_output_name.is_empty()
+            && self
+                .outputs
+                .iter()
+                .any(|o| o.name() == self.ui.active_alt_tab_output_name)
+        {
+            Some(self.ui.active_alt_tab_output_name.clone())
+        } else {
+            self.focused_output().map(|o| o.name())
+        }
+    }
+
+    pub fn alt_tab_windows_list(&self) -> Vec<GlobalWindowInfo> {
+        let all = self.global_windows_list();
+        if !self.config.alt_tab_current_monitor_only || self.outputs.len() <= 1 {
+            return all;
+        }
+        let Some(target_out) = self.active_alt_tab_output_name() else {
+            return all;
+        };
+        let filtered: Vec<GlobalWindowInfo> = all
+            .iter()
+            .filter(|w| w.output_name.is_empty() || w.output_name == target_out)
+            .cloned()
+            .collect();
+        if filtered.len() <= 1 && all.len() > 1 {
+            all
+        } else if filtered.is_empty() {
+            all
+        } else {
+            filtered
+        }
     }
 
     pub fn window_min_size(win: &Window) -> Size<i32, Logical> {
@@ -2735,6 +5164,7 @@ impl VeloxState {
     pub fn window_under_point(&self, pos: Point<f64, Logical>) -> Option<(Window, Option<usize>)> {
         let ordered = self.active_ws_ordered_windows();
         let pt = pos.to_i32_round();
+        let bw = self.config.border_width.clamp(0, 4);
         for win in self.active_space().elements().rev() {
             let meta = Self::window_meta(win);
             if meta.minimized || meta.show_desktop_hidden {
@@ -2744,18 +5174,44 @@ impl VeloxState {
                 && !meta.override_redirect
                 && meta.minimal_view
                 && self.config.minimal_view_enabled;
+            let is_fullscreen = meta.fullscreen;
+            let is_or = meta.override_redirect;
             drop(meta);
+            if is_or
+                && !win
+                    .x11_surface()
+                    .is_some_and(|x| self.is_focusable_x11_override_redirect_in_state(x))
+            {
+                continue;
+            }
             let Some(rect) = self.window_effective_rect_in_ws(self.active_workspace, win) else {
                 continue;
             };
             let hit = if is_minimal {
                 rect.contains(pt)
             } else {
+                let geom = win.geometry();
                 let win_loc = rect.loc;
-                let render_loc = win_loc - win.geometry().loc;
-                let mut bbox = win.bbox_with_popups();
-                bbox.loc += render_loc;
-                bbox.to_f64().contains(pos)
+                let render_loc = win_loc - geom.loc;
+                // First check exact Wayland/popup surface input region (excludes transparent CSD shadows).
+                let surface_hit = win
+                    .surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL)
+                    .is_some();
+                if surface_hit {
+                    true
+                } else if is_or {
+                    // Never fall back to raw bounding geometry for transparent/unshaped
+                    // override-redirect overlays, so background/game clicks pass through cleanly.
+                    false
+                } else {
+                    // Fallback to visible window geometry (+ SSD border width) for X11 or solid frame edge clicks.
+                    let pad = if is_fullscreen { 0 } else { bw };
+                    let visible_rect = Rectangle::new(
+                        (win_loc.x - pad, win_loc.y - pad).into(),
+                        (rect.size.w + pad * 2, rect.size.h + pad * 2).into(),
+                    );
+                    visible_rect.to_f64().contains(pos)
+                }
             };
             if hit {
                 let idx = ordered.iter().position(|w| w == win);
@@ -2874,7 +5330,7 @@ impl VeloxState {
     }
 
     pub fn commit_alt_tab(&mut self) {
-        let list = self.global_windows_list();
+        let list = self.alt_tab_windows_list();
         let idx = self.ui.alt_tab_index;
         self.ui.close_popup();
         if let Some(item) = list.get(idx) {
@@ -2913,6 +5369,21 @@ impl VeloxState {
                         self.cursor_dirty = true;
                     }
                 }
+                if self.pointer_mutex_depth == 0 && !self.is_pointer_grabbed() && !self.ui.is_popup_open() {
+                    let under = self.surface_under(self.pointer_location);
+                    if let Some((target, origin)) = under {
+                        if Self::target_matches_window(&w, &target) {
+                            self.pointer_motion(
+                                Some((target, origin)),
+                                &MotionEvent {
+                                    location: self.pointer_location,
+                                    serial: SERIAL_COUNTER.next_serial(),
+                                    time: 0,
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
         self.needs_redraw = true;
@@ -2922,28 +5393,38 @@ impl VeloxState {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
-        if let Some(output) = self.outputs.first() {
+        let target_output = self
+            .output_at_point(pos)
+            .or_else(|| self.outputs.first().cloned());
+
+        if let Some(ref output) = target_output {
+            let out_loc = self
+                .active_space()
+                .output_geometry(output)
+                .map(|g| g.loc)
+                .unwrap_or_default();
+            let rel_pos = pos - out_loc.to_f64();
             let map = layer_map_for_output(output);
             for kind in [
                 smithay::wayland::shell::wlr_layer::Layer::Overlay,
                 smithay::wayland::shell::wlr_layer::Layer::Top,
             ] {
-                if let Some(layer) = map.layer_under(kind, pos) {
+                if let Some(layer) = map.layer_under(kind, rel_pos) {
                     let loc = map.layer_geometry(layer).map(|g| g.loc).unwrap_or_default();
                     if let Some((s, p)) =
-                        layer.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL)
+                        layer.surface_under(rel_pos - loc.to_f64(), WindowSurfaceType::ALL)
                     {
-                        return Some((FocusTarget::Wayland(s), (p + loc).to_f64()));
+                        return Some((FocusTarget::Wayland(s), (p + loc + out_loc).to_f64()));
                     }
                 }
             }
         }
 
-        // Hit-test front-to-back skipping minimized windows, honoring popups via bbox_with_popups().
+        // Hit-test front-to-back skipping minimized/Show-Desktop hidden windows, honoring popups & CSD offsets.
         let pt = pos.to_i32_round();
         for window in self.active_space().elements().rev() {
             let meta = Self::window_meta(window);
-            if meta.minimized {
+            if meta.minimized || meta.show_desktop_hidden {
                 continue;
             }
             if !meta.fullscreen
@@ -2974,14 +5455,44 @@ impl VeloxState {
             if let Some((s, p)) =
                 window.surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL)
             {
+                let surface_origin = (p + render_loc).to_f64();
+                debug_assert!(
+                    (pos.x - surface_origin.x).is_finite()
+                        && (pos.y - surface_origin.y).is_finite(),
+                    "Surface hit-test coordinates must remain finite"
+                );
                 let target = if let Some(x11) = window.x11_surface() {
                     FocusTarget::X11(x11.clone())
                 } else {
                     FocusTarget::Wayland(s)
                 };
-                return Some((target, (p + render_loc).to_f64()));
+                return Some((target, surface_origin));
             }
         }
+
+        if let Some(ref output) = target_output {
+            let out_loc = self
+                .active_space()
+                .output_geometry(output)
+                .map(|g| g.loc)
+                .unwrap_or_default();
+            let rel_pos = pos - out_loc.to_f64();
+            let map = layer_map_for_output(output);
+            for kind in [
+                smithay::wayland::shell::wlr_layer::Layer::Bottom,
+                smithay::wayland::shell::wlr_layer::Layer::Background,
+            ] {
+                if let Some(layer) = map.layer_under(kind, rel_pos) {
+                    let loc = map.layer_geometry(layer).map(|g| g.loc).unwrap_or_default();
+                    if let Some((s, p)) =
+                        layer.surface_under(rel_pos - loc.to_f64(), WindowSurfaceType::ALL)
+                    {
+                        return Some((FocusTarget::Wayland(s), (p + loc + out_loc).to_f64()));
+                    }
+                }
+            }
+        }
+
         None
     }
 
@@ -3031,6 +5542,26 @@ impl VeloxState {
             if win_is_pinned {
                 self.active_space_mut().raise_element(win, activate_space);
                 if let Some(x11) = win.x11_surface() {
+                    raised_x11.push(x11.clone());
+                }
+            }
+        }
+        if let Some(parent_xid) = win.x11_surface().map(|x| x.window_id()) {
+            let transient_children: Vec<Window> = self
+                .active_space()
+                .elements()
+                .filter(|w| {
+                    let m = Self::window_meta(w);
+                    !m.minimized
+                        && !m.override_redirect
+                        && w.x11_surface()
+                            .is_some_and(|x| x.is_transient_for() == Some(parent_xid))
+                })
+                .cloned()
+                .collect();
+            for cw in transient_children {
+                self.active_space_mut().raise_element(&cw, false);
+                if let Some(x11) = cw.x11_surface() {
                     raised_x11.push(x11.clone());
                 }
             }
@@ -3119,7 +5650,7 @@ impl VeloxState {
             }
             if let Some(target) = Self::window_focus_target(&win) {
                 keyboard.set_focus(self, Some(target.clone()), serial);
-                if !self.ui.is_popup_open() {
+                if !self.ui.is_popup_open() && !self.is_window_unresponsive(&win) {
                     if let Some(surf) = target.wl_surface() {
                         with_pointer_constraint(&surf, &self.pointer, |constraint| {
                             if let Some(c) = constraint {
@@ -3131,6 +5662,7 @@ impl VeloxState {
                     }
                 }
             }
+            self.clamp_pointer_to_active_game_bounds();
         } else {
             keyboard.set_focus(self, None, serial);
         }
@@ -3152,6 +5684,9 @@ impl VeloxState {
     }
 
     pub fn close_window(&self, window: &Window) {
+        Self::window_meta_mut(window)
+            .close_requested_at
+            .get_or_insert_with(Instant::now);
         if let Some(tl) = window.toplevel() {
             tl.send_close();
         } else if let Some(x11) = window.x11_surface() {
@@ -3175,6 +5710,69 @@ impl VeloxState {
             .cloned();
         self.focus_window(top);
         self.relayout_active_workspace();
+        self.wake_workspace_views();
+        self.needs_redraw = true;
+    }
+
+    /// Closes an extra desktop view created past the configured base desktop count,
+    /// cleanly migrating its windows to the previous workspace and compacting trailing views.
+    pub fn close_workspace(&mut self, idx: usize) {
+        let initial_ws = self.config.effective_initial_visible_workspaces();
+        let highest_occupied = (0..NUM_WORKSPACES)
+            .rev()
+            .find(|&ws| {
+                ws == self.active_workspace
+                    || self.workspaces[ws]
+                        .elements()
+                        .any(|w| !Self::window_meta(w).override_redirect)
+            })
+            .unwrap_or(0);
+        let shown_ws = self
+            .ui
+            .visible_workspace_count
+            .max(initial_ws)
+            .max(highest_occupied + 1)
+            .clamp(1, NUM_WORKSPACES);
+        if idx < initial_ws || idx >= shown_ws || shown_ws <= 1 {
+            return;
+        }
+        let dest_ws = idx.saturating_sub(1);
+
+        let closing_wins: Vec<Window> = self.workspaces[idx].elements().cloned().collect();
+        for win in closing_wins {
+            Self::window_meta_mut(&win).last_configured_rect = None;
+            self.workspaces[idx].unmap_elem(&win);
+            self.workspaces[dest_ws].map_element(win, (32, 48), false);
+        }
+        for ws in (idx + 1)..shown_ws {
+            let shifted: Vec<Window> = self.workspaces[ws].elements().cloned().collect();
+            for win in shifted {
+                Self::window_meta_mut(&win).last_configured_rect = None;
+                self.workspaces[ws].unmap_elem(&win);
+                self.workspaces[ws - 1].map_element(win, (32, 48), false);
+            }
+        }
+        self.ui.visible_workspace_count = (shown_ws - 1).max(initial_ws);
+        self.ui.clear_workspace_hover_state();
+
+        if self.active_workspace == idx {
+            self.active_workspace = dest_ws;
+        } else if self.active_workspace > idx {
+            self.active_workspace -= 1;
+        }
+        for ws in dest_ws..shown_ws {
+            self.relayout_workspace(ws);
+        }
+        let top = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                let m = Self::window_meta(w);
+                !m.override_redirect && !m.minimized
+            })
+            .last()
+            .cloned();
+        self.focus_window(top);
         self.wake_workspace_views();
         self.needs_redraw = true;
     }
@@ -3301,20 +5899,184 @@ impl VeloxState {
         }
 
         if let Some((_, other)) = best {
-            let loc_a = self.active_space().element_location(&current).unwrap_or_default();
-            let loc_b = self.active_space().element_location(&other).unwrap_or_default();
-            Self::window_meta_mut(&current).last_configured_rect = None;
-            Self::window_meta_mut(&other).last_configured_rect = None;
-            self.active_space_mut()
-                .map_element(current.clone(), loc_b, false);
-            self.active_space_mut().map_element(other, loc_a, false);
+            self.swap_windows_order(&current, &other);
             self.focus_window(Some(current));
             self.needs_redraw = true;
         }
     }
 
+    pub fn swap_windows_order(&mut self, win_a: &Window, win_b: &Window) {
+        if win_a == win_b {
+            return;
+        }
+        // First normalize deterministic order_hint across active workspace windows
+        let ordered = self.active_ws_ordered_windows();
+        for (idx, w) in ordered.iter().enumerate() {
+            Self::window_meta_mut(w).order_hint = Some(idx);
+        }
+        let (hint_a, seq_a) = {
+            let m = Self::window_meta(win_a);
+            (m.order_hint, m.taskbar_order)
+        };
+        let (hint_b, seq_b) = {
+            let m = Self::window_meta(win_b);
+            (m.order_hint, m.taskbar_order)
+        };
+        {
+            let mut ma = Self::window_meta_mut(win_a);
+            ma.order_hint = hint_b;
+            ma.taskbar_order = seq_b;
+            ma.floating = false;
+            ma.maximized = false;
+            ma.snapped = None;
+            ma.last_configured_rect = None;
+        }
+        {
+            let mut mb = Self::window_meta_mut(win_b);
+            mb.order_hint = hint_a;
+            mb.taskbar_order = seq_a;
+            mb.last_configured_rect = None;
+        }
+        let loc_a = self.active_space().element_location(win_a).unwrap_or_default();
+        let loc_b = self.active_space().element_location(win_b).unwrap_or_default();
+        self.active_space_mut().map_element(win_a.clone(), loc_b, false);
+        self.active_space_mut().map_element(win_b.clone(), loc_a, false);
+        self.relayout_active_workspace();
+        self.needs_redraw = true;
+    }
+
+    pub fn tiled_swap_target_at(
+        &self,
+        pos: Point<f64, Logical>,
+        dragged_win: &Window,
+    ) -> Option<(Window, Rectangle<i32, Logical>)> {
+        self.tiled_swap_target_for_backup(&self.active_move_backup, pos, dragged_win)
+    }
+
+    pub fn tiled_swap_target_for_backup(
+        &self,
+        backup: &Option<MoveGrabBackup>,
+        pos: Point<f64, Logical>,
+        dragged_win: &Window,
+    ) -> Option<(Window, Rectangle<i32, Logical>)> {
+        if !self.config.auto_tile || self.config.layout_mode == LayoutMode::Floating {
+            return None;
+        }
+        let was_tiled = backup
+            .as_ref()
+            .is_some_and(|b| !b.was_floating && !b.was_maximized && !b.was_fullscreen && b.was_snapped.is_none());
+        if !was_tiled {
+            return None;
+        }
+        let pt = pos.to_i32_round();
+        for win in self.active_space().elements().rev() {
+            if win == dragged_win {
+                continue;
+            }
+            let meta = Self::window_meta(win);
+            if meta.minimized
+                || meta.show_desktop_hidden
+                || meta.override_redirect
+                || meta.floating
+                || meta.fullscreen
+                || meta.maximized
+                || meta.snapped.is_some()
+            {
+                continue;
+            }
+            drop(meta);
+            let Some(rect) = self.window_effective_rect_in_ws(self.active_workspace, win) else {
+                continue;
+            };
+            if rect.contains(pt) {
+                return Some((win.clone(), rect));
+            }
+        }
+        None
+    }
+
+    pub fn move_window_to_workspace(&mut self, win: &Window, target_ws: usize) {
+        if target_ws >= NUM_WORKSPACES || target_ws == self.active_workspace {
+            return;
+        }
+        Self::window_meta_mut(win).last_configured_rect = None;
+        self.active_space_mut().unmap_elem(win);
+        self.relayout_active_workspace();
+
+        let usable = self.usable_workspace_rect();
+        self.workspaces[target_ws]
+            .map_element(win.clone(), (usable.loc.x + 32, usable.loc.y + 48), true);
+        self.relayout_workspace(target_ws);
+        let next = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                let m = Self::window_meta(w);
+                !m.override_redirect && !m.minimized
+            })
+            .last()
+            .cloned();
+        self.focus_window(next);
+        self.needs_redraw = true;
+    }
+
+    pub fn cancel_active_move_grab(&mut self) -> bool {
+        let Some(backup) = self.active_move_backup.take() else {
+            return false;
+        };
+        self.snap_previews.clear();
+        let serial = SERIAL_COUNTER.next_serial();
+        self.active_wm_grab = false;
+        self.pointer_unset_grab(serial, 0);
+        if self.active_space().elements().any(|w| w == &backup.window) {
+            {
+                let mut meta = Self::window_meta_mut(&backup.window);
+                meta.floating = backup.was_floating;
+                meta.maximized = backup.was_maximized;
+                meta.fullscreen = backup.was_fullscreen;
+                meta.snapped = backup.was_snapped;
+                meta.last_configured_rect = None;
+            }
+            if let Some(tl) = backup.window.toplevel() {
+                tl.with_pending_state(|s| {
+                    if backup.was_maximized {
+                        s.states.set(xdg_toplevel::State::Maximized);
+                    } else {
+                        s.states.unset(xdg_toplevel::State::Maximized);
+                    }
+                    if backup.was_fullscreen {
+                        s.states.set(xdg_toplevel::State::Fullscreen);
+                    } else {
+                        s.states.unset(xdg_toplevel::State::Fullscreen);
+                    }
+                });
+            }
+            self.apply_window_bounds_force(
+                &backup.window,
+                (backup.initial_rect.loc.x, backup.initial_rect.loc.y),
+                (backup.initial_rect.size.w, backup.initial_rect.size.h),
+            );
+            self.relayout_active_workspace();
+            self.focus_window(Some(backup.window));
+        }
+        self.needs_redraw = true;
+        true
+    }
+
     fn fallback_restore_rect_for(&self, win: &Window) -> Rectangle<i32, Logical> {
         fallback_rect_for_usable(self.usable_rect_for_window(win))
+    }
+
+    /// Takes any saved restore_rect cleanly before computing fallback bounds (avoids holding RefMut across window_meta reads).
+    fn take_clamped_restore_or_fallback(
+        &self,
+        win: &Window,
+        usable: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let saved = { Self::window_meta_mut(win).restore_rect.take() };
+        saved
+            .map(|r| clamp_rect_to_bounds(r, usable))
+            .unwrap_or_else(|| self.fallback_restore_rect_for(win))
     }
 
     fn capture_restore_rect_if_needed(&self, win: &Window) {
@@ -3346,6 +6108,7 @@ impl VeloxState {
     }
 
     pub fn maximize_window_for(&mut self, win: &Window) {
+        crate::grabs::clear_resize_state(win);
         self.capture_restore_rect_if_needed(win);
         {
             let mut meta = Self::window_meta_mut(win);
@@ -3407,11 +6170,7 @@ impl VeloxState {
             }
         } else {
             let usable = self.usable_rect_for_window(win);
-            let rect = Self::window_meta_mut(win)
-                .restore_rect
-                .take()
-                .map(|r| clamp_rect_to_bounds(r, usable))
-                .unwrap_or_else(|| self.fallback_restore_rect_for(win));
+            let rect = self.take_clamped_restore_or_fallback(win, usable);
             self.apply_window_bounds_force(
                 win,
                 (rect.loc.x, rect.loc.y),
@@ -3461,6 +6220,8 @@ impl VeloxState {
             meta.show_desktop_hidden = false;
             meta.last_configured_rect = None;
         }
+        let target_out = self.output_for_window(win);
+        self.promote_full_sized_windows_for_multitasking(target_out);
         self.relayout_active_workspace();
         self.focus_window(Some(win.clone()));
         self.wake_window_view(win);
@@ -3495,6 +6256,7 @@ impl VeloxState {
         zone: SnapZone,
         snap_rect: Rectangle<i32, Logical>,
     ) {
+        crate::grabs::clear_resize_state(win);
         if zone == SnapZone::Maximize {
             self.maximize_window_for(win);
             return;
@@ -3508,6 +6270,8 @@ impl VeloxState {
             meta.minimized = false;
             meta.snapped = Some(zone);
             meta.last_configured_rect = None;
+            meta.restore_clamp_commits = 0;
+            meta.unfullscreen_hold_until = None;
         }
         if let Some(tl) = win.toplevel() {
             tl.with_pending_state(|s| {
@@ -3515,27 +6279,1160 @@ impl VeloxState {
                 s.states.unset(xdg_toplevel::State::Fullscreen);
             });
         }
+        if let Some(x11) = win.x11_surface() {
+            let _ = x11.set_maximized(false);
+            let _ = x11.set_fullscreen(false);
+        }
         self.apply_window_bounds_force(
             win,
             (snap_rect.loc.x, snap_rect.loc.y),
             (snap_rect.size.w, snap_rect.size.h),
         );
+        self.adapt_maximized_companions_on_snap(win, zone, snap_rect);
         self.focus_window(Some(win.clone()));
+    }
+
+    pub fn is_window_playing_video(&self, win: &Window) -> bool {
+        let meta = Self::window_meta(win);
+        if meta.override_redirect || meta.minimized {
+            return false;
+        }
+        if meta.detected_video_fps > 0
+            && !self.is_terminal_window(win)
+            && meta
+                .last_video_commit_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(7))
+        {
+            return true;
+        }
+        drop(meta);
+        let Some(player) = self.sys_snap.playing_media_player() else {
+            return false;
+        };
+        let app_low = Self::window_app_id(win).to_ascii_lowercase();
+        let title_low = Self::window_title(win).to_ascii_lowercase();
+        let id_low = player.identity.trim().to_ascii_lowercase();
+        let bus_short = player
+            .bus_name
+            .strip_prefix("org.mpris.MediaPlayer2.")
+            .unwrap_or(&player.bus_name)
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let player_title_low = player.title.trim().to_ascii_lowercase();
+
+        const AUDIO_ONLY_PLAYERS: &[&str] = &[
+            "spotify", "rhythmbox", "clementine", "strawberry", "elisa",
+            "amberol", "lollypop", "audacious", "deadbeef", "cmus",
+        ];
+        if AUDIO_ONLY_PLAYERS
+            .iter()
+            .any(|p| app_low.contains(p) || id_low.contains(p) || bus_short.contains(p))
+        {
+            return false;
+        }
+
+        let family_match = (app_low.contains("zen")
+            && (id_low.contains("zen") || id_low.contains("firefox") || bus_short.contains("firefox") || bus_short.contains("zen")))
+            || (app_low.contains("firefox")
+                && (id_low.contains("firefox") || id_low.contains("zen") || bus_short.contains("firefox")))
+            || ((app_low.contains("chrom") || app_low.contains("brave") || app_low.contains("vivaldi"))
+                && (id_low.contains("chrom") || id_low.contains("brave") || id_low.contains("vivaldi") || bus_short.contains("chrom")));
+
+        let matches_app = family_match
+            || (!id_low.is_empty()
+                && (app_low.contains(&id_low)
+                    || id_low.contains(&app_low) && app_low.len() >= 3
+                    || title_low.contains(&id_low)))
+            || (!bus_short.is_empty()
+                && (app_low.contains(&bus_short) || title_low.contains(&bus_short)));
+        let matches_title = player_title_low.len() >= 3 && title_low.contains(&player_title_low);
+        if !matches_app && !matches_title {
+            return false;
+        }
+
+        const DEDICATED_VIDEO_PLAYERS: &[&str] = &[
+            "mpv", "vlc", "celluloid", "haruna", "totem", "clapper",
+            "showtime", "kodi", "smplayer", "stremio", "dragon",
+        ];
+        if DEDICATED_VIDEO_PLAYERS
+            .iter()
+            .any(|v| app_low.contains(v) || id_low.contains(v) || bus_short.contains(v))
+        {
+            return true;
+        }
+
+        const VIDEO_SITE_HINTS: &[&str] = &[
+            "youtube", "twitch", "netflix", "vimeo", "plex", "jellyfin",
+            "emby", "disney+", "crunchyroll", "prime video", "primevideo",
+            "dailymotion", "bilibili", "kick", "rumble", "odysee", " - watch",
+            "apple tv", "nebula", "floatplane", "peertube", "hianime",
+        ];
+        matches_title || VIDEO_SITE_HINTS.iter().any(|h| title_low.contains(h))
+    }
+
+    fn window_rect_for_multitasking(
+        &self,
+        win: &Window,
+        usable: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let m = Self::window_meta(win);
+        m.last_configured_rect.unwrap_or_else(|| {
+            let loc = self.active_space().element_location(win).unwrap_or(usable.loc);
+            Rectangle::new(loc, win.geometry().size)
+        })
+    }
+
+    fn full_sized_companions_for_snap(
+        &self,
+        primary: &Window,
+        usable: Rectangle<i32, Logical>,
+        target_out: &Output,
+    ) -> Vec<Window> {
+        self.active_space()
+            .elements()
+            .filter(|w| {
+                if *w == primary {
+                    return false;
+                }
+                let m = Self::window_meta(w);
+                if m.override_redirect || m.minimized || m.fullscreen {
+                    return false;
+                }
+                if self.output_for_window(w).as_ref() != Some(target_out) {
+                    return false;
+                }
+                let rect = m.last_configured_rect.unwrap_or_else(|| {
+                    let loc = self.active_space().element_location(w).unwrap_or(usable.loc);
+                    Rectangle::new(loc, w.geometry().size)
+                });
+                is_window_full_sized_for_multitasking(rect, usable, m.maximized, m.snapped)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn companion_quarter_for_half_and_target(
+        existing_snap: SnapZone,
+        target_zone: SnapZone,
+    ) -> Option<SnapZone> {
+        match (existing_snap, target_zone) {
+            (SnapZone::RightHalf, SnapZone::TopRight) => Some(SnapZone::BottomRight),
+            (SnapZone::RightHalf, SnapZone::BottomRight) => Some(SnapZone::TopRight),
+            (SnapZone::LeftHalf, SnapZone::TopLeft) => Some(SnapZone::BottomLeft),
+            (SnapZone::LeftHalf, SnapZone::BottomLeft) => Some(SnapZone::TopLeft),
+            (SnapZone::TopHalf, SnapZone::TopLeft) => Some(SnapZone::TopRight),
+            (SnapZone::TopHalf, SnapZone::TopRight) => Some(SnapZone::TopLeft),
+            (SnapZone::BottomHalf, SnapZone::BottomLeft) => Some(SnapZone::BottomRight),
+            (SnapZone::BottomHalf, SnapZone::BottomRight) => Some(SnapZone::BottomLeft),
+            _ => None,
+        }
+    }
+
+    fn multitasking_companions_for_snap(
+        &self,
+        primary: &Window,
+        zone: SnapZone,
+        usable: Rectangle<i32, Logical>,
+        target_out: &Output,
+    ) -> Vec<Window> {
+        let full = self.full_sized_companions_for_snap(primary, usable, target_out);
+        if !full.is_empty() || zone == SnapZone::Maximize {
+            return full;
+        }
+        let gap = self.config.gap_px.clamp(0, 32);
+        let (min_w, min_h) = self.config.effective_min_window_size();
+        let target_rect = rect_for_snap_zone_with_min(zone, usable, gap, min_w, min_h);
+        let target_area = (target_rect.size.w.max(1) as i64) * (target_rect.size.h.max(1) as i64);
+
+        let others: Vec<(Window, Option<SnapZone>, Rectangle<i32, Logical>)> = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                if *w == primary {
+                    return false;
+                }
+                let m = Self::window_meta(w);
+                !m.override_redirect
+                    && !m.minimized
+                    && !m.show_desktop_hidden
+                    && !m.fullscreen
+                    && self.output_for_window(w).as_ref() == Some(target_out)
+            })
+            .map(|w| {
+                let snap = Self::window_meta(w).snapped;
+                let rect = self.window_rect_for_multitasking(w, usable);
+                (w.clone(), snap, rect)
+            })
+            .collect();
+
+        if let Some((comp, _, _)) = others.iter().find(|(_, snap, _)| {
+            snap.is_some_and(|s| Self::companion_quarter_for_half_and_target(s, zone).is_some())
+        }) {
+            return vec![comp.clone()];
+        }
+
+        if let Some(comp_zone) = crate::grabs::complementary_snap_zone(zone) {
+            if others.len() == 1 {
+                let (ref comp, comp_snap, comp_rect) = others[0];
+                let overlap = rect_overlap_area(target_rect, comp_rect);
+                let heavy_overlap = overlap * 100 >= target_area * 42;
+                let video_half_pair = comp_snap == Some(comp_zone)
+                    && (self.is_window_playing_video(primary) != self.is_window_playing_video(comp));
+                if heavy_overlap || video_half_pair {
+                    return vec![comp.clone()];
+                }
+            } else if let Some((comp, _, _)) = others.iter().find(|(_, comp_snap, comp_rect)| {
+                comp_snap.is_none() && rect_overlap_area(target_rect, *comp_rect) * 100 >= target_area * 55
+            }) {
+                return vec![comp.clone()];
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn first_full_sized_companion_for(
+        &self,
+        primary: &Window,
+        usable: Rectangle<i32, Logical>,
+    ) -> Option<Window> {
+        let out = self.output_for_window(primary)?;
+        self.full_sized_companions_for_snap(primary, usable, &out)
+            .into_iter()
+            .next()
+    }
+
+    pub fn has_other_visible_windows_on_output(&self, win: &Window) -> bool {
+        let Some(out) = self.output_for_window(win) else {
+            return false;
+        };
+        self.active_space().elements().any(|w| {
+            if w == win {
+                return false;
+            }
+            let m = Self::window_meta(w);
+            !m.override_redirect
+                && !m.minimized
+                && !m.show_desktop_hidden
+                && self.output_for_window(w).as_ref() == Some(&out)
+        })
+    }
+
+    fn compute_split_pair_rects(
+        &self,
+        primary: &Window,
+        companion: Option<&Window>,
+        zone: SnapZone,
+        usable: Rectangle<i32, Logical>,
+    ) -> (Rectangle<i32, Logical>, Option<(SnapZone, Rectangle<i32, Logical>)>) {
+        let gap = self.config.gap_px.clamp(0, 32);
+        let (min_w, min_h) = self.config.effective_min_window_size();
+        let mut primary_rect = rect_for_snap_zone_with_min(zone, usable, gap, min_w, min_h);
+        let Some(comp_win) = companion else {
+            return (primary_rect, None);
+        };
+        let comp_meta_snap = Self::window_meta(comp_win).snapped;
+        if let Some(existing_snap) = comp_meta_snap {
+            if let Some(comp_quarter) = Self::companion_quarter_for_half_and_target(existing_snap, zone) {
+                let comp_rect =
+                    rect_for_snap_zone_with_min(comp_quarter, usable, gap, min_w, min_h);
+                return (primary_rect, Some((comp_quarter, comp_rect)));
+            }
+        }
+        let Some((comp_zone, mut comp_rect)) =
+            complementary_rect_for_snap(zone, primary_rect, usable, gap, min_w, min_h)
+        else {
+            return (primary_rect, None);
+        };
+
+        let p_video = self.is_window_playing_video(primary);
+        let c_video = self.is_window_playing_video(comp_win);
+        if p_video != c_video {
+            let ux = usable.loc.x + gap;
+            let uy = usable.loc.y + gap;
+            let uw = (usable.size.w - gap * 2).max(160);
+            let uh = (usable.size.h - gap * 2).max(160);
+            let ew_min = clamp_split_pair_min_dim(min_w, uw);
+            let eh_min = clamp_split_pair_min_dim(min_h, uh);
+            match (zone, comp_zone) {
+                (SnapZone::LeftHalf, SnapZone::RightHalf)
+                | (SnapZone::RightHalf, SnapZone::LeftHalf) => {
+                    let avail = (uw - gap).max(ew_min * 2);
+                    let major = ((avail as f32) * 0.64).round() as i32;
+                    let minor = (avail - major).max(ew_min);
+                    let major = (avail - minor).max(ew_min);
+                    let (left_w, right_w) = if (zone == SnapZone::LeftHalf) == p_video {
+                        (major, minor)
+                    } else {
+                        (minor, major)
+                    };
+                    if zone == SnapZone::LeftHalf {
+                        primary_rect = Rectangle::new((ux, uy).into(), (left_w, uh).into());
+                        comp_rect = Rectangle::new((ux + left_w + gap, uy).into(), (right_w, uh).into());
+                    } else {
+                        comp_rect = Rectangle::new((ux, uy).into(), (left_w, uh).into());
+                        primary_rect = Rectangle::new((ux + left_w + gap, uy).into(), (right_w, uh).into());
+                    }
+                }
+                (SnapZone::TopHalf, SnapZone::BottomHalf)
+                | (SnapZone::BottomHalf, SnapZone::TopHalf) => {
+                    let avail = (uh - gap).max(eh_min * 2);
+                    let major = ((avail as f32) * 0.64).round() as i32;
+                    let minor = (avail - major).max(eh_min);
+                    let major = (avail - minor).max(eh_min);
+                    let (top_h, bot_h) = if (zone == SnapZone::TopHalf) == p_video {
+                        (major, minor)
+                    } else {
+                        (minor, major)
+                    };
+                    if zone == SnapZone::TopHalf {
+                        primary_rect = Rectangle::new((ux, uy).into(), (uw, top_h).into());
+                        comp_rect = Rectangle::new((ux, uy + top_h + gap).into(), (uw, bot_h).into());
+                    } else {
+                        comp_rect = Rectangle::new((ux, uy).into(), (uw, top_h).into());
+                        primary_rect = Rectangle::new((ux, uy + top_h + gap).into(), (uw, bot_h).into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (primary_rect, Some((comp_zone, comp_rect)))
+    }
+
+    pub fn snap_preview_boxes_for_move(
+        &self,
+        win: &Window,
+        edge_zone: Option<SnapZone>,
+        usable: Rectangle<i32, Logical>,
+        swap_target: Option<(Window, Rectangle<i32, Logical>)>,
+    ) -> Vec<SnapPreviewBox> {
+        let mut boxes = Vec::new();
+        if let Some(zone) = edge_zone {
+            let target_out = self.output_at_point((
+                (usable.loc.x + usable.size.w / 2) as f64,
+                (usable.loc.y + usable.size.h / 2) as f64,
+            ).into());
+            let companion = target_out.as_ref().and_then(|out| {
+                self.multitasking_companions_for_snap(win, zone, usable, out)
+                    .into_iter()
+                    .next()
+            });
+            let (primary_rect, comp_pair) =
+                self.compute_split_pair_rects(win, companion.as_ref(), zone, usable);
+            boxes.push(SnapPreviewBox {
+                rect: primary_rect,
+                role: SnapPreviewRole::Primary,
+            });
+            if let Some((_, comp_rect)) = comp_pair {
+                boxes.push(SnapPreviewBox {
+                    rect: comp_rect,
+                    role: SnapPreviewRole::Companion,
+                });
+            }
+            return boxes;
+        }
+        if let Some((_, target_rect)) = swap_target {
+            boxes.push(SnapPreviewBox {
+                rect: target_rect,
+                role: SnapPreviewRole::Primary,
+            });
+            if let Some(ref b) = self.active_move_backup {
+                if b.initial_rect != target_rect {
+                    boxes.push(SnapPreviewBox {
+                        rect: b.initial_rect,
+                        role: SnapPreviewRole::Companion,
+                    });
+                }
+            }
+        }
+        boxes
+    }
+
+    /// Detects a snapped/adjacent split partner window whose boundary tracks with `win` during resize.
+    pub fn find_split_resize_companion(
+        &self,
+        win: &Window,
+        edges: crate::grabs::ResizeEdge,
+        usable: Rectangle<i32, Logical>,
+    ) -> Option<(Window, SnapZone, SnapZone)> {
+        let meta = Self::window_meta(win);
+        let my_snap = meta.snapped;
+        let my_rect = meta.last_configured_rect.unwrap_or_else(|| {
+            let loc = self.active_space().element_location(win).unwrap_or(usable.loc);
+            Rectangle::new(loc, win.geometry().size)
+        });
+        drop(meta);
+        let out = self.output_for_window(win)?;
+        let tol = self.config.gap_px.clamp(0, 32) + 28;
+        let overlap_1d = |a0: i32, a1: i32, b0: i32, b1: i32| (a1.min(b1) - a0.max(b0)).max(0);
+
+        for other in self.active_space().elements().rev() {
+            if other == win {
+                continue;
+            }
+            let om = Self::window_meta(other);
+            if om.override_redirect || om.minimized || om.fullscreen {
+                continue;
+            }
+            if self.output_for_window(other).as_ref() != Some(&out) {
+                continue;
+            }
+            let o_rect = om.last_configured_rect.unwrap_or_else(|| {
+                let loc = self.active_space().element_location(other).unwrap_or(usable.loc);
+                Rectangle::new(loc, other.geometry().size)
+            });
+            let o_snap = om.snapped;
+            drop(om);
+
+            let v_ov = overlap_1d(
+                my_rect.loc.y,
+                my_rect.loc.y + my_rect.size.h,
+                o_rect.loc.y,
+                o_rect.loc.y + o_rect.size.h,
+            );
+            let h_ov = overlap_1d(
+                my_rect.loc.x,
+                my_rect.loc.x + my_rect.size.w,
+                o_rect.loc.x,
+                o_rect.loc.x + o_rect.size.w,
+            );
+
+            let my_left_side = matches!(
+                my_snap,
+                Some(SnapZone::LeftHalf | SnapZone::TopLeft | SnapZone::BottomLeft)
+            );
+            let my_right_side = matches!(
+                my_snap,
+                Some(SnapZone::RightHalf | SnapZone::TopRight | SnapZone::BottomRight)
+            );
+            let my_top_side = matches!(
+                my_snap,
+                Some(SnapZone::TopHalf | SnapZone::TopLeft | SnapZone::TopRight)
+            );
+            let my_bottom_side = matches!(
+                my_snap,
+                Some(SnapZone::BottomHalf | SnapZone::BottomLeft | SnapZone::BottomRight)
+            );
+
+            if edges.intersects(crate::grabs::ResizeEdge::RIGHT)
+                && v_ov >= 48
+                && (my_left_side || my_rect.loc.x <= usable.loc.x + tol)
+                && (o_rect.loc.x - (my_rect.loc.x + my_rect.size.w)).abs() <= tol
+                && o_rect.loc.x >= my_rect.loc.x
+            {
+                let my_z = my_snap.unwrap_or(SnapZone::LeftHalf);
+                let o_z = o_snap.unwrap_or(SnapZone::RightHalf);
+                return Some((other.clone(), my_z, o_z));
+            }
+            if edges.intersects(crate::grabs::ResizeEdge::LEFT)
+                && v_ov >= 48
+                && (my_right_side
+                    || (my_rect.loc.x + my_rect.size.w - (usable.loc.x + usable.size.w)).abs() <= tol)
+                && (my_rect.loc.x - (o_rect.loc.x + o_rect.size.w)).abs() <= tol
+                && o_rect.loc.x <= my_rect.loc.x
+            {
+                let my_z = my_snap.unwrap_or(SnapZone::RightHalf);
+                let o_z = o_snap.unwrap_or(SnapZone::LeftHalf);
+                return Some((other.clone(), my_z, o_z));
+            }
+            if edges.intersects(crate::grabs::ResizeEdge::BOTTOM)
+                && h_ov >= 48
+                && (my_top_side || my_rect.loc.y <= usable.loc.y + tol)
+                && (o_rect.loc.y - (my_rect.loc.y + my_rect.size.h)).abs() <= tol
+                && o_rect.loc.y >= my_rect.loc.y
+            {
+                let my_z = my_snap.unwrap_or(SnapZone::TopHalf);
+                let o_z = o_snap.unwrap_or(SnapZone::BottomHalf);
+                return Some((other.clone(), my_z, o_z));
+            }
+            if edges.intersects(crate::grabs::ResizeEdge::TOP)
+                && h_ov >= 48
+                && (my_bottom_side
+                    || (my_rect.loc.y + my_rect.size.h - (usable.loc.y + usable.size.h)).abs() <= tol)
+                && (my_rect.loc.y - (o_rect.loc.y + o_rect.size.h)).abs() <= tol
+                && o_rect.loc.y <= my_rect.loc.y
+            {
+                let my_z = my_snap.unwrap_or(SnapZone::BottomHalf);
+                let o_z = o_snap.unwrap_or(SnapZone::TopHalf);
+                return Some((other.clone(), my_z, o_z));
+            }
+        }
+        None
+    }
+
+    /// Places a newly mapped window into the best unoccupied multitasking slot when the workspace
+    /// already holds snapped or floating windows (and balances video windows to stay largest).
+    pub fn smart_place_new_window(&mut self, win: &Window) {
+        let skip = {
+            let m = Self::window_meta(win);
+            m.override_redirect || m.fullscreen || m.maximized || m.snapped.is_some()
+        };
+        if skip || self.is_game_window(win) {
+            return;
+        }
+        let Some(target_out) = self.output_for_window(win) else {
+            return;
+        };
+        let usable = self.usable_rect_for_output(&target_out);
+        let gap = self.config.gap_px.clamp(0, 32);
+        let (min_w, min_h) = self.config.effective_min_window_size();
+
+        let existing: Vec<(Window, Rectangle<i32, Logical>, bool, bool)> = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                if *w == win {
+                    return false;
+                }
+                let m = Self::window_meta(w);
+                !m.override_redirect
+                    && !m.minimized
+                    && !m.show_desktop_hidden
+                    && !m.fullscreen
+                    && self.output_for_window(w).as_ref() == Some(&target_out)
+            })
+            .map(|w| {
+                let m = Self::window_meta(w);
+                let rect = m.last_configured_rect.unwrap_or_else(|| {
+                    let loc = self.active_space().element_location(w).unwrap_or(usable.loc);
+                    Rectangle::new(loc, w.geometry().size)
+                });
+                let snapped_or_float = m.snapped.is_some() || m.floating;
+                let is_full = is_window_full_sized_for_multitasking(rect, usable, m.maximized, m.snapped);
+                (w.clone(), rect, snapped_or_float, is_full)
+            })
+            .collect();
+
+        if existing.is_empty() {
+            return;
+        }
+        let has_snapped = existing
+            .iter()
+            .any(|(w, _, _, _)| Self::window_meta(w).snapped.is_some());
+        let has_snapped_or_float = existing.iter().any(|(_, _, sf, _)| *sf);
+        let tiled_mode_active =
+            self.config.auto_tile && self.config.layout_mode != LayoutMode::Floating;
+        if tiled_mode_active && !has_snapped_or_float {
+            // Standard tiled layout + video priority in `relayout_workspace` handles placement.
+            return;
+        }
+        // In floating mode with no existing split layout yet, avoid unsolicited auto-resizing;
+        // `maybe_suggest_multitasking` offers a live preview banner after the first committed frame.
+        if !tiled_mode_active && !has_snapped {
+            return;
+        }
+
+        let usable_area = (usable.size.w.max(1) as i64) * (usable.size.h.max(1) as i64);
+        let occupied: Vec<Rectangle<i32, Logical>> = existing
+            .iter()
+            .filter(|(_, r, _, is_full)| {
+                if *is_full {
+                    return false;
+                }
+                if existing.len() == 1 {
+                    let r_area = (r.size.w.max(0) as i64) * (r.size.h.max(0) as i64);
+                    if !tiled_mode_active && r.size.w >= 360 && r.size.h >= 260 && r_area * 100 >= usable_area * 42 {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(_, r, _, _)| *r)
+            .collect();
+        let candidates = [
+            SnapZone::RightHalf,
+            SnapZone::LeftHalf,
+            SnapZone::BottomRight,
+            SnapZone::TopRight,
+            SnapZone::BottomLeft,
+            SnapZone::TopLeft,
+            SnapZone::BottomHalf,
+            SnapZone::TopHalf,
+        ];
+        let mut best_zone = SnapZone::RightHalf;
+        let mut best_overlap = i64::MAX;
+        for &z in &candidates {
+            let cand = rect_for_snap_zone_with_min(z, usable, gap, min_w, min_h);
+            let overlap: i64 = occupied
+                .iter()
+                .map(|r| rect_overlap_area(cand, *r))
+                .sum();
+            if overlap == 0 {
+                best_zone = z;
+                best_overlap = 0;
+                break;
+            }
+            if overlap < best_overlap {
+                best_overlap = overlap;
+                best_zone = z;
+            }
+        }
+        if best_overlap > 0 && tiled_mode_active {
+            return;
+        }
+        if !tiled_mode_active && occupied.is_empty() && existing.len() == 1 && !self.is_window_playing_video(win) {
+            if self.is_window_playing_video(&existing[0].0) {
+                best_zone = SnapZone::RightHalf;
+            }
+        }
+
+        let companion = existing
+            .iter()
+            .find(|(_, _, _, is_full)| *is_full)
+            .map(|(w, _, _, _)| w.clone())
+            .or_else(|| {
+                if existing.len() == 1 {
+                    Some(existing[0].0.clone())
+                } else {
+                    None
+                }
+            });
+        let (place_rect, comp_pair) =
+            self.compute_split_pair_rects(win, companion.as_ref(), best_zone, usable);
+        let adjust_existing_video_split = existing.len() == 1
+            && comp_pair.is_some()
+            && companion
+                .as_ref()
+                .is_some_and(|cw| self.is_window_playing_video(cw));
+
+        {
+            let mut m = Self::window_meta_mut(win);
+            m.floating = true;
+            m.maximized = false;
+            m.fullscreen = false;
+            m.snapped = Some(best_zone);
+            m.last_configured_rect = None;
+        }
+        self.apply_window_bounds_force(
+            win,
+            (place_rect.loc.x, place_rect.loc.y),
+            (place_rect.size.w, place_rect.size.h),
+        );
+        self.adapt_maximized_companions_on_snap(win, best_zone, place_rect);
+        if adjust_existing_video_split {
+            if let (Some(comp_win), Some((comp_zone, comp_rect))) = (companion, comp_pair) {
+                if Self::window_meta(&comp_win).snapped == Some(comp_zone) {
+                    self.apply_window_bounds_force(
+                        &comp_win,
+                        (comp_rect.loc.x, comp_rect.loc.y),
+                        (comp_rect.size.w, comp_rect.size.h),
+                    );
+                }
+            }
+        }
+    }
+
+    fn adapt_maximized_companions_on_snap(
+        &mut self,
+        primary: &Window,
+        zone: SnapZone,
+        snap_rect: Rectangle<i32, Logical>,
+    ) {
+        let Some(target_out) = self.output_for_window(primary) else {
+            return;
+        };
+        let usable = self.usable_rect_for_output(&target_out);
+        let gap = self.config.gap_px.clamp(0, 32);
+        let (min_w, min_h) = self.config.effective_min_window_size();
+        let companions = self.multitasking_companions_for_snap(primary, zone, usable, &target_out);
+        let first_comp = companions.first();
+        let (pair_primary_rect, pair_comp) =
+            self.compute_split_pair_rects(primary, first_comp, zone, usable);
+        let fallback_comp = complementary_rect_for_snap(zone, snap_rect, usable, gap, min_w, min_h);
+        let use_pair_rebalance = first_comp.is_some()
+            && pair_comp.is_some()
+            && (pair_primary_rect != snap_rect
+                || first_comp.is_some_and(|c| Self::window_meta(c).snapped.is_some()));
+
+        let Some((comp_zone, comp_rect)) = (if use_pair_rebalance {
+            if pair_primary_rect != snap_rect {
+                self.apply_window_bounds_force(
+                    primary,
+                    (pair_primary_rect.loc.x, pair_primary_rect.loc.y),
+                    (pair_primary_rect.size.w, pair_primary_rect.size.h),
+                );
+            }
+            pair_comp
+        } else {
+            fallback_comp
+        }) else {
+            return;
+        };
+
+        for companion in companions {
+            crate::grabs::clear_resize_state(&companion);
+            self.capture_restore_rect_if_needed(&companion);
+            {
+                let mut m = Self::window_meta_mut(&companion);
+                m.floating = true;
+                m.fullscreen = false;
+                m.maximized = false;
+                m.snapped = Some(comp_zone);
+                m.last_configured_rect = None;
+                m.restore_clamp_commits = 4;
+                m.unfullscreen_hold_until = None;
+            }
+            if let Some(tl) = companion.toplevel() {
+                tl.with_pending_state(|s| {
+                    s.states.unset(xdg_toplevel::State::Maximized);
+                    s.states.unset(xdg_toplevel::State::Fullscreen);
+                });
+            }
+            if let Some(x11) = companion.x11_surface() {
+                let _ = x11.set_maximized(false);
+                let _ = x11.set_fullscreen(false);
+            }
+            self.apply_window_bounds_force(
+                &companion,
+                (comp_rect.loc.x, comp_rect.loc.y),
+                (comp_rect.size.w, comp_rect.size.h),
+            );
+        }
+    }
+
+    pub fn dismiss_multitask_preview_only(&mut self) {
+        if self.ui.multitask_suggestion.take().is_some() {
+            self.snap_previews.clear();
+            self.ui.multitask_card_hovered = false;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn should_suggest_multitask_pair(
+        last_suggest: Option<Instant>,
+        now: Instant,
+        cooldown: Duration,
+        dismissed_pairs: &std::collections::HashSet<(u64, u64)>,
+        pair: (u64, u64),
+        companion_rect: Rectangle<i32, Logical>,
+        primary_rect: Rectangle<i32, Logical>,
+        usable: Rectangle<i32, Logical>,
+        companion_full: bool,
+    ) -> bool {
+        let norm = (pair.0.min(pair.1), pair.0.max(pair.1));
+        if dismissed_pairs.contains(&norm) {
+            return false;
+        }
+        if last_suggest.is_some_and(|t| now.saturating_duration_since(t) < cooldown) {
+            return false;
+        }
+        if primary_rect.size.w < 340
+            || primary_rect.size.h < 240
+            || companion_rect.size.w < 340
+            || companion_rect.size.h < 240
+        {
+            return false;
+        }
+        let usable_area = (usable.size.w.max(1) as i64) * (usable.size.h.max(1) as i64);
+        let comp_area =
+            (companion_rect.size.w.max(0) as i64) * (companion_rect.size.h.max(0) as i64);
+        let overlap = rect_overlap_area(primary_rect, companion_rect);
+        companion_full || comp_area * 100 >= usable_area * 38 || overlap > 0
+    }
+
+    pub fn maybe_suggest_multitasking(&mut self, win: &Window) {
+        let tiled_mode_active =
+            self.config.auto_tile && self.config.layout_mode != LayoutMode::Floating;
+        if tiled_mode_active
+            || self.screen_locked
+            || self.ui.is_popup_open()
+            || self.is_pointer_grabbed()
+            || !self.pending_restores.is_empty()
+            || self.ui.multitask_suggestion.is_some()
+        {
+            return;
+        }
+        {
+            let m = Self::window_meta(win);
+            if m.override_redirect
+                || m.minimized
+                || m.show_desktop_hidden
+                || m.fullscreen
+                || m.maximized
+                || m.snapped.is_some()
+            {
+                return;
+            }
+        }
+        let is_transient = win
+            .toplevel()
+            .is_some_and(|tl| tl.parent().is_some())
+            || win
+                .x11_surface()
+                .is_some_and(|x| x.is_transient_for().is_some());
+        if is_transient || self.is_game_window(win) {
+            return;
+        }
+
+        let Some(target_out) = self.output_for_window(win) else {
+            return;
+        };
+        let Some(out_geo) = self.active_space().output_geometry(&target_out) else {
+            return;
+        };
+        let usable = self.usable_rect_for_output(&target_out);
+        let prim_loc = self
+            .active_space()
+            .element_location(win)
+            .unwrap_or(usable.loc);
+        let prim_cur_rect = Rectangle::new(prim_loc, win.geometry().size);
+
+        let existing: Vec<(Window, Rectangle<i32, Logical>, bool)> = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                if *w == win {
+                    return false;
+                }
+                let m = Self::window_meta(w);
+                !m.override_redirect
+                    && !m.minimized
+                    && !m.show_desktop_hidden
+                    && self.output_for_window(w).as_ref() == Some(&target_out)
+            })
+            .map(|w| {
+                let m = Self::window_meta(w);
+                let rect = m.last_configured_rect.unwrap_or_else(|| {
+                    let loc = self.active_space().element_location(w).unwrap_or(usable.loc);
+                    Rectangle::new(loc, w.geometry().size)
+                });
+                (w.clone(), rect, m.maximized)
+            })
+            .collect();
+
+        if existing.is_empty() || existing.len() > 2 {
+            return;
+        }
+        if existing.iter().any(|(w, _, _)| {
+            let m = Self::window_meta(w);
+            m.fullscreen || m.snapped.is_some() || self.is_game_window(w)
+        }) {
+            return;
+        }
+
+        let (companion, comp_rect, comp_max) = existing
+            .into_iter()
+            .max_by_key(|(w, r, is_m)| {
+                (
+                    u8::from(self.is_window_playing_video(w)),
+                    u8::from(*is_m),
+                    (r.size.w.max(0) as i64) * (r.size.h.max(0) as i64),
+                )
+            })
+            .unwrap();
+        let comp_full = is_window_full_sized_for_multitasking(comp_rect, usable, comp_max, None);
+        let prim_id = Self::window_id(win);
+        let comp_id = Self::window_id(&companion);
+        let now = Instant::now();
+        if !Self::should_suggest_multitask_pair(
+            self.last_multitask_suggest_at,
+            now,
+            Duration::from_secs(90),
+            &self.dismissed_multitask_pairs,
+            (prim_id, comp_id),
+            comp_rect,
+            prim_cur_rect,
+            usable,
+            comp_full,
+        ) {
+            return;
+        }
+
+        let p_video = self.is_window_playing_video(win);
+        let c_video = self.is_window_playing_video(&companion);
+        let best_zone = if p_video && !c_video {
+            SnapZone::LeftHalf
+        } else {
+            SnapZone::RightHalf
+        };
+        let (primary_rect, Some((comp_zone, comp_split_rect))) =
+            self.compute_split_pair_rects(win, Some(&companion), best_zone, usable)
+        else {
+            return;
+        };
+
+        self.last_multitask_suggest_at = Some(now);
+        self.snap_previews = vec![
+            SnapPreviewBox {
+                rect: primary_rect,
+                role: SnapPreviewRole::Primary,
+            },
+            SnapPreviewBox {
+                rect: comp_split_rect,
+                role: SnapPreviewRole::Companion,
+            },
+        ];
+        let label_for = |w: &Window| -> String {
+            let app = Self::window_app_id(w);
+            if !app.is_empty() {
+                app.rsplit('.').next().unwrap_or(&app).to_string()
+            } else {
+                Self::window_title(w)
+            }
+        };
+        self.ui.multitask_suggestion = Some(crate::shell_ui::MultitaskSuggestion {
+            primary_id: prim_id,
+            companion_id: comp_id,
+            primary_title: label_for(win),
+            companion_title: label_for(&companion),
+            primary_zone: best_zone,
+            companion_zone: comp_zone,
+            primary_rect,
+            companion_rect: comp_split_rect,
+            primary_is_video: p_video,
+            companion_is_video: c_video,
+            output_name: target_out.name(),
+            output_geo: out_geo,
+            expires_at: now + Duration::from_secs(11),
+        });
+        self.needs_redraw = true;
+    }
+
+    pub fn apply_multitask_suggestion(&mut self) {
+        let Some(sug) = self.ui.multitask_suggestion.take() else {
+            return;
+        };
+        self.ui.multitask_card_hovered = false;
+        self.snap_previews.clear();
+
+        let prim = self
+            .active_space()
+            .elements()
+            .find(|w| Self::window_id(w) == sug.primary_id)
+            .cloned();
+        let comp = self
+            .active_space()
+            .elements()
+            .find(|w| Self::window_id(w) == sug.companion_id)
+            .cloned();
+        let (Some(primary), Some(companion)) = (prim, comp) else {
+            self.needs_redraw = true;
+            return;
+        };
+        let apply_pane = |state: &mut Self,
+                          w: &Window,
+                          zone: SnapZone,
+                          rect: Rectangle<i32, Logical>| {
+            crate::grabs::clear_resize_state(w);
+            state.capture_restore_rect_if_needed(w);
+            {
+                let mut m = Self::window_meta_mut(w);
+                m.minimized = false;
+                m.show_desktop_hidden = false;
+                m.floating = true;
+                m.maximized = false;
+                m.fullscreen = false;
+                m.snapped = Some(zone);
+                m.last_configured_rect = None;
+                m.restore_clamp_commits = 2;
+            }
+            if let Some(tl) = w.toplevel() {
+                tl.with_pending_state(|s| {
+                    s.states.unset(xdg_toplevel::State::Maximized);
+                    s.states.unset(xdg_toplevel::State::Fullscreen);
+                });
+            }
+            if let Some(x11) = w.x11_surface() {
+                let _ = x11.set_maximized(false);
+                let _ = x11.set_fullscreen(false);
+            }
+            state.apply_window_bounds_force(w, (rect.loc.x, rect.loc.y), (rect.size.w, rect.size.h));
+        };
+        apply_pane(self, &companion, sug.companion_zone, sug.companion_rect);
+        apply_pane(self, &primary, sug.primary_zone, sug.primary_rect);
+        self.focus_window(Some(primary));
+        self.relayout_active_workspace();
+        self.needs_redraw = true;
+    }
+
+    pub fn dismiss_multitask_suggestion(&mut self, record_pair: bool) {
+        if let Some(sug) = self.ui.multitask_suggestion.take() {
+            if record_pair {
+                let norm = (
+                    sug.primary_id.min(sug.companion_id),
+                    sug.primary_id.max(sug.companion_id),
+                );
+                self.dismissed_multitask_pairs.insert(norm);
+                self.last_multitask_suggest_at = Some(Instant::now() + Duration::from_secs(90));
+            }
+        }
+        self.ui.multitask_card_hovered = false;
+        self.snap_previews.clear();
+        self.needs_redraw = true;
+    }
+
+    pub fn tick_multitask_suggestion(&mut self) {
+        let Some((pid, cid, expires_at)) = self
+            .ui
+            .multitask_suggestion
+            .as_ref()
+            .map(|s| (s.primary_id, s.companion_id, s.expires_at))
+        else {
+            return;
+        };
+        if self.screen_locked
+            || self.ui.is_popup_open()
+            || self.is_pointer_grabbed()
+            || self.is_focused_fullscreen_game_active()
+        {
+            self.dismiss_multitask_preview_only();
+            return;
+        }
+        let now = Instant::now();
+        if self.ui.multitask_card_hovered {
+            if let Some(ref mut sug) = self.ui.multitask_suggestion {
+                sug.expires_at = now + Duration::from_secs(3);
+            }
+            return;
+        }
+        let expired = now >= expires_at;
+        let valid_pair = {
+            let mut found_p = false;
+            let mut found_c = false;
+            for w in self.active_space().elements() {
+                let wid = Self::window_id(w);
+                if wid == pid || wid == cid {
+                    let m = Self::window_meta(w);
+                    if m.minimized || m.fullscreen || m.snapped.is_some() || m.show_desktop_hidden {
+                        found_p = false;
+                        found_c = false;
+                        break;
+                    }
+                    if wid == pid {
+                        found_p = true;
+                    } else {
+                        found_c = true;
+                    }
+                }
+            }
+            found_p && found_c
+        };
+        if expired || !valid_pair {
+            self.dismiss_multitask_preview_only();
+        }
+    }
+
+    pub fn promote_full_sized_windows_for_multitasking(&mut self, target_output: Option<Output>) {
+        if !self.config.auto_tile
+            || self.config.layout_mode == LayoutMode::Floating
+            || self.config.layout_mode == LayoutMode::Monocle
+        {
+            return;
+        }
+        let Some(output) = target_output.or_else(|| self.focused_output()) else {
+            return;
+        };
+        let usable = self.usable_rect_for_output(&output);
+        let eligible: Vec<Window> = self
+            .active_space()
+            .elements()
+            .filter(|w| {
+                let m = Self::window_meta(w);
+                !m.override_redirect
+                    && !m.minimized
+                    && !m.fullscreen
+                    && self.output_for_window(w).as_ref() == Some(&output)
+            })
+            .cloned()
+            .collect();
+        if eligible.len() < 2 {
+            return;
+        }
+
+        for win in eligible {
+            let should_promote = {
+                let m = Self::window_meta(&win);
+                let rect = m.last_configured_rect.unwrap_or_else(|| {
+                    let loc = self.active_space().element_location(&win).unwrap_or(usable.loc);
+                    Rectangle::new(loc, win.geometry().size)
+                });
+                m.maximized
+                    || m.snapped == Some(SnapZone::Maximize)
+                    || (m.floating
+                        && is_window_full_sized_for_multitasking(rect, usable, m.maximized, m.snapped))
+            };
+            if should_promote {
+                crate::grabs::clear_resize_state(&win);
+                self.capture_restore_rect_if_needed(&win);
+                {
+                    let mut m = Self::window_meta_mut(&win);
+                    m.floating = false;
+                    m.maximized = false;
+                    m.snapped = None;
+                    m.last_configured_rect = None;
+                    m.restore_clamp_commits = 4;
+                }
+                if let Some(tl) = win.toplevel() {
+                    tl.with_pending_state(|s| {
+                        s.states.unset(xdg_toplevel::State::Maximized);
+                    });
+                }
+                if let Some(x11) = win.x11_surface() {
+                    let _ = x11.set_maximized(false);
+                }
+            }
+        }
+    }
+
+    fn prepare_active_workspace_for_layout(&mut self, mode: LayoutMode) {
+        let windows: Vec<Window> = self.active_space().elements().cloned().collect();
+        for win in windows {
+            if mode == LayoutMode::Floating {
+                Self::window_meta_mut(&win).last_configured_rect = None;
+                continue;
+            }
+            if !Self::window_meta(&win).fullscreen && !Self::window_meta(&win).override_redirect {
+                self.capture_restore_rect_if_needed(&win);
+            }
+            let unmaximize = {
+                let mut m = Self::window_meta_mut(&win);
+                m.last_configured_rect = None;
+                if !m.fullscreen && !m.override_redirect {
+                    m.floating = false;
+                    m.snapped = None;
+                    if mode != LayoutMode::Monocle && m.maximized {
+                        m.maximized = false;
+                        m.restore_clamp_commits = 4;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if unmaximize {
+                if let Some(tl) = win.toplevel() {
+                    tl.with_pending_state(|s| {
+                        s.states.unset(xdg_toplevel::State::Maximized);
+                    });
+                }
+                if let Some(x11) = win.x11_surface() {
+                    let _ = x11.set_maximized(false);
+                }
+            }
+        }
     }
 
     pub fn snap_direction_for(&mut self, win: &Window, zone: SnapZone) {
         let cur_snap = Self::window_meta(win).snapped;
-        // Windows Snap Assist behavior: pressing Left while Right-snapped shrinks back to center!
+        // Windows Snap Assist behavior: pressing opposite half while snapped shrinks back to center!
         if (zone == SnapZone::LeftHalf && cur_snap == Some(SnapZone::RightHalf))
             || (zone == SnapZone::RightHalf && cur_snap == Some(SnapZone::LeftHalf))
+            || (zone == SnapZone::TopHalf && cur_snap == Some(SnapZone::BottomHalf))
+            || (zone == SnapZone::BottomHalf && cur_snap == Some(SnapZone::TopHalf))
         {
             self.unmaximize_window_for(win);
             return;
         }
-        let rect = rect_for_snap_zone(
+        let (min_w, min_h) = self.config.effective_min_window_size();
+        let rect = rect_for_snap_zone_with_min(
             zone,
             self.usable_rect_for_window(win),
             self.config.gap_px.clamp(0, 32),
+            min_w,
+            min_h,
         );
         self.apply_snap_zone_for(win, zone, rect);
     }
@@ -3566,24 +7463,48 @@ impl VeloxState {
     }
 
     /// Prepares a window for interactive mouse drag: if currently maximized/fullscreen, shrinks to
-    /// restore size centered under the pointer cursor for natural drag-to-unmaximize behavior.
+    /// restore size proportionally under the pointer cursor for zero-jump drag-to-unmaximize behavior.
     pub fn prepare_move_grab(&mut self, win: &Window, pointer_pos: Point<f64, Logical>) {
-        let (was_max, was_fs) = {
+        self.dismiss_multitask_preview_only();
+        crate::grabs::clear_resize_state(win);
+        let usable = self.usable_rect_for_window(win);
+        let cur_loc = self
+            .active_space()
+            .element_location(win)
+            .unwrap_or(usable.loc);
+        let cur_size = win.geometry().size;
+        let cur_rect = Rectangle::new(cur_loc, cur_size);
+        let (was_floating, was_max, was_fs, was_snapped) = {
             let meta = Self::window_meta(win);
-            (meta.maximized || meta.snapped == Some(SnapZone::Maximize), meta.fullscreen)
+            (
+                meta.floating,
+                meta.maximized || meta.snapped == Some(SnapZone::Maximize),
+                meta.fullscreen,
+                meta.snapped,
+            )
         };
+        self.active_move_backup = Some(MoveGrabBackup {
+            window: win.clone(),
+            initial_rect: cur_rect,
+            was_floating,
+            was_maximized: was_max,
+            was_fullscreen: was_fs,
+            was_snapped,
+        });
         if was_max || was_fs {
-            let usable = self.usable_rect_for_window(win);
-            let restored = Self::window_meta_mut(win)
-                .restore_rect
-                .take()
-                .map(|r| clamp_rect_to_bounds(r, usable))
-                .unwrap_or_else(|| self.fallback_restore_rect_for(win));
+            let restored = self.take_clamped_restore_or_fallback(win, usable);
+            let ratio_x = if cur_rect.size.w > 0 {
+                ((pointer_pos.x - cur_rect.loc.x as f64) / cur_rect.size.w as f64).clamp(0.10, 0.90)
+            } else {
+                0.5
+            };
+            let grab_offset_y = ((pointer_pos.y - cur_rect.loc.y as f64).round() as i32).clamp(12, 32);
             let target_rect = clamp_rect_to_bounds(
                 Rectangle::new(
                     (
-                        pointer_pos.x as i32 - restored.size.w / 2,
-                        pointer_pos.y as i32 - 16,
+                        pointer_pos.x.round() as i32
+                            - (restored.size.w as f64 * ratio_x).round() as i32,
+                        pointer_pos.y.round() as i32 - grab_offset_y,
                     )
                         .into(),
                     restored.size,
@@ -3614,11 +7535,17 @@ impl VeloxState {
                 (target_rect.loc.x, target_rect.loc.y),
                 (target_rect.size.w, target_rect.size.h),
             );
+            self.animator.snap(Self::window_id(win), target_rect);
         } else {
-            let mut meta = Self::window_meta_mut(win);
-            meta.floating = true;
-            meta.maximized = false;
-            meta.snapped = None;
+            {
+                let mut meta = Self::window_meta_mut(win);
+                meta.floating = true;
+                meta.maximized = false;
+                meta.snapped = None;
+            }
+            if cur_rect.size.w > 0 && cur_rect.size.h > 0 {
+                self.animator.snap(Self::window_id(win), cur_rect);
+            }
         }
     }
 
@@ -3686,11 +7613,7 @@ impl VeloxState {
         }
         if now_floating && was_expanded {
             let usable = self.usable_rect_for_window(win);
-            let rect = Self::window_meta_mut(win)
-                .restore_rect
-                .take()
-                .map(|r| clamp_rect_to_bounds(r, usable))
-                .unwrap_or_else(|| self.fallback_restore_rect_for(win));
+            let rect = self.take_clamped_restore_or_fallback(win, usable);
             self.apply_window_bounds_force(
                 win,
                 (rect.loc.x, rect.loc.y),
@@ -3727,8 +7650,12 @@ impl VeloxState {
             return;
         }
         if now_fs {
+            self.dismiss_multitask_preview_only();
             self.capture_restore_rect_if_needed(win);
             let mut meta = Self::window_meta_mut(win);
+            if meta.is_game == Some(false) {
+                meta.is_game = None;
+            }
             meta.minimized = false;
             meta.show_desktop_hidden = false;
             meta.fullscreen = true;
@@ -3779,11 +7706,7 @@ impl VeloxState {
                 );
             } else if is_floating_mode {
                 let usable = self.usable_rect_for_window(win);
-                let rect = Self::window_meta_mut(win)
-                    .restore_rect
-                    .take()
-                    .map(|r| clamp_rect_to_bounds(r, usable))
-                    .unwrap_or_else(|| self.fallback_restore_rect_for(win));
+                let rect = self.take_clamped_restore_or_fallback(win, usable);
                 self.apply_window_bounds_force(
                     win,
                     (rect.loc.x, rect.loc.y),
@@ -3799,6 +7722,9 @@ impl VeloxState {
         }
         if !now_fs {
             self.wake_workspace_views();
+        } else {
+            self.clamp_pointer_to_active_game_bounds();
+            self.sync_focused_pointer_constraint();
         }
         self.needs_redraw = true;
     }
@@ -3937,34 +7863,59 @@ impl VeloxState {
                 .collect();
 
             for win in &windows {
-                let m = Self::window_meta(win);
-                if m.fullscreen {
-                    drop(m);
+                let (
+                    is_fs,
+                    is_max,
+                    is_floating,
+                    is_minimal,
+                    has_snap,
+                    last_conf_rect,
+                    hold_until,
+                ) = {
+                    let m = Self::window_meta(win);
+                    (
+                        m.fullscreen,
+                        m.maximized,
+                        m.floating,
+                        m.minimal_view,
+                        m.snapped.is_some(),
+                        m.last_configured_rect,
+                        m.unfullscreen_hold_until,
+                    )
+                };
+                if is_fs {
                     self.apply_window_bounds_in_ws(
                         ws_idx,
                         win,
                         (out_geo.loc.x, out_geo.loc.y),
                         (out_geo.size.w, out_geo.size.h),
                     );
-                } else if m.maximized {
-                    drop(m);
+                } else if is_max {
                     self.apply_window_bounds_in_ws(
                         ws_idx,
                         win,
                         (usable.loc.x, usable.loc.y),
                         (usable.size.w, usable.size.h),
                     );
-                } else if m.floating && !m.minimal_view {
-                    // Ensure restored floating windows remain within output usable bounds.
+                } else if is_floating && !is_minimal {
+                    // Ensure floating windows stay within output usable bounds without clobbering
+                    // newly snapped corners while the client still hasn't committed the resize configure.
                     let loc = self.workspaces[ws_idx].element_location(win);
                     let geom = win.geometry();
-                    if let (Some(loc), true) = (loc, geom.size.w > 0 && geom.size.h > 0) {
-                        let rect = Rectangle::new(loc, geom.size);
-                        let clamped = clamp_rect_to_bounds(rect, usable);
-                        if clamped.loc != loc && m.unfullscreen_hold_until.is_none() {
-                            drop(m);
-                            if let Some(ws) = self.workspaces.get_mut(ws_idx) {
-                                ws.map_element(win.clone(), clamped.loc, false);
+                    let pending_snap =
+                        has_snap && last_conf_rect.is_some_and(|lr| lr.size != geom.size);
+                    let eff_size = last_conf_rect
+                        .filter(|_| has_snap)
+                        .map(|lr| lr.size)
+                        .unwrap_or(geom.size);
+                    if !pending_snap {
+                        if let (Some(loc), true) = (loc, eff_size.w > 0 && eff_size.h > 0) {
+                            let rect = Rectangle::new(loc, eff_size);
+                            let clamped = clamp_rect_to_bounds(rect, usable);
+                            if clamped.loc != loc && hold_until.is_none() {
+                                if let Some(ws) = self.workspaces.get_mut(ws_idx) {
+                                    ws.map_element(win.clone(), clamped.loc, false);
+                                }
                             }
                         }
                     }
@@ -3975,7 +7926,7 @@ impl VeloxState {
                 continue;
             }
 
-            let tiled: Vec<Window> = windows
+            let mut tiled: Vec<Window> = windows
                 .into_iter()
                 .filter(|w| {
                     let m = Self::window_meta(w);
@@ -3988,34 +7939,168 @@ impl VeloxState {
                 continue;
             }
 
+            let video_flags: Vec<bool> = tiled
+                .iter()
+                .map(|w| self.is_window_playing_video(w))
+                .collect();
+            let has_video = video_flags.iter().any(|&v| v);
+            if has_video && tiled.len() >= 2 {
+                // Keep active video-playing windows in the largest Master/Primary slot.
+                let mut paired: Vec<(bool, Window)> = video_flags.into_iter().zip(tiled).collect();
+                paired.sort_by_key(|(is_vid, _)| std::cmp::Reverse(*is_vid));
+                tiled = paired.into_iter().map(|(_, w)| w).collect();
+            }
+            let eff_master_ratio = if has_video && n >= 2 {
+                master_ratio.max(0.64).clamp(0.35, 0.80)
+            } else {
+                master_ratio
+            };
+
             let area_x = usable.loc.x + gap;
             let area_y = usable.loc.y + gap;
             let area_w = (usable.size.w - gap * 2).max(128);
             let area_h = (usable.size.h - gap * 2).max(128);
 
-            if n == 1 {
-                self.apply_tiled_slot_in_ws(ws_idx, &tiled[0], (area_x, area_y), (area_w, area_h));
-                continue;
-            }
-
-            if layout_mode == LayoutMode::Columns {
-                let total_gaps = gap * (n - 1);
-                let each_w = ((area_w - total_gaps) / n).max(80);
-                for (i, win) in tiled.iter().enumerate() {
-                    let i = i as i32;
-                    let x = area_x + i * (each_w + gap);
-                    let w = if i == n - 1 {
-                        (area_x + area_w - x).max(80)
-                    } else {
-                        each_w
-                    };
-                    self.apply_tiled_slot_in_ws(ws_idx, win, (x, area_y), (w, area_h));
+            if n == 1 || layout_mode == LayoutMode::Monocle {
+                for win in &tiled {
+                    self.apply_tiled_slot_in_ws(ws_idx, win, (area_x, area_y), (area_w, area_h));
                 }
                 continue;
             }
 
-            // Master-Stack
-            let master_w = ((area_w - gap) as f32 * master_ratio).round() as i32;
+            if layout_mode == LayoutMode::Columns {
+                if has_video {
+                    let lead_w = ((area_w - gap) as f32 * eff_master_ratio).round() as i32;
+                    self.apply_tiled_slot_in_ws(ws_idx, &tiled[0], (area_x, area_y), (lead_w, area_h));
+                    let rest_n = n - 1;
+                    let rem_x = area_x + lead_w + gap;
+                    let rem_w = (area_w - lead_w - gap).max(80);
+                    let each_w = ((rem_w - gap * (rest_n - 1)) / rest_n).max(80);
+                    for (i, win) in tiled.iter().skip(1).enumerate() {
+                        let i = i as i32;
+                        let x = rem_x + i * (each_w + gap);
+                        let w = if i == rest_n - 1 {
+                            (area_x + area_w - x).max(80)
+                        } else {
+                            each_w
+                        };
+                        self.apply_tiled_slot_in_ws(ws_idx, win, (x, area_y), (w, area_h));
+                    }
+                } else {
+                    let total_gaps = gap * (n - 1);
+                    let each_w = ((area_w - total_gaps) / n).max(80);
+                    for (i, win) in tiled.iter().enumerate() {
+                        let i = i as i32;
+                        let x = area_x + i * (each_w + gap);
+                        let w = if i == n - 1 {
+                            (area_x + area_w - x).max(80)
+                        } else {
+                            each_w
+                        };
+                        self.apply_tiled_slot_in_ws(ws_idx, win, (x, area_y), (w, area_h));
+                    }
+                }
+                continue;
+            }
+
+            if layout_mode == LayoutMode::Grid && has_video {
+                let lead_w = ((area_w - gap) as f32 * eff_master_ratio).round() as i32;
+                self.apply_tiled_slot_in_ws(ws_idx, &tiled[0], (area_x, area_y), (lead_w, area_h));
+                let stack_x = area_x + lead_w + gap;
+                let stack_w = (area_w - lead_w - gap).max(80);
+                let sc = n - 1;
+                let each_h = ((area_h - gap * (sc - 1)) / sc).max(64);
+                for (i, win) in tiled.iter().skip(1).enumerate() {
+                    let i = i as i32;
+                    let y = area_y + i * (each_h + gap);
+                    let h = if i == sc - 1 {
+                        (area_y + area_h - y).max(64)
+                    } else {
+                        each_h
+                    };
+                    self.apply_tiled_slot_in_ws(ws_idx, win, (stack_x, y), (stack_w, h));
+                }
+                continue;
+            }
+
+            if layout_mode == LayoutMode::Grid {
+                let cols = ((n as f32).sqrt().ceil() as i32).max(1);
+                let rows = ((n + cols - 1) / cols).max(1);
+                let row_h = ((area_h - gap * (rows - 1)) / rows).max(64);
+                let mut idx = 0i32;
+                for r in 0..rows {
+                    let remaining = n - idx;
+                    let cols_in_row = remaining.min(cols);
+                    let col_w = ((area_w - gap * (cols_in_row - 1)) / cols_in_row).max(80);
+                    let y = area_y + r * (row_h + gap);
+                    let h = if r == rows - 1 {
+                        (area_y + area_h - y).max(64)
+                    } else {
+                        row_h
+                    };
+                    for c in 0..cols_in_row {
+                        let x = area_x + c * (col_w + gap);
+                        let w = if c == cols_in_row - 1 {
+                            (area_x + area_w - x).max(80)
+                        } else {
+                            col_w
+                        };
+                        self.apply_tiled_slot_in_ws(ws_idx, &tiled[idx as usize], (x, y), (w, h));
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
+
+            if layout_mode == LayoutMode::ThreeColumn && n >= 3 {
+                let center_w = ((area_w - gap * 2) as f32
+                    * if has_video {
+                        eff_master_ratio.clamp(0.54, 0.66)
+                    } else {
+                        eff_master_ratio.clamp(0.40, 0.65)
+                    })
+                    .round() as i32;
+                let side_avail = (area_w - gap * 2 - center_w).max(160);
+                let left_w = side_avail / 2;
+                let right_w = (side_avail - left_w).max(80);
+                let center_x = area_x + left_w + gap;
+                let right_x = center_x + center_w + gap;
+
+                self.apply_tiled_slot_in_ws(ws_idx, &tiled[0], (center_x, area_y), (center_w, area_h));
+                let mut left_stack = Vec::new();
+                let mut right_stack = Vec::new();
+                for (i, win) in tiled.iter().skip(1).enumerate() {
+                    if i % 2 == 0 {
+                        right_stack.push(win);
+                    } else {
+                        left_stack.push(win);
+                    }
+                }
+                for (col_x, col_w, stack) in [
+                    (area_x, left_w, left_stack),
+                    (right_x, right_w, right_stack),
+                ] {
+                    let sc = stack.len() as i32;
+                    if sc == 0 {
+                        continue;
+                    }
+                    let each_h = ((area_h - gap * (sc - 1)) / sc).max(64);
+                    for (i, win) in stack.into_iter().enumerate() {
+                        let i = i as i32;
+                        let y = area_y + i * (each_h + gap);
+                        let h = if i == sc - 1 {
+                            (area_y + area_h - y).max(64)
+                        } else {
+                            each_h
+                        };
+                        self.apply_tiled_slot_in_ws(ws_idx, win, (col_x, y), (col_w, h));
+                    }
+                }
+                continue;
+            }
+
+            // Master-Stack (also cleanly handles ThreeColumn when n == 2)
+            let master_w = ((area_w - gap) as f32 * eff_master_ratio).round() as i32;
             let stack_w = (area_w - gap - master_w).max(64);
             self.apply_tiled_slot_in_ws(ws_idx, &tiled[0], (area_x, area_y), (master_w, area_h));
 
@@ -4037,21 +8122,41 @@ impl VeloxState {
         }
     }
 
-    pub fn remove_window_everywhere(&mut self, surface: &WlSurface) {
-        let mut removed_from_active = false;
-        for (idx, ws) in self.workspaces.iter_mut().enumerate() {
-            let found = ws
-                .elements()
-                .find(|w| Self::window_wl_surface(w).as_ref() == Some(surface))
-                .cloned();
-            if let Some(win) = found {
-                ws.unmap_elem(&win);
-                if idx == self.active_workspace {
-                    removed_from_active = true;
+    fn cleanup_after_window_removal(&mut self, removed_ids: &[u64], removed_from_active: bool) {
+        if !removed_ids.is_empty() {
+            self.dismissed_multitask_pairs
+                .retain(|(a, b)| !removed_ids.contains(a) && !removed_ids.contains(b));
+            if self.ui.multitask_suggestion.as_ref().is_some_and(|s| {
+                removed_ids.contains(&s.primary_id) || removed_ids.contains(&s.companion_id)
+            }) {
+                self.dismiss_multitask_preview_only();
+            }
+            if self
+                .ui
+                .unresponsive_app
+                .as_ref()
+                .is_some_and(|u| removed_ids.contains(&u.win_id))
+            {
+                self.ui.unresponsive_app = None;
+                if self.ui.active_popup == ActivePopup::UnresponsiveApp {
+                    self.ui.close_popup();
+                    self.sync_focused_pointer_constraint();
+                    self.needs_redraw = true;
                 }
             }
         }
         if removed_from_active {
+            let dragged_removed = self
+                .active_move_backup
+                .as_ref()
+                .is_some_and(|b| removed_ids.contains(&Self::window_id(&b.window)));
+            self.snap_previews.clear();
+            self.active_move_backup = None;
+            if dragged_removed && self.active_wm_grab && self.pointer_mutex_depth == 0 {
+                let serial = SERIAL_COUNTER.next_serial();
+                self.active_wm_grab = false;
+                self.pointer_unset_grab(serial, 0);
+            }
             let next = self
                 .active_space()
                 .elements()
@@ -4068,7 +8173,30 @@ impl VeloxState {
         trim_process_heaps();
     }
 
+    pub fn remove_window_everywhere(&mut self, surface: &WlSurface) {
+        let mut removed_ids = Vec::new();
+        let mut removed_from_active = false;
+        for (idx, ws) in self.workspaces.iter_mut().enumerate() {
+            let found = ws
+                .elements()
+                .find(|w| Self::window_wl_surface(w).as_ref() == Some(surface))
+                .cloned();
+            if let Some(win) = found {
+                removed_ids.push(Self::window_id(&win));
+                ws.unmap_elem(&win);
+                if idx == self.active_workspace {
+                    removed_from_active = true;
+                }
+            }
+        }
+        self.cleanup_after_window_removal(&removed_ids, removed_from_active);
+    }
+
     pub fn remove_window_elem(&mut self, win: &Window) {
+        let rem_id = Self::window_id(win);
+        let is_or = Self::window_meta(win).override_redirect;
+        let had_kb_focus =
+            self.keyboard.current_focus().as_ref() == Self::window_focus_target(win).as_ref();
         let mut removed_from_active = false;
         for (idx, ws) in self.workspaces.iter_mut().enumerate() {
             if ws.elements().any(|w| w == win) {
@@ -4078,21 +8206,7 @@ impl VeloxState {
                 }
             }
         }
-        if removed_from_active {
-            let next = self
-                .active_space()
-                .elements()
-                .filter(|w| {
-                    let m = Self::window_meta(w);
-                    !m.override_redirect && !m.minimized
-                })
-                .last()
-                .cloned();
-            self.focus_window(next);
-            self.relayout_active_workspace();
-            self.needs_redraw = true;
-        }
-        trim_process_heaps();
+        self.cleanup_after_window_removal(&[rem_id], removed_from_active && (!is_or || had_kb_focus));
     }
 
     pub fn root_wl_surface(surface: &WlSurface) -> WlSurface {
@@ -4158,7 +8272,7 @@ impl VeloxState {
         if win_rect.size.w <= 0 || win_rect.size.h <= 0 {
             return true;
         }
-        let is_moving = self.pointer.is_grabbed() || self.animator.any_active();
+        let is_moving = self.is_pointer_grabbed() || self.animator.any_active();
         if !is_moving && !win_rect.overlaps(out_geo) {
             return false;
         }
@@ -4245,7 +8359,7 @@ impl VeloxState {
         }
     }
 
-    fn save_config_with_feedback(&mut self) {
+    pub fn save_config_with_feedback(&mut self) {
         self.notif_svc.apply_config(&self.config);
         self.notif_snap = self.notif_svc.snapshot();
         if self.config.save() {
@@ -4255,10 +8369,12 @@ impl VeloxState {
     }
 
     pub fn apply_slider_value(&mut self, target: &SliderTarget, val: i32) {
+        let max_vol = self.config.max_hardware_volume_pct() as i32;
         match target {
             SliderTarget::MasterSink { name } => {
-                let pct = val.clamp(0, 150) as u8;
-                if name == "@DEFAULT_SINK@" || *name == self.sys_snap.default_sink {
+                let pct = val.clamp(0, max_vol) as u8;
+                let hw_name = self.sys_snap.effective_hardware_output_sink_name();
+                if name == "@DEFAULT_SINK@" || *name == hw_name || *name == self.sys_snap.default_sink {
                     self.config.saved_volume_pct = Some(pct);
                     self.hardware_dirty = true;
                 }
@@ -4269,7 +8385,7 @@ impl VeloxState {
                 self.refresh_system_snapshot();
             }
             SliderTarget::MasterSource { name } => {
-                let pct = val.clamp(0, 150) as u8;
+                let pct = val.clamp(0, max_vol) as u8;
                 if name == "@DEFAULT_SOURCE@" || *name == self.sys_snap.default_source {
                     self.config.saved_mic_volume_pct = Some(pct);
                     self.hardware_dirty = true;
@@ -4284,13 +8400,15 @@ impl VeloxState {
                 self.sys.send(SysCommand::SetStreamVolume {
                     is_input: *is_input,
                     index: *index,
-                    pct: val.clamp(0, 150) as u8,
+                    pct: val.clamp(0, max_vol) as u8,
                 });
                 self.refresh_system_snapshot();
             }
             SliderTarget::Brightness => {
                 let pct = val.clamp(5, 100) as u8;
                 self.config.saved_brightness_pct = Some(pct);
+                self.last_sent_dyn_backlight_pct = None;
+                self.live_dyn_hw_backlight_pct = pct;
                 self.hardware_dirty = true;
                 self.sys.send(SysCommand::SetBrightness { pct });
                 self.refresh_system_snapshot();
@@ -4335,7 +8453,8 @@ impl VeloxState {
         let cmd = self.config.settings_cmd.clone();
         if !cmd.is_empty() && executable_exists(&cmd) {
             spawn_detached(&cmd);
-        } else if let Ok(exe) = std::env::current_exe() {
+        } else if let Ok(raw_exe) = std::env::current_exe() {
+            let exe = crate::updates::clean_exe_path(&raw_exe);
             if let Some(dir) = exe.parent() {
                 let sibling = dir.join("velox-settings");
                 if sibling.exists() {
@@ -4383,7 +8502,11 @@ impl VeloxState {
                 self.ui.toggle_brightness_popup();
             }
             UiAction::ToggleNetworkPopup => {
+                let opening = self.ui.active_popup != ActivePopup::NetworkBt;
                 self.sys.send(SysCommand::RefreshNow);
+                if opening {
+                    self.sys.send(SysCommand::ScanWifi);
+                }
                 self.ui.toggle_network_popup();
             }
             UiAction::ToggleQuickSettings => {
@@ -4438,6 +8561,21 @@ impl VeloxState {
             UiAction::SwitchWorkspace(idx) => {
                 self.ui.close_popup();
                 self.switch_workspace(idx);
+            }
+            UiAction::ExpandWorkspaceSlot => {
+                self.ui.close_popup();
+                let next_count = self
+                    .ui
+                    .visible_workspace_count
+                    .max(self.config.effective_initial_visible_workspaces())
+                    .saturating_add(1)
+                    .min(NUM_WORKSPACES);
+                self.ui.visible_workspace_count = next_count;
+                self.switch_workspace(next_count - 1);
+            }
+            UiAction::CloseWorkspace(idx) => {
+                self.ui.close_popup();
+                self.close_workspace(idx);
             }
             UiAction::FocusWindow(idx) => {
                 self.ui.close_popup();
@@ -4566,10 +8704,13 @@ impl VeloxState {
                 if let Some(win) = self.global_ws_window_at(ws, idx_in_ws) {
                     self.ui.close_popup();
                     self.switch_workspace(ws);
-                    let rect = rect_for_snap_zone(
+                    let (min_w, min_h) = self.config.effective_min_window_size();
+                    let rect = rect_for_snap_zone_with_min(
                         zone,
-                        self.usable_workspace_rect(),
+                        self.usable_rect_for_window(&win),
                         self.config.gap_px.clamp(0, 32),
+                        min_w,
+                        min_h,
                     );
                     self.apply_snap_zone_for(&win, zone, rect);
                 }
@@ -4607,13 +8748,21 @@ impl VeloxState {
                 self.commit_alt_tab();
             }
             UiAction::CycleLayoutMode => {
-                self.config.layout_mode = self.config.layout_mode.cycle();
-                self.config.auto_tile = self.config.layout_mode != LayoutMode::Floating;
+                let next_mode = self.config.layout_mode.cycle();
+                self.config.layout_mode = next_mode;
+                self.config.auto_tile = next_mode != LayoutMode::Floating;
                 self.save_config_with_feedback();
-                for win in self.active_space().elements() {
-                    Self::window_meta_mut(win).last_configured_rect = None;
-                }
+                self.prepare_active_workspace_for_layout(next_mode);
                 self.relayout_active_workspace();
+                self.sync_workspace_telemetry_if_needed();
+            }
+            UiAction::SetLayoutMode(mode) => {
+                self.config.layout_mode = mode;
+                self.config.auto_tile = mode != LayoutMode::Floating;
+                self.save_config_with_feedback();
+                self.prepare_active_workspace_for_layout(mode);
+                self.relayout_active_workspace();
+                self.sync_workspace_telemetry_if_needed();
             }
             UiAction::SelectCategory(cat) => {
                 self.ui.selected_category = cat;
@@ -4694,7 +8843,7 @@ impl VeloxState {
                 }
             }
             UiAction::RescanApps => {
-                self.apps = scan_desktop_apps();
+                self.refresh_apps_from_disk();
                 self.ui.app_scroll = 0;
             }
             UiAction::SetAccent(name) => {
@@ -4867,13 +9016,36 @@ impl VeloxState {
                 self.config.dim_unfocused_windows = !self.config.dim_unfocused_windows;
                 self.save_config_with_feedback();
             }
+            UiAction::CycleDynamicBrightnessMode => {
+                self.config.dynamic_brightness_mode = self.config.dynamic_brightness_mode.cycle();
+                if !self.config.dynamic_brightness_mode.is_active() {
+                    self.live_dyn_power_saved_pct = 0;
+                    self.live_dyn_gain_pct = 100;
+                    self.sync_dynamic_backlight_target(None);
+                }
+                self.display_config_dirty = true;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleVaBurnInGuard => {
+                self.config.va_burnin_guard = !self.config.va_burnin_guard;
+                self.display_config_dirty = true;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleDynamicBacklightSync => {
+                self.config.dynamic_power_backlight_sync = !self.config.dynamic_power_backlight_sync;
+                if !self.config.dynamic_power_backlight_sync {
+                    self.sync_dynamic_backlight_target(None);
+                }
+                self.display_config_dirty = true;
+                self.save_config_with_feedback();
+            }
             UiAction::ToggleFreezeHidden => {
                 self.config.freeze_hidden_windows = !self.config.freeze_hidden_windows;
                 self.wake_workspace_views();
                 self.save_config_with_feedback();
             }
             UiAction::CleanRamCacheNow { deep_kernel } => {
-                self.ui.trim_caches();
+                self.perform_periodic_memory_hygiene(true);
                 self.sys.send(SysCommand::CleanRamCache { deep_kernel });
                 self.refresh_system_snapshot();
             }
@@ -5104,21 +9276,151 @@ impl VeloxState {
             }
             UiAction::InvokeNotificationAction { id, key } => {
                 if key == "velox-reload" {
+                    self.prompt_reload_with_preflight("Update installed — confirm live reload");
+                } else if key == "velox-update-prompt" {
                     self.deactivate_focused_pointer_constraint();
-                    self.ui.prompt_reload_confirm("Update installed — confirm live reload");
+                    self.ui.open_popup(ActivePopup::UpdateAvailable);
+                } else if key.starts_with("bt:") {
+                    self.execute_ui_action(UiAction::SelectNotifOption { notif_id: id, key });
                 } else {
                     self.notif_svc.invoke_action(id, &key);
                     self.notif_svc.dismiss(id);
                     self.refresh_notifications_and_ui_flags();
                 }
             }
+            UiAction::ToggleNotifExpanded(id) => {
+                if !self.ui.expanded_notifs.remove(&id) {
+                    self.ui.expanded_notifs.insert(id);
+                }
+                self.needs_redraw = true;
+            }
+            UiAction::SelectNotifOption { notif_id, key } => {
+                if let Some(rest) = key.strip_prefix("bt:") {
+                    if let Some((mac, mode)) = rest.rsplit_once(':') {
+                        let dev_name = self
+                            .sys_snap
+                            .bt_audio_devices
+                            .iter()
+                            .find(|d| d.mac.eq_ignore_ascii_case(mac))
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| self.sys_snap.bluetooth_connected_device.clone());
+                        let mode_lbl = match mode {
+                            "mic_audio" => "Mic + Audio",
+                            "audio_only" => "Audio Only",
+                            "mic_only" => "Mic Only",
+                            _ => "Keep Current Audio",
+                        };
+                        self.sys.send(SysCommand::ApplyBluetoothAudioMode {
+                            mac: mac.to_string(),
+                            name: dev_name.clone(),
+                            mode: mode.to_string(),
+                        });
+                        if matches!(mode, "mic_audio" | "audio_only" | "mic_only") {
+                            let bt_key = format!("bluez_output.{}", mac.replace(':', "_"));
+                            let cur_vol = self.config.saved_volume_pct;
+                            let cur_muted = self.config.saved_muted;
+                            self.config.remember_device_audio_state(
+                                &bt_key,
+                                cur_vol,
+                                cur_muted,
+                                Some(mode),
+                            );
+                            self.save_config_with_feedback();
+                            self.sys.sync_audio_dsp_from_config(&self.config);
+                        }
+                        let body = if mode == "keep" {
+                            "Keeping current audio source".to_string()
+                        } else if dev_name.is_empty() {
+                            format!("Active audio switched to {mode_lbl}")
+                        } else {
+                            format!("{dev_name} set to {mode_lbl}")
+                        };
+                        self.notif_svc
+                            .update_notification_options(notif_id, &key, Some(&body));
+                        self.refresh_notifications_and_ui_flags();
+                        self.refresh_system_snapshot();
+                    }
+                }
+            }
+            UiAction::ApplyBluetoothAudioMode { mac, name, mode } => {
+                if matches!(
+                    mode.as_str(),
+                    "auto" | "mic_audio" | "audio_only" | "mic_only"
+                ) {
+                    let bt_key = format!("bluez_output.{}", mac.replace(':', "_"));
+                    let cur_vol = self.config.saved_volume_pct;
+                    let cur_muted = self.config.saved_muted;
+                    self.config.remember_device_audio_state(
+                        &bt_key,
+                        cur_vol,
+                        cur_muted,
+                        Some(&mode),
+                    );
+                    self.save_config_with_feedback();
+                    self.sys.sync_audio_dsp_from_config(&self.config);
+                }
+                self.sys.send(SysCommand::ApplyBluetoothAudioMode { mac, name, mode });
+                self.refresh_system_snapshot();
+            }
+            UiAction::RespondBluetoothPairing {
+                prompt_id,
+                accepted,
+                input,
+            } => {
+                let effective_input = if accepted && input.is_none() {
+                    let trimmed = self.ui.bt_pin_draft.trim();
+                    if !trimmed.is_empty() {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    input
+                };
+                self.ui.bt_pin_draft.clear();
+                self.sys.send(SysCommand::RespondBluetoothPairing {
+                    prompt_id,
+                    accepted,
+                    input: effective_input,
+                });
+                self.refresh_system_snapshot();
+            }
             UiAction::CheckUpdatesNow => {
                 self.update_watcher.trigger_check();
                 self.refresh_notifications_and_ui_flags();
             }
             UiAction::PromptReloadConfirm(reason) => {
-                self.deactivate_focused_pointer_constraint();
-                self.ui.prompt_reload_confirm(reason);
+                self.prompt_reload_with_preflight(reason);
+            }
+            UiAction::UpdateDownloadInstall => {
+                self.update_watcher.download_and_install();
+                self.ui.close_popup();
+                self.sync_focused_pointer_constraint();
+            }
+            UiAction::UpdateDownloadOnly => {
+                self.update_watcher.download_only();
+                self.ui.close_popup();
+                self.sync_focused_pointer_constraint();
+            }
+            UiAction::UpdateNotNow => {
+                if let Some(tag) = self.update_status.github_latest_tag.clone() {
+                    self.config.dismissed_update_tag = tag;
+                    self.save_config_with_feedback();
+                }
+                self.ui.close_popup();
+                self.sync_focused_pointer_constraint();
+            }
+            UiAction::AcceptMultitaskSuggestion => {
+                self.apply_multitask_suggestion();
+            }
+            UiAction::DismissMultitaskSuggestion => {
+                self.dismiss_multitask_suggestion(true);
+            }
+            UiAction::KillUnresponsiveApp => {
+                self.kill_unresponsive_app();
+            }
+            UiAction::WaitUnresponsiveApp => {
+                self.wait_unresponsive_app();
             }
             UiAction::CancelReloadConfirm => {
                 self.ui.close_popup();
@@ -5135,6 +9437,52 @@ impl VeloxState {
                 self.config.lock_fullscreen_taskbar = !self.config.lock_fullscreen_taskbar;
                 self.save_config_with_feedback();
             }
+            UiAction::ToggleAltTabMonitorScope => {
+                self.config.alt_tab_current_monitor_only =
+                    !self.config.alt_tab_current_monitor_only;
+                let len = self.alt_tab_windows_list().len();
+                if len > 0 {
+                    self.ui.alt_tab_index = self.ui.alt_tab_index.min(len - 1);
+                } else {
+                    self.ui.alt_tab_index = 0;
+                }
+                self.save_config_with_feedback();
+            }
+            UiAction::CycleMultiMonitorTaskbarMode => {
+                self.config.multi_monitor_taskbar = match self.config.multi_monitor_taskbar {
+                    MultiMonitorTaskbarMode::PrimaryOnly => {
+                        MultiMonitorTaskbarMode::IndependentAll
+                    }
+                    MultiMonitorTaskbarMode::IndependentAll => {
+                        MultiMonitorTaskbarMode::SpannedAcross
+                    }
+                    MultiMonitorTaskbarMode::SpannedAcross => MultiMonitorTaskbarMode::PrimaryOnly,
+                };
+                self.ui.clear_extra_panels();
+                self.relayout_active_workspace();
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleTaskbarPerMonitorWindows => {
+                self.config.taskbar_per_monitor_windows = !self.config.taskbar_per_monitor_windows;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleTaskbarSingleTray => {
+                self.config.taskbar_single_tray = !self.config.taskbar_single_tray;
+                self.ui.clear_extra_panels();
+                self.relayout_active_workspace();
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleTaskbarDynamicWidth => {
+                self.config.taskbar_dynamic_width = !self.config.taskbar_dynamic_width;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleTaskbarAppTileStyle => {
+                self.config.taskbar_app_tile_style = match self.config.taskbar_app_tile_style {
+                    TaskbarAppTileStyle::Expanded => TaskbarAppTileStyle::CompactSmart,
+                    TaskbarAppTileStyle::CompactSmart => TaskbarAppTileStyle::Expanded,
+                };
+                self.save_config_with_feedback();
+            }
             UiAction::SystemSuspend => {
                 self.ui.close_popup();
                 spawn_detached("systemctl suspend");
@@ -5149,14 +9497,20 @@ impl VeloxState {
             }
             UiAction::ToggleSinkMute(name) => {
                 let (_, was_muted) = self.sys_snap.default_output_vol();
-                if name == "@DEFAULT_SINK@" || name == self.sys_snap.default_sink {
+                let hw_name = self.sys_snap.effective_hardware_output_sink_name();
+                if name == "@DEFAULT_SINK@" || name == hw_name || name == self.sys_snap.default_sink {
                     self.config.saved_muted = Some(!was_muted);
+                    self.remember_current_device_audio_state(None);
                     self.save_config_with_feedback();
+                    self.sys.sync_audio_dsp_from_config(&self.config);
                 }
                 self.sys.send(SysCommand::ToggleSinkMute { name });
                 self.refresh_system_snapshot();
             }
             UiAction::SetDefaultSink(name) => {
+                self.remember_current_device_audio_state(None);
+                self.save_config_with_feedback();
+                self.sys.sync_audio_dsp_from_config(&self.config);
                 self.sys.send(SysCommand::SetDefaultSink { name });
                 self.refresh_system_snapshot();
             }
@@ -5185,12 +9539,7 @@ impl VeloxState {
                         .iter()
                         .find(|s| s.index == index)
                         .map(|s| s.device_index);
-                    let enabled: Vec<_> = self
-                        .sys_snap
-                        .sources
-                        .iter()
-                        .filter(|s| !s.disabled)
-                        .collect();
+                    let enabled: Vec<_> = self.sys_snap.visible_sources().collect();
                     if !enabled.is_empty() {
                         let next_pos = cur_dev
                             .and_then(|d| enabled.iter().position(|s| s.index == d))
@@ -5210,12 +9559,7 @@ impl VeloxState {
                         .iter()
                         .find(|s| s.index == index)
                         .map(|s| s.device_index);
-                    let enabled: Vec<_> = self
-                        .sys_snap
-                        .sinks
-                        .iter()
-                        .filter(|s| !s.disabled)
-                        .collect();
+                    let enabled: Vec<_> = self.sys_snap.visible_sinks().collect();
                     if !enabled.is_empty() {
                         let next_pos = cur_dev
                             .and_then(|d| enabled.iter().position(|s| s.index == d))
@@ -5230,13 +9574,34 @@ impl VeloxState {
                     }
                 }
             }
+            UiAction::CycleInputRoleRouting { is_comms } => {
+                let enabled: Vec<_> = self.sys_snap.visible_sources().collect();
+                if !enabled.is_empty() {
+                    let cur = if is_comms {
+                        self.sys_snap.comms_source.as_deref()
+                    } else {
+                        self.sys_snap.media_source.as_deref()
+                    };
+                    let next_pos = cur
+                        .and_then(|name| enabled.iter().position(|s| s.name == name))
+                        .map(|p| (p + 1) % enabled.len())
+                        .unwrap_or(0);
+                    let target_source = enabled[next_pos].name.clone();
+                    if is_comms {
+                        self.config.comms_input_device = Some(target_source.clone());
+                    } else {
+                        self.config.media_input_device = Some(target_source.clone());
+                    }
+                    self.save_config_with_feedback();
+                    self.sys.send(SysCommand::RouteInputRole {
+                        is_comms,
+                        target_source: Some(target_source),
+                    });
+                    self.refresh_system_snapshot();
+                }
+            }
             UiAction::CycleRoleRouting { is_comms } => {
-                let enabled: Vec<_> = self
-                    .sys_snap
-                    .sinks
-                    .iter()
-                    .filter(|s| !s.disabled)
-                    .collect();
+                let enabled: Vec<_> = self.sys_snap.visible_sinks().collect();
                 if !enabled.is_empty() {
                     let cur = if is_comms {
                         self.sys_snap.comms_sink.as_deref()
@@ -5264,15 +9629,20 @@ impl VeloxState {
             UiAction::AdjustBrightness(delta) => {
                 let next = (self.sys_snap.brightness_pct as i32 + delta).clamp(5, 100) as u8;
                 self.config.saved_brightness_pct = Some(next);
+                self.last_sent_dyn_backlight_pct = None;
+                self.live_dyn_hw_backlight_pct = next;
                 self.save_config_with_feedback();
                 self.sys.send(SysCommand::SetBrightness { pct: next });
                 self.refresh_system_snapshot();
             }
             UiAction::AdjustDefaultVol(delta) => {
                 let (cur, _) = self.sys_snap.default_output_vol();
-                let next = (cur as i32 + delta).clamp(0, 150) as u8;
+                let max_vol = self.config.max_hardware_volume_pct() as i32;
+                let next = (cur as i32 + delta).clamp(0, max_vol) as u8;
                 self.config.saved_volume_pct = Some(next);
+                self.remember_current_device_audio_state(None);
                 self.save_config_with_feedback();
+                self.sys.sync_audio_dsp_from_config(&self.config);
                 self.sys.send(SysCommand::SetSinkVolume {
                     name: "@DEFAULT_SINK@".to_string(),
                     pct: next,
@@ -5285,10 +9655,120 @@ impl VeloxState {
                 self.sys.send(SysCommand::SetPowerProfile { profile });
             }
             UiAction::ToggleWifi => {
+                self.ui.wifi_password_target = None;
+                self.ui.wifi_password_draft.clear();
                 self.sys.send(SysCommand::ToggleWifi);
+            }
+            UiAction::ScanWifi => {
+                self.sys.send(SysCommand::ScanWifi);
+            }
+            UiAction::SelectWifiNetwork(ssid) => {
+                let net_info = self
+                    .sys_snap
+                    .wifi_networks
+                    .iter()
+                    .find(|n| n.ssid == ssid)
+                    .cloned();
+                let needs_password = net_info.as_ref().is_some_and(|n| {
+                    !n.saved && !n.security.eq_ignore_ascii_case("Open") && !n.security.is_empty()
+                });
+                if needs_password {
+                    self.ui.wifi_password_target = Some(ssid);
+                    self.ui.wifi_password_draft.clear();
+                } else {
+                    self.ui.wifi_password_target = None;
+                    self.ui.wifi_password_draft.clear();
+                    self.sys.send(SysCommand::ConnectWifi {
+                        ssid,
+                        password: None,
+                    });
+                }
+            }
+            UiAction::SubmitWifiPassword => {
+                if let Some(ssid) = self.ui.wifi_password_target.take() {
+                    let pw = std::mem::take(&mut self.ui.wifi_password_draft);
+                    self.sys.send(SysCommand::ConnectWifi {
+                        ssid,
+                        password: if pw.is_empty() { None } else { Some(pw) },
+                    });
+                }
+            }
+            UiAction::CancelWifiPassword => {
+                self.ui.wifi_password_target = None;
+                self.ui.wifi_password_draft.clear();
+            }
+            UiAction::DisconnectWifi(ssid) => {
+                self.ui.wifi_password_target = None;
+                self.ui.wifi_password_draft.clear();
+                self.sys.send(SysCommand::DisconnectWifi {
+                    ssid: if ssid.is_empty() { None } else { Some(ssid) },
+                });
+            }
+            UiAction::ForgetWifi(ssid) => {
+                if self.ui.wifi_password_target.as_deref() == Some(ssid.as_str()) {
+                    self.ui.wifi_password_target = None;
+                    self.ui.wifi_password_draft.clear();
+                }
+                self.sys.send(SysCommand::ForgetWifi { ssid });
             }
             UiAction::ToggleBluetooth => {
                 self.sys.send(SysCommand::ToggleBluetooth);
+                self.refresh_system_snapshot();
+            }
+            UiAction::ScanBluetooth => {
+                self.sys.send(SysCommand::ScanBluetooth);
+                self.refresh_system_snapshot();
+            }
+            UiAction::ConnectBluetooth(mac) => {
+                self.sys.send(SysCommand::ConnectBluetooth { mac });
+                self.refresh_system_snapshot();
+            }
+            UiAction::DisconnectBluetooth(mac) => {
+                self.sys.send(SysCommand::DisconnectBluetooth { mac });
+                self.refresh_system_snapshot();
+            }
+            UiAction::ForgetBluetooth(mac) => {
+                self.sys.send(SysCommand::ForgetBluetooth { mac });
+                self.refresh_system_snapshot();
+            }
+            UiAction::ToggleBluetoothPopup => {
+                self.sys.send(SysCommand::RefreshNow);
+                self.ui.toggle_bluetooth_popup();
+            }
+            UiAction::ToggleMediaPopup => {
+                self.sys.send(SysCommand::RefreshNow);
+                self.ui.toggle_media_popup();
+            }
+            UiAction::MediaPlayPause => {
+                self.sys.send(SysCommand::MediaPlayPause);
+                self.refresh_system_snapshot();
+            }
+            UiAction::MediaNext => {
+                self.sys.send(SysCommand::MediaNext);
+            }
+            UiAction::MediaPrev => {
+                self.sys.send(SysCommand::MediaPrev);
+            }
+            UiAction::MediaCyclePlayer => {
+                self.sys.send(SysCommand::MediaCyclePlayer);
+                self.refresh_system_snapshot();
+            }
+            UiAction::ToggleTaskbarEditMode => {
+                self.ui.taskbar_edit_mode = !self.ui.taskbar_edit_mode;
+                self.ui.dragging_taskbar_tile = None;
+                self.ui.dragging_taskbar_hover_idx = None;
+                self.ui.close_popup();
+            }
+            UiAction::CycleTaskbarAppAlignment => {
+                self.config.taskbar_app_alignment = self.config.taskbar_app_alignment.cycle();
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleTaskbarExpansionMode => {
+                self.config.taskbar_expansion_mode = self.config.taskbar_expansion_mode.toggle();
+                self.save_config_with_feedback();
+            }
+            UiAction::BeginTaskbarTileDrag(tile_id) => {
+                self.ui.begin_taskbar_tile_drag(tile_id);
             }
             UiAction::OpenBluetoothManager => {
                 self.ui.close_popup();
@@ -5402,6 +9882,9 @@ impl VeloxState {
                     self.apply_slider_value(&t, val);
                 }
             }
+            UiAction::LaunchAudioStudioSettings => {
+                self.open_settings_tab_app("audio");
+            }
         }
         self.needs_redraw = true;
     }
@@ -5457,8 +9940,7 @@ impl VeloxState {
             store.upsert_override(entry);
         }
         if store.save() {
-            self.last_app_library_mtime = AppLibraryStore::modified_nanos();
-            self.apps = scan_desktop_apps();
+            self.refresh_apps_from_disk();
             if game_override.is_some() {
                 for ws in &self.workspaces {
                     for w in ws.elements() {
@@ -5467,6 +9949,43 @@ impl VeloxState {
                 }
             }
             self.needs_redraw = true;
+        }
+    }
+
+    fn open_settings_tab_app(&mut self, tab_key: &str) {
+        self.ui.close_popup();
+        send_settings_cmd(&format!("tab:{tab_key}"));
+        let found_settings = (0..NUM_WORKSPACES).find_map(|ws_idx| {
+            self.workspaces[ws_idx]
+                .elements()
+                .find(|w| Self::window_app_id(w).eq_ignore_ascii_case("velox-settings"))
+                .cloned()
+                .map(|win| (ws_idx, win))
+        });
+        if let Some((ws_idx, win)) = found_settings {
+            self.switch_workspace(ws_idx);
+            self.focus_window(Some(win));
+            return;
+        }
+        let bin = std::env::current_exe()
+            .ok()
+            .map(|p| crate::updates::clean_exe_path(&p))
+            .and_then(|p| p.parent().map(|d| d.join("velox-settings")))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                if executable_exists("velox-settings") {
+                    "velox-settings".to_string()
+                } else {
+                    self.config.settings_cmd.clone()
+                }
+            });
+        if !bin.is_empty() {
+            self.spawn_command_with_env(&[bin, "--tab".to_string(), tab_key.to_string()]);
+        } else {
+            self.sys.send(SysCommand::RefreshNow);
+            self.ui.settings_tab = crate::shell_ui::SettingsTab::Audio;
+            self.ui.open_popup(ActivePopup::ControlCenter);
         }
     }
 
@@ -5490,6 +10009,7 @@ impl VeloxState {
         }
         let bin = std::env::current_exe()
             .ok()
+            .map(|p| crate::updates::clean_exe_path(&p))
             .and_then(|p| p.parent().map(|d| d.join("velox-settings")))
             .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().to_string())
@@ -5655,6 +10175,7 @@ impl PointerConstraintsHandler for VeloxState {
                     c.activate();
                 }
             });
+            self.clamp_pointer_to_active_game_bounds();
         }
     }
 
@@ -5672,10 +10193,27 @@ impl PointerConstraintsHandler for VeloxState {
         });
         if active {
             if let Some((ws_idx, win)) = self.find_window_location(surface) {
+                if self.is_window_unresponsive(&win) {
+                    return;
+                }
                 if ws_idx == self.active_workspace {
                     if let Some(loc) = self.active_space().element_location(&win) {
-                        self.pointer_location =
+                        let mut next: Point<f64, Logical> =
                             (loc.x as f64 + location.x, loc.y as f64 + location.y).into();
+                        if let Some(bounds) = self.active_game_pointer_bounds() {
+                            next = (
+                                next.x.clamp(
+                                    bounds.loc.x as f64,
+                                    (bounds.loc.x + bounds.size.w - 1).max(bounds.loc.x) as f64,
+                                ),
+                                next.y.clamp(
+                                    bounds.loc.y as f64,
+                                    (bounds.loc.y + bounds.size.h - 1).max(bounds.loc.y) as f64,
+                                ),
+                            )
+                                .into();
+                        }
+                        self.pointer_location = next;
                         self.cursor_dirty = true;
                     }
                 }
@@ -5743,34 +10281,165 @@ pub fn new_client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())
 }
 
-fn verify_user_password_unix_chkpwd(password: &str) -> bool {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let user = std::env::var("USER").unwrap_or_default();
-    if user.is_empty() {
-        return true;
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
     }
-    let checker = if std::path::Path::new("/sbin/unix_chkpwd").exists() {
-        "/sbin/unix_chkpwd"
-    } else if std::path::Path::new("/usr/bin/unix_chkpwd").exists() {
-        "/usr/bin/unix_chkpwd"
-    } else {
-        return true;
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn zeroize_string(secret: &mut String) {
+    let cap = secret.capacity();
+    if cap == 0 {
+        return;
+    }
+    // Safety: `ptr` points to `cap` exclusively owned heap bytes; clearing length to 0 preserves UTF-8.
+    unsafe {
+        let vec = secret.as_mut_vec();
+        let ptr = vec.as_mut_ptr();
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+        vec.set_len(0);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn is_valid_unix_username(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && !user.starts_with('-')
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'$'))
+}
+
+fn resolve_current_username() -> Option<String> {
+    let uid = unsafe { libc::geteuid() };
+    let mut buf_len = 1024usize;
+    while buf_len <= 16384 {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE {
+            buf_len *= 2;
+            continue;
+        }
+        if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+            if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_str() {
+                if is_valid_unix_username(name) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        break;
+    }
+    std::env::var("USER")
+        .ok()
+        .filter(|u| is_valid_unix_username(u))
+}
+
+fn find_unix_chkpwd_binary() -> Option<&'static std::path::Path> {
+    use std::os::unix::fs::PermissionsExt;
+    ["/usr/sbin/unix_chkpwd", "/sbin/unix_chkpwd", "/usr/bin/unix_chkpwd"]
+        .into_iter()
+        .map(std::path::Path::new)
+        .find(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        })
+}
+
+fn verify_user_password_with_checker(
+    user: Option<&str>,
+    checker: Option<&std::path::Path>,
+    password: &str,
+) -> Result<bool, &'static str> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let Some(user) = user.filter(|u| is_valid_unix_username(u)) else {
+        return Err("Unable to resolve account — lock screen failed closed");
     };
-    let Ok(mut child) = Command::new(checker)
-        .args([&user, "nullok"])
+    let Some(checker) = checker else {
+        return Err("unix_chkpwd missing — switch to LightDM greeter to unlock");
+    };
+    if password.is_empty() || password.as_bytes().contains(&0) {
+        return Ok(false);
+    }
+
+    let mut cmd = Command::new(checker);
+    cmd.args([user, "nonull"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(password.as_bytes());
-        let _ = stdin.write_all(&[0u8]);
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGINT] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            Ok(())
+        });
     }
-    child.wait().map(|s| s.success()).unwrap_or(false)
+    let Ok(mut child) = cmd.spawn() else {
+        return Err("Could not execute password verifier");
+    };
+
+    let mut payload = Vec::with_capacity(password.len() + 1);
+    payload.extend_from_slice(password.as_bytes());
+    payload.push(0);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload);
+    }
+    zeroize_bytes(&mut payload);
+
+    Ok(child.wait().map(|s| s.success()).unwrap_or(false))
+}
+
+fn verify_user_password_unix_chkpwd(password: &str) -> Result<bool, &'static str> {
+    let user = resolve_current_username();
+    let checker = find_unix_chkpwd_binary();
+    verify_user_password_with_checker(user.as_deref(), checker, password)
+}
+
+/// Safely clamps a split-pane minimum dimension against a usable output span (`uw` / `uh`),
+/// preventing `min > max` panics when usable spans are under 200px.
+pub fn clamp_split_pair_min_dim(min_dim: i32, usable_dim: i32) -> i32 {
+    let half_max = (usable_dim / 2).max(1);
+    min_dim.clamp(100.min(half_max), half_max)
+}
+
+/// Clamps `rect` so its size fits within `bounds` respecting minimum dimensions `(min_w, min_h)`.
+pub fn clamp_rect_to_bounds_with_min(
+    rect: Rectangle<i32, Logical>,
+    bounds: Rectangle<i32, Logical>,
+    min_w: i32,
+    min_h: i32,
+) -> Rectangle<i32, Logical> {
+    let bw = bounds.size.w.max(160);
+    let bh = bounds.size.h.max(120);
+    let eff_min_w = min_w.clamp(120, bw);
+    let eff_min_h = min_h.clamp(90, bh);
+    let w = rect.size.w.clamp(eff_min_w, bw);
+    let h = rect.size.h.clamp(eff_min_h, bh);
+    let max_x = bounds.loc.x + (bw - w).max(0);
+    let max_y = bounds.loc.y + (bh - h).max(0);
+    let x = rect.loc.x.clamp(bounds.loc.x, max_x);
+    let y = rect.loc.y.clamp(bounds.loc.y, max_y);
+    Rectangle::new((x, y).into(), (w, h).into())
 }
 
 /// Clamps `rect` so its size fits within `bounds` and none of its edges extend past `bounds`.
@@ -5778,17 +10447,37 @@ pub fn clamp_rect_to_bounds(
     rect: Rectangle<i32, Logical>,
     bounds: Rectangle<i32, Logical>,
 ) -> Rectangle<i32, Logical> {
-    let bw = bounds.size.w.max(160);
-    let bh = bounds.size.h.max(120);
-    let min_w = 200.min(bw);
-    let min_h = 140.min(bh);
-    let w = rect.size.w.clamp(min_w, bw);
-    let h = rect.size.h.clamp(min_h, bh);
-    let max_x = bounds.loc.x + (bw - w).max(0);
-    let max_y = bounds.loc.y + (bh - h).max(0);
-    let x = rect.loc.x.clamp(bounds.loc.x, max_x);
-    let y = rect.loc.y.clamp(bounds.loc.y, max_y);
-    Rectangle::new((x, y).into(), (w, h).into())
+    clamp_rect_to_bounds_with_min(rect, bounds, 200, 140)
+}
+
+/// Returns true when a window is maximized or spans almost the entire usable monitor area
+/// (>= 74% width and >= 72% height without being a half/quarter split), so initiating a multitasking split
+/// dynamically resizes it alongside the new window.
+pub fn is_window_full_sized_for_multitasking(
+    rect: Rectangle<i32, Logical>,
+    usable: Rectangle<i32, Logical>,
+    maximized: bool,
+    snapped: Option<SnapZone>,
+) -> bool {
+    if maximized || snapped == Some(SnapZone::Maximize) {
+        return true;
+    }
+    if snapped.is_some() {
+        return false;
+    }
+    let uw = usable.size.w.max(1) as i64;
+    let uh = usable.size.h.max(1) as i64;
+    (rect.size.w.max(0) as i64) * 100 >= uw * 74
+        && (rect.size.h.max(0) as i64) * 100 >= uh * 72
+}
+
+/// Returns the intersection area (in logical pixels squared) between two rectangles, or 0 if disjoint.
+pub fn rect_overlap_area(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> i64 {
+    let x1 = a.loc.x.max(b.loc.x);
+    let y1 = a.loc.y.max(b.loc.y);
+    let x2 = (a.loc.x + a.size.w).min(b.loc.x + b.size.w);
+    let y2 = (a.loc.y + a.size.h).min(b.loc.y + b.size.h);
+    ((x2 - x1).max(0) as i64) * ((y2 - y1).max(0) as i64)
 }
 
 /// Computes a balanced centered fallback window rectangle strictly within `usable`.
@@ -5808,7 +10497,10 @@ pub fn fallback_rect_for_usable(usable: Rectangle<i32, Logical>) -> Rectangle<i3
 mod tests {
     use smithay::utils::{Logical, Rectangle};
 
-    use super::{clamp_rect_to_bounds, fallback_rect_for_usable, WindowMeta};
+    use super::{
+        clamp_rect_to_bounds, fallback_rect_for_usable, resolve_current_username,
+        verify_user_password_with_checker, zeroize_bytes, zeroize_string, WindowMeta,
+    };
 
     #[test]
     fn window_meta_defaults_non_pinned_and_unordered() {
@@ -5854,6 +10546,14 @@ mod tests {
             far_offscreen,
             Rectangle::new((3480, 640).into(), (1000, 800).into())
         );
+
+        let enforced_min = super::clamp_rect_to_bounds_with_min(
+            Rectangle::new((100, 100).into(), (120, 80).into()),
+            primary,
+            420,
+            300,
+        );
+        assert_eq!(enforced_min, Rectangle::new((100, 100).into(), (420, 300).into()));
     }
 
     #[test]
@@ -5922,5 +10622,427 @@ mod tests {
             Size::from((500, 400)),
             Size::from((600, 450)),
         ));
+    }
+
+    #[test]
+    fn detects_full_sized_and_maximized_windows_for_dynamic_multitasking() {
+        use super::{is_window_full_sized_for_multitasking, SnapZone};
+
+        let usable = Rectangle::<i32, Logical>::new((0, 48).into(), (1920, 1032).into());
+        assert!(is_window_full_sized_for_multitasking(
+            Rectangle::new((0, 48).into(), (800, 600).into()),
+            usable,
+            true,
+            None,
+        ));
+        assert!(is_window_full_sized_for_multitasking(
+            Rectangle::new((10, 58).into(), (1880, 1000).into()),
+            usable,
+            false,
+            None,
+        ));
+        assert!(!is_window_full_sized_for_multitasking(
+            Rectangle::new((10, 58).into(), (945, 1012).into()),
+            usable,
+            false,
+            Some(SnapZone::LeftHalf),
+        ));
+        assert!(is_window_full_sized_for_multitasking(
+            Rectangle::new((200, 120).into(), (1500, 780).into()),
+            usable,
+            false,
+            None,
+        ));
+        assert_eq!(
+            super::VeloxState::companion_quarter_for_half_and_target(
+                SnapZone::RightHalf,
+                SnapZone::TopRight
+            ),
+            Some(SnapZone::BottomRight)
+        );
+    }
+
+    #[test]
+    fn video_aware_idle_dim_targets_keep_video_bright_and_inhibit_sleep() {
+        use super::rect_overlap_area;
+        use crate::dynamic_display::{compute_progressive_idle_plan, IdleDimStage};
+
+        // Video playing + idle_dim_secs=300: screen theater dim waits ~90s (never 8s!).
+        let p_early = compute_progressive_idle_plan(14, 300, 600, true, true, true, 0.86, false);
+        assert!(!p_early.stage.is_idle_dimmed());
+        assert_eq!(p_early.theater_dim_alpha, 0.0);
+        assert!(!p_early.sleep_due);
+
+        let p_theater = compute_progressive_idle_plan(95, 300, 600, true, true, true, 0.86, false);
+        assert_eq!(p_theater.stage, IdleDimStage::VideoTheater);
+        assert!(p_theater.theater_dim_alpha > 0.5);
+        assert!(!p_theater.sleep_due);
+
+        // Video playing + only 120s idle_dim_secs -> theater kicks in after ~45s.
+        let p_short = compute_progressive_idle_plan(50, 120, 300, true, true, true, 0.86, false);
+        assert_eq!(p_short.stage, IdleDimStage::VideoTheater);
+        assert!(!p_short.sleep_due);
+
+        // Disabled (idle_dim_secs=0) keeps both idle dim & theater dim off cleanly.
+        let p_off = compute_progressive_idle_plan(20, 0, 0, true, true, true, 0.86, false);
+        assert_eq!(p_off.stage, IdleDimStage::Active);
+        assert_eq!(p_off.theater_dim_alpha, 0.0);
+
+        // Taskbar gentle soft-fade waits smoothly (~120s for 5 min idle_dim) instead of startling early.
+        assert_eq!(
+            compute_progressive_idle_plan(25, 300, 900, true, false, true, 0.86, false).taskbar_dim_alpha,
+            0.0
+        );
+        assert!(
+            compute_progressive_idle_plan(125, 300, 900, true, false, true, 0.86, false).taskbar_dim_alpha
+                > 0.1
+        );
+        assert_eq!(
+            compute_progressive_idle_plan(125, 300, 900, true, false, true, 0.86, true).taskbar_dim_alpha,
+            0.0
+        );
+
+        // No video playing + idle past pre-dim, deep-dim & sleep thresholds trigger progressive VA-safe steps.
+        let p_deep = compute_progressive_idle_plan(15, 10, 300, true, false, true, 0.86, false);
+        assert!(p_deep.stage.is_idle_dimmed() && !p_deep.sleep_due);
+        let p_pre = compute_progressive_idle_plan(260, 300, 900, true, false, true, 0.86, false);
+        assert_eq!(p_pre.stage, IdleDimStage::PreDim);
+        let p_sleep = compute_progressive_idle_plan(305, 10, 300, true, false, true, 0.86, false);
+        assert!(p_sleep.stage.is_idle_dimmed() && p_sleep.sleep_due);
+
+        let a = Rectangle::<i32, Logical>::new((0, 0).into(), (950, 1000).into());
+        let b = Rectangle::<i32, Logical>::new((960, 0).into(), (950, 1000).into());
+        assert_eq!(rect_overlap_area(a, b), 0);
+        let c = Rectangle::<i32, Logical>::new((900, 100).into(), (200, 300).into());
+        assert_eq!(rect_overlap_area(a, c), 50 * 300);
+    }
+
+    #[test]
+    fn game_exclusions_and_multitask_suggestion_rate_limit_work_cleanly() {
+        use super::VeloxState;
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        assert!(VeloxState::excluded_non_game_name("zen-browser"));
+        assert!(VeloxState::excluded_non_game_name("zen-alpha"));
+        assert!(VeloxState::excluded_non_game_name("firefox-esr"));
+        assert!(VeloxState::excluded_non_game_name("discord"));
+        assert!(VeloxState::excluded_non_game_name("alacritty"));
+        assert!(VeloxState::excluded_non_game_name("mpv"));
+        assert!(VeloxState::excluded_non_game_name("steamwebhelper"));
+        assert!(!VeloxState::excluded_non_game_name("cs2"));
+        assert!(!VeloxState::excluded_non_game_name("steam_app_730"));
+
+        let usable = Rectangle::<i32, Logical>::new((0, 48).into(), (1920, 1032).into());
+        let big = Rectangle::<i32, Logical>::new((20, 60).into(), (1400, 900).into());
+        let normal = Rectangle::<i32, Logical>::new((120, 120).into(), (800, 600).into());
+        let tiny_dialog = Rectangle::<i32, Logical>::new((200, 200).into(), (300, 200).into());
+        let non_overlap_a = Rectangle::<i32, Logical>::new((40, 80).into(), (420, 320).into());
+        let non_overlap_b = Rectangle::<i32, Logical>::new((600, 80).into(), (420, 320).into());
+
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(90);
+        let mut dismissed = HashSet::new();
+
+        // Eligible overlapping large pair on cold state triggers suggestion.
+        assert!(VeloxState::should_suggest_multitask_pair(
+            None,
+            now,
+            cooldown,
+            &dismissed,
+            (10, 20),
+            big,
+            normal,
+            usable,
+            false,
+        ));
+        // Cooldown suppresses back-to-back suggestions.
+        assert!(!VeloxState::should_suggest_multitask_pair(
+            Some(now - Duration::from_secs(30)),
+            now,
+            cooldown,
+            &dismissed,
+            (10, 21),
+            big,
+            normal,
+            usable,
+            false,
+        ));
+        // Past cooldown is eligible again unless pair was dismissed (order-insensitive).
+        assert!(VeloxState::should_suggest_multitask_pair(
+            Some(now - Duration::from_secs(95)),
+            now,
+            cooldown,
+            &dismissed,
+            (10, 21),
+            big,
+            normal,
+            usable,
+            false,
+        ));
+        dismissed.insert((10, 20));
+        assert!(!VeloxState::should_suggest_multitask_pair(
+            None,
+            now,
+            cooldown,
+            &dismissed,
+            (20, 10),
+            big,
+            normal,
+            usable,
+            false,
+        ));
+        // Small dialogs and non-overlapping small windows do not spam suggestions.
+        assert!(!VeloxState::should_suggest_multitask_pair(
+            None,
+            now,
+            cooldown,
+            &HashSet::new(),
+            (1, 2),
+            big,
+            tiny_dialog,
+            usable,
+            false,
+        ));
+        assert!(!VeloxState::should_suggest_multitask_pair(
+            None,
+            now,
+            cooldown,
+            &HashSet::new(),
+            (3, 4),
+            non_overlap_a,
+            non_overlap_b,
+            usable,
+            false,
+        ));
+    }
+
+    #[test]
+    fn narrow_split_pair_min_dim_never_panics() {
+        for usable_dim in [0, 1, 120, 160, 199, 200, 1920, 2560] {
+            for min_dim in [80, 100, 260, 600, 1400] {
+                let eff = super::clamp_split_pair_min_dim(min_dim, usable_dim);
+                assert!(eff >= 1);
+                assert!(eff <= (usable_dim / 2).max(1));
+            }
+        }
+        let tiny = Rectangle::<i32, Logical>::new((0, 0).into(), (160, 160).into());
+        let clamped = super::clamp_rect_to_bounds_with_min(
+            Rectangle::new((-20, -20).into(), (800, 800).into()),
+            tiny,
+            320,
+            240,
+        );
+        assert_eq!(clamped, tiny);
+    }
+
+    #[test]
+    fn proton_ue4_and_bussim_game_detection_and_fullscreen_confinement_work() {
+        use super::VeloxState;
+
+        assert!(VeloxState::app_or_title_matches_game_tokens(
+            "unrealwindow",
+            "bus simulator 18"
+        ));
+        assert!(VeloxState::app_or_title_matches_game_tokens(
+            "bussimulator18-win64-shipping.exe",
+            "bus simulator 18"
+        ));
+        assert!(!VeloxState::app_or_title_matches_game_tokens(
+            "firefox",
+            "youtube"
+        ));
+
+        // Fullscreen non-excluded app/game confines pointer on monitor; browsers/video players do not.
+        assert!(VeloxState::fullscreen_window_should_confine(
+            true, true, false, true, "steam_app_515180", false
+        ));
+        assert!(VeloxState::fullscreen_window_should_confine(
+            false, true, false, true, "bussimulator18", false
+        ));
+        assert!(!VeloxState::fullscreen_window_should_confine(
+            false, true, false, true, "firefox", true
+        ));
+        assert!(!VeloxState::fullscreen_window_should_confine(
+            false, true, false, true, "mpv", false
+        ));
+        assert!(!VeloxState::fullscreen_window_should_confine(
+            false, true, false, true, "discord", false
+        ));
+
+        // Unrelated background apps cannot steal focus while a fullscreen game is active,
+        // but Proton/Wine child game windows (e.g. steam:proton -> GenshinImpact.exe) or
+        // newly launched fullscreen game windows are allowed to take focus cleanly.
+        assert!(VeloxState::should_block_background_focus_steal_pair(
+            Some(4242),
+            "steam_app_515180",
+            Some(9001),
+            "discord",
+            false,
+            false,
+            false,
+        ));
+        assert!(VeloxState::should_block_background_focus_steal_pair(
+            Some(4242),
+            "bussimulator18",
+            Some(9002),
+            "steamwebhelper",
+            false,
+            false,
+            false,
+        ));
+        assert!(!VeloxState::should_block_background_focus_steal_pair(
+            Some(12),
+            "steam:proton",
+            Some(45),
+            "genshinimpact.exe",
+            false,
+            true,
+            false,
+        ));
+        assert!(VeloxState::should_block_background_focus_steal_pair(
+            Some(12),
+            "steam:proton",
+            Some(15),
+            "steamwebhelper",
+            false,
+            false,
+            true,
+        ));
+        assert!(!VeloxState::should_block_background_focus_steal_pair(
+            Some(4242),
+            "bussimulator18",
+            Some(4242),
+            "bussimulator18",
+            false,
+            true,
+            true,
+        ));
+
+        // Frozen X11/Proton game detection allows anti-cheat/shader compilation while triggering
+        // reliably for wedged apps (>=10s/8s regular, >=30s/25s game) and fast on close requests.
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 200, None, false, false),
+            None
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 9, Some(8), false, false),
+            None
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 12, Some(8), false, false),
+            Some(12)
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 12, Some(8), false, true),
+            None
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 30, Some(25), false, true),
+            Some(30)
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 65, Some(50), false, true),
+            Some(65)
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(Some(5), 6, None, false, true),
+            Some(5)
+        );
+        assert_eq!(
+            VeloxState::x11_unresponsive_wait_secs(None, 14, None, true, false),
+            Some(14)
+        );
+        assert!(!VeloxState::is_verified_host_x11_pid(2, "steam:proton", true));
+
+        // Game WebView/verification overlays (e.g. Genshin ZFBrowser/Wine dialogs) match tokens
+        // and only interactive override-redirect dialogs/normal popups receive keyboard focus.
+        assert!(VeloxState::app_or_title_matches_game_tokens("zfbrowser", ""));
+        assert!(VeloxState::app_or_title_matches_game_tokens("hoyopass", ""));
+        assert!(VeloxState::is_focusable_x11_override_redirect_parts(
+            Some(smithay::xwayland::xwm::WmWindowType::Dialog),
+            480,
+            360,
+            Some(true),
+        ));
+        assert!(VeloxState::is_focusable_x11_override_redirect_parts(
+            None, 420, 300, None
+        ));
+        assert!(!VeloxState::is_focusable_x11_override_redirect_parts(
+            Some(smithay::xwayland::xwm::WmWindowType::Tooltip),
+            480,
+            360,
+            Some(true),
+        ));
+        assert!(!VeloxState::is_focusable_x11_override_redirect_parts(
+            Some(smithay::xwayland::xwm::WmWindowType::PopupMenu),
+            240,
+            220,
+            Some(true),
+        ));
+        assert!(!VeloxState::is_focusable_x11_override_redirect_parts(
+            Some(smithay::xwayland::xwm::WmWindowType::Normal),
+            480,
+            360,
+            Some(false),
+        ));
+        assert!(!VeloxState::is_focusable_x11_override_redirect_for_output(
+            None,
+            2560,
+            1440,
+            Some(true),
+            Some((2560, 1440).into()),
+        ));
+        assert!(VeloxState::is_focusable_x11_override_redirect_for_output(
+            None,
+            480,
+            360,
+            Some(true),
+            Some((2560, 1440).into()),
+        ));
+    }
+
+    #[test]
+    fn built_in_lock_auth_fails_closed_and_zeroizes_secret_buffers() {
+        use std::path::Path;
+
+        let ok_bin = Path::new("/bin/true");
+        assert!(verify_user_password_with_checker(None, Some(ok_bin), "secret").is_err());
+        assert!(verify_user_password_with_checker(Some(""), Some(ok_bin), "secret").is_err());
+        assert!(verify_user_password_with_checker(Some("-root"), Some(ok_bin), "secret").is_err());
+        assert!(verify_user_password_with_checker(Some("simun\n"), Some(ok_bin), "secret").is_err());
+        assert!(verify_user_password_with_checker(Some("simun"), None, "secret").is_err());
+
+        // Reject invalid inputs and fail closed whenever checker execution cannot verify.
+        assert!(
+            verify_user_password_with_checker(
+                Some("simun"),
+                Some(Path::new("/nonexistent/unix_chkpwd")),
+                "secret"
+            )
+            .is_err()
+        );
+        // Never unlock on empty password or embedded NUL byte even if helper exits 0.
+        assert_eq!(verify_user_password_with_checker(Some("simun"), Some(ok_bin), ""), Ok(false));
+        assert_eq!(
+            verify_user_password_with_checker(Some("simun"), Some(ok_bin), "pass\0word"),
+            Ok(false)
+        );
+        assert!(resolve_current_username().is_some());
+
+        // Zeroization must scrub the full allocated capacity so cleared/popped secrets do not persist.
+        let mut s = String::from("SuperSecret#2026");
+        let cap = s.capacity();
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        assert_eq!(s.capacity(), cap);
+        unsafe {
+            let cleared = std::slice::from_raw_parts(s.as_ptr(), cap);
+            assert!(cleared.iter().all(|&b| b == 0));
+        }
+
+        let mut buf = b"hunter2".to_vec();
+        zeroize_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
     }
 }

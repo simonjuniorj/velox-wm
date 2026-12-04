@@ -28,7 +28,7 @@ use smithay::{
 };
 
 use crate::{
-    backend::{compose_output_elements, render_with_damage_tracker},
+    backend::{compose_output_elements, post_process::OledPostProcessor, render_with_damage_tracker},
     config::Config,
     handlers::input::{process_input_event, spawn_detached},
     state::{new_client_data, VeloxState},
@@ -42,6 +42,7 @@ struct WinitApp {
     winit: WinitEventLoop,
     output: Output,
     damage_tracker: OutputDamageTracker,
+    post_processor: OledPostProcessor,
     wallpaper: Option<Wallpaper>,
     start_time: Instant,
     last_frame: Instant,
@@ -162,7 +163,10 @@ pub fn run_winit() -> Result<bool, Box<dyn std::error::Error>> {
                     std::env::set_var("DISPLAY", &disp);
                 }
                 match X11Wm::start_wm(loop_for_xw.clone(), x11_socket, xw_client.clone()) {
-                    Ok(wm) => app.state.xwm = Some(wm),
+                    Ok(wm) => {
+                        app.state.xwm = Some(wm);
+                        app.state.apply_keyboard_config();
+                    }
                     Err(err) => tracing::warn!(?err, "Failed to start X11Wm"),
                 }
             }
@@ -179,6 +183,7 @@ pub fn run_winit() -> Result<bool, Box<dyn std::error::Error>> {
         winit,
         output,
         damage_tracker,
+        post_processor: OledPostProcessor::default(),
         wallpaper,
         start_time: Instant::now(),
         last_frame: Instant::now(),
@@ -229,12 +234,14 @@ fn tick_winit(app: &mut WinitApp) -> Result<(), Box<dyn std::error::Error>> {
         winit,
         output,
         damage_tracker,
+        post_processor,
         wallpaper,
         start_time,
         last_frame,
         ..
     } = app;
 
+    let mut force_redraw = false;
     let status = winit.dispatch_new_events(|event| match event {
         WinitEvent::Resized { size, .. } => {
             output.change_current_state(
@@ -248,6 +255,7 @@ fn tick_winit(app: &mut WinitApp) -> Result<(), Box<dyn std::error::Error>> {
             );
             layer_map_for_output(output).arrange();
             state.relayout_active_workspace();
+            force_redraw = true;
         }
         WinitEvent::Input(event) => process_input_event(state, event),
         _ => {}
@@ -270,27 +278,86 @@ fn tick_winit(app: &mut WinitApp) -> Result<(), Box<dyn std::error::Error>> {
             wp_path.as_deref(),
             size,
         );
+        force_redraw = true;
     }
 
     let now = Instant::now();
+    state.tick_window_freeze_monitor();
+    let animating = state.any_compositor_animating() || post_processor.is_animating_any(state);
+    let should_render = force_redraw || state.needs_redraw || state.cursor_dirty || animating;
+    if !should_render {
+        if state.last_visible_commit_at.elapsed() < Duration::from_millis(250)
+            && now.duration_since(*last_frame) >= Duration::from_millis(16)
+        {
+            *last_frame = now;
+            let elapsed = start_time.elapsed();
+            for window in state.active_space().elements().cloned().collect::<Vec<_>>() {
+                if !state.config.freeze_hidden_windows
+                    || state.is_window_visible_on_output(output, &window)
+                {
+                    window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                        Some(output.clone())
+                    });
+                }
+            }
+            for layer in layer_map_for_output(output).layers() {
+                layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                    Some(output.clone())
+                });
+            }
+            display.dispatch_clients(state)?;
+            display.flush_clients()?;
+        }
+        return Ok(());
+    }
+
     let dt = (now - *last_frame).as_secs_f32().clamp(0.001, 0.05);
     *last_frame = now;
+    state.needs_redraw = false;
+    state.cursor_dirty = false;
 
-    let full_damage = Rectangle::from_size(size);
+    let damage_rects;
 
     {
         let age = backend.buffer_age().unwrap_or(0);
-        let (renderer, mut framebuffer) = backend.bind()?;
-        let elements = compose_output_elements(
+        let raw_elements = compose_output_elements(
             state,
-            renderer,
+            backend.renderer(),
             output,
             size,
             wallpaper.as_ref(),
             None,
             dt,
         );
-        let _ = render_with_damage_tracker(
+        let elements = post_processor.process_elements(
+            state,
+            backend.renderer(),
+            output,
+            size,
+            state.config.background_color,
+            dt,
+            raw_elements,
+        );
+        if let Some(rep) = post_processor.aggregate_report(state) {
+            state.apply_dynamic_report(
+                rep.apl_pct,
+                rep.gain_pct,
+                rep.power_saved_pct,
+                rep.hw_backlight_pct,
+            );
+        }
+        state.display_telemetry.dynamic_brightness_active =
+            state.config.dynamic_brightness_mode.is_active();
+        state.display_telemetry.dynamic_brightness_mode_label =
+            state.config.dynamic_brightness_mode.label().to_string();
+        state.display_telemetry.dynamic_scene_apl_pct = state.live_dyn_apl_pct;
+        state.display_telemetry.dynamic_gain_pct = state.live_dyn_gain_pct;
+        state.display_telemetry.dynamic_power_saved_pct = state.live_dyn_power_saved_pct;
+        state.display_telemetry.effective_backlight_pct = state.live_dyn_hw_backlight_pct;
+        state.display_telemetry.idle_dim_stage_label = state.idle_dim_stage.label().to_string();
+        state.ui.display_telemetry = state.display_telemetry.clone();
+        let (renderer, mut framebuffer) = backend.bind()?;
+        damage_rects = render_with_damage_tracker(
             damage_tracker,
             renderer,
             &mut framebuffer,
@@ -317,11 +384,14 @@ fn tick_winit(app: &mut WinitApp) -> Result<(), Box<dyn std::error::Error>> {
         }
         state.active_space_mut().refresh();
         state.popups.cleanup();
+        state.perform_periodic_memory_hygiene(false);
 
         display.dispatch_clients(state)?;
         display.flush_clients()?;
     }
 
-    backend.submit(Some(&[full_damage]))?;
+    let full_damage = [Rectangle::from_size(size)];
+    let submit_damage = damage_rects.as_deref().unwrap_or(&full_damage);
+    backend.submit(Some(submit_damage))?;
     Ok(())
 }

@@ -38,19 +38,27 @@ use xkbcommon::xkb;
 use velox_wm::{
     apps::{
         AppCategory, AppLibraryStore, AppOverrideEntry, CustomAppEntry, CustomCategoryRule,
-        DesktopApp, executable_exists, generate_custom_id, parse_exec_args, scan_desktop_apps,
-        scan_desktop_apps_including_hidden,
+        DesktopApp, desktop_dirs_signature, executable_exists, generate_custom_id, parse_exec_args,
+        scan_desktop_apps, scan_desktop_apps_including_hidden, trim_icon_cache,
     },
     config::{
-        ACCENT_PRESETS, Config, DisplaySleepMode, DisplayTelemetry, LayoutMode, OutputTelemetry,
-        PanelPosition, ShelfStyle, VrrMode, WALLPAPER_PRESETS, quick_tile_label,
+        ACCENT_PRESETS, Config, DisplaySleepMode, DisplayTelemetry, DynamicBrightnessMode,
+        LayoutMode, LockScreenMode, MultiMonitorTaskbarMode, OutputTelemetry, PanelPosition,
+        SHORTCUT_CATALOG, ShelfStyle, TaskbarAppAlignment, TaskbarAppTileStyle,
+        TaskbarExpansionMode, VrrMode, WALLPAPER_PRESETS, WorkspaceTelemetry,
+        canonical_audio_device_key, format_shortcut_combo, quick_tile_label,
     },
     font::{UiPainter, fill_circle, fill_rounded_rect, stroke_rounded_rect},
+    keyboard::{layout_display_name, polish_programmer_altgr_char, system_xkb_catalog},
+    mem_cache::trim_process_heaps,
     notifications::{
-        clear_persisted_notification_history, load_notification_store, normalize_app_key,
-        NotificationHistoryEntry, ORGANIZER_SILENCEABLE_CATEGORIES,
+        clear_persisted_notification_history, load_notification_store,
+        notification_store_modified_nanos, normalize_app_key, NotificationHistoryEntry,
+        ORGANIZER_SILENCEABLE_CATEGORIES,
     },
-    system_ctrl::{AudioDevice, SysCommand, SystemController, SystemSnapshot},
+    system_ctrl::{
+        AudioDevice, BtPairingPromptKind, SysCommand, SystemController, SystemSnapshot,
+    },
     updates::{send_external_cmd, take_settings_cmd},
 };
 
@@ -103,12 +111,27 @@ impl SettingsTab {
             Self::Personalize => "Theme, wallpaper, shelf style",
             Self::Display => "Refresh Hz & zero-blink sync",
             Self::Multitasking => "Tiling, dimming & shortcuts",
-            Self::Audio => "Volume, devices & roles",
+            Self::Audio => "Audiophile DSP, EQ & roles",
             Self::Notifications => "Organizer, AI recaps & apps",
             Self::NetworkPower => "Wi-Fi, Bluetooth & brightness",
             Self::AppsStartup => "Default apps & autostart",
             Self::Processes => "Active background apps",
             Self::MemoryCache => "RAM cleaner & launch cache",
+        }
+    }
+
+    fn from_arg(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "personalize" | "appearance" | "theme" => Some(Self::Personalize),
+            "display" | "monitor" => Some(Self::Display),
+            "multitasking" | "windows" | "keys" => Some(Self::Multitasking),
+            "audio" | "dsp" | "sound" => Some(Self::Audio),
+            "notifications" | "notif" => Some(Self::Notifications),
+            "network" | "power" | "bt" | "wifi" => Some(Self::NetworkPower),
+            "apps" | "startup" => Some(Self::AppsStartup),
+            "processes" | "procs" => Some(Self::Processes),
+            "memory" | "ram" | "cache" => Some(Self::MemoryCache),
+            _ => None,
         }
     }
 }
@@ -140,16 +163,47 @@ enum SliderTarget {
     AnimationSpeed,
     WindowGap,
     MasterRatio,
+    MinWindowWidth,
+    MinWindowHeight,
     MasterOutVolume,
     MasterInVolume,
     SinkVolume { index: u32 },
     SourceVolume { index: u32 },
     Brightness,
+    DynamicContrastStrength,
+    DynamicBlackFloor,
+    DynamicVisibilityBoost,
+    IdleDimLevel,
     UnfocusedDimOpacity,
     UnfocusedWindowAlpha,
     RamThresholdPct,
     StreamVolume { index: u32 },
     CaptureStreamVolume { index: u32 },
+    DspPreampDb,
+    DspSubsonicHz,
+    DspDynBassDb,
+    DspDynBassFreq,
+    DspDynBassPunch,
+    DspMudCutDb,
+    DspVocalPresDb,
+    DspClearTrebleDb,
+    DspTrebleFreq,
+    DspAirShimmerDb,
+    DspDeEssAmount,
+    DspDynVolAmount,
+    DspDynVolTarget,
+    DspDynVolMaxBoost,
+    DspNormalizeStrength,
+    DspPowerUtilization,
+    DspStereoWidth,
+    DspCrossfeed,
+    DspChannelBalance,
+    DspTubeWarmth,
+    DspLimiterCeiling,
+    DspLimiterRelease,
+    DspSpatialIntensity,
+    DspSubBassDepth,
+    DspEqBand { band: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +222,35 @@ enum AppTextField {
     NewAppKeywords,
     NewRuleCategory,
     NewRuleKeywords,
+    KbLayoutSearch,
+    DspDeviceSearch,
+    BtPinInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioStudioSubTab {
+    AllOverview,
+    RebassStage,
+    DeviceLibrary,
+    EqRouting,
+}
+
+impl AudioStudioSubTab {
+    const ALL: [AudioStudioSubTab; 4] = [
+        AudioStudioSubTab::AllOverview,
+        AudioStudioSubTab::RebassStage,
+        AudioStudioSubTab::DeviceLibrary,
+        AudioStudioSubTab::EqRouting,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            AudioStudioSubTab::AllOverview => "All Controls",
+            AudioStudioSubTab::RebassStage => "Rebass & 3D Stage",
+            AudioStudioSubTab::DeviceLibrary => "Device Library",
+            AudioStudioSubTab::EqRouting => "10-Band EQ & Routing",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +265,16 @@ enum HitAction {
     ToggleCustomWallpaper,
     SetPanelPos(PanelPosition),
     SetShelfStyle(ShelfStyle),
+    ToggleDynamicClassicOnExpand,
+    SetInitialVisibleWorkspaces(usize),
+    SetTaskbarAppAlignment(TaskbarAppAlignment),
+    SetTaskbarExpansionMode(TaskbarExpansionMode),
+    SetTaskbarAppTileStyle(TaskbarAppTileStyle),
+    SetMultiMonitorTaskbar(MultiMonitorTaskbarMode),
+    ToggleTaskbarPerMonitorWindows,
+    ToggleTaskbarSingleTray,
+    ToggleTaskbarDynamicWidth,
+    ToggleAltTabMonitorOnly,
     SelectMonitor(String),
     RequestMonitorRes { name: String, width: i32, height: i32 },
     RequestRefreshHz { name: String, hz: u32 },
@@ -200,7 +293,12 @@ enum HitAction {
     SetIdleSleepSecs(u32),
     ToggleIdleSleepMode,
     ToggleIdleInhibitVideo,
+    SetDynamicBrightnessMode(DynamicBrightnessMode),
+    ToggleDynamicBacklightSync,
+    ToggleDynamicBrightnessInGames,
+    ToggleVaBurnInGuard,
     ToggleLockOnSleep,
+    ToggleLockScreenMode,
     LockScreenNow,
     ToggleAnimations,
     SetLayoutMode(LayoutMode),
@@ -217,6 +315,36 @@ enum HitAction {
     ToggleAppPrewarm,
     CleanRamCache { deep_kernel: bool },
     ToggleAutoRouteAudio,
+    ToggleVirtualRoleDevices,
+    TogglePreventClipping,
+    ToggleDspEnabled,
+    ToggleDspApplyComms,
+    ToggleDspAutoHeadroom,
+    ToggleDspDynBass,
+    ToggleDspClarity,
+    ToggleDspDynVol,
+    ToggleDspNormalize,
+    ToggleDspBandPeakGuard,
+    ToggleDspMembraneGuard,
+    SetDspSplCap(u8),
+    ToggleDspLimiter,
+    ToggleDspSoftClip,
+    SelectDspPreset(velox_dsp::DspPreset),
+    SetDspDeviceBrand(String),
+    SetDspDevicePage(usize),
+    ClearDspDeviceSearch,
+    SelectAcousticDeviceProfile(String),
+    SetAudioSubTab(AudioStudioSubTab),
+    SaveProfileTuning,
+    RequestRevertProfileTuning,
+    ConfirmRevertProfileTuning { to_factory: bool },
+    CancelRevertProfileTuning,
+    MaximizeMoboDac,
+    SetDspQuantum(u32),
+    SetDspSampleRate(u32),
+    ResetDspEqFlat,
+    SetSpatialChannels(u8),
+    SetSpatialMode(velox_dsp::SpatialMode),
     ToggleOutMute(String),
     ToggleInMute(String),
     SetDefaultOut(String),
@@ -224,11 +352,21 @@ enum HitAction {
     ToggleAudioDisabled { is_input: bool, name: String, disabled: bool },
     SetCommsRole(String),
     SetMediaRole(String),
+    SetCommsInRole(String),
+    SetMediaInRole(String),
     ClearRoles,
+    SetAppAudioRoleOverride { app_key: String, role: Option<String> },
+    ApplyBluetoothAudioMode { mac: String, name: String, mode: String },
     ToggleStreamMute { is_input: bool, index: u32 },
     CycleStreamDevice { is_input: bool, index: u32 },
     ToggleWifi,
     ToggleBluetooth,
+    ScanBluetooth,
+    ConnectBluetooth(String),
+    DisconnectBluetooth(String),
+    ForgetBluetooth(String),
+    RespondBtPairing { prompt_id: u64, accepted: bool, use_input: bool },
+    SubmitBtPinCode { prompt_id: u64, pin: String },
     SetPowerProfile(String),
     SetTerminal(String),
     SetBrowser(String),
@@ -281,6 +419,16 @@ enum HitAction {
     ResetTaskbarTiles,
     MoveQuickPanelTile { tile: String, delta: isize },
     ToggleMinimalViewConfig,
+    SetKbLayout(String),
+    SetKbVariant(String),
+    SetKbOptions(String),
+    ToggleExtraKbLayout(String),
+    CycleKbLayoutNow,
+    StepKbLayoutPage(isize),
+    ClearKbLayoutSearch,
+    StartCaptureShortcut(String),
+    ResetShortcut(String),
+    ResetAllShortcuts,
     OpenAppCtxMenu { app_id: String, x: i32, y: i32 },
     CloseAppCtxMenu,
     AppCtxSelectForEdit(String),
@@ -306,10 +454,7 @@ fn slider_ratio(px: i32, rect: HitRect) -> f32 {
 
 fn rgba_to_argb8888(rgba: &[u8], dst: &mut [u8]) {
     for (src_px, dst_px) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        dst_px[0] = src_px[2];
-        dst_px[1] = src_px[1];
-        dst_px[2] = src_px[0];
-        dst_px[3] = src_px[3];
+        dst_px.copy_from_slice(&[src_px[2], src_px[1], src_px[0], src_px[3]]);
     }
 }
 
@@ -360,11 +505,15 @@ struct SettingsApp {
     configured: bool,
     maximized: bool,
     needs_redraw: bool,
+    frame_pending: bool,
+    drawing_content: bool,
 
     pointer_x: i32,
     pointer_y: i32,
     hovered_idx: Option<usize>,
     active_drag: Option<(SliderTarget, HitRect)>,
+    last_slider_ipc: Instant,
+    last_slider_quantized: Option<(SliderTarget, i32)>,
     scroll_y: i32,
     max_scroll_y: i32,
 
@@ -373,6 +522,30 @@ struct SettingsApp {
     desktop_apps: Vec<DesktopApp>,
     app_store: AppLibraryStore,
     active_text_field: Option<AppTextField>,
+    kb_search_query: String,
+    kb_layout_page: usize,
+    dsp_device_query: String,
+    dsp_device_brand: String,
+    dsp_device_page: usize,
+    bt_pin_draft: String,
+    last_bt_pairing_prompt_id: u64,
+    last_device_restore_seq: u64,
+    capturing_shortcut_id: Option<String>,
+    capturing_pending_super: bool,
+    audio_subtab: AudioStudioSubTab,
+    confirm_revert_profile: bool,
+    dsp_shm: Option<velox_dsp::ShmMapping>,
+    live_telem: velox_dsp::DspLiveTelemetry,
+    last_shm_active_frames: u64,
+    last_shm_frame_at: Instant,
+    ui_out_peak_l_db: f32,
+    ui_out_peak_r_db: f32,
+    ui_band_level_db: [f32; 4],
+    ui_band_gr_db: [f32; 4],
+    ui_limiter_gr_db: f32,
+    ui_dyn_bass_db: f32,
+    ui_power_pct: f32,
+    ui_membrane_pct: f32,
     app_filter_query: String,
     app_filter_category: AppCategory,
     selected_app_id: Option<String>,
@@ -402,6 +575,7 @@ struct SettingsApp {
     notif_history: Vec<NotificationHistoryEntry>,
     notif_seen_apps: Vec<String>,
     display_telemetry: DisplayTelemetry,
+    workspace_telemetry: WorkspaceTelemetry,
     selected_monitor: Option<String>,
     display_modal: Option<DisplayConfirmModal>,
     sys_ctrl: SystemController,
@@ -412,6 +586,13 @@ struct SettingsApp {
     app_row_rects: Vec<(HitRect, String)>,
     app_ctx_menu: Option<(String, i32, i32)>,
     last_saved_at: Option<Instant>,
+    telemetry_mtime_nanos: u128,
+    workspace_tel_mtime_nanos: u128,
+    notif_store_mtime_nanos: u128,
+    config_mtime_nanos: u128,
+    apps_dir_sig: String,
+    last_apps_dir_check: Instant,
+    last_mem_trim_at: Instant,
     status_note: String,
     dirty_config: bool,
 }
@@ -465,6 +646,9 @@ impl SettingsApp {
             AppTextField::NewAppKeywords => &mut self.new_app_keywords,
             AppTextField::NewRuleCategory => &mut self.new_rule_category,
             AppTextField::NewRuleKeywords => &mut self.new_rule_keywords,
+            AppTextField::KbLayoutSearch => &mut self.kb_search_query,
+            AppTextField::DspDeviceSearch => &mut self.dsp_device_query,
+            AppTextField::BtPinInput => &mut self.bt_pin_draft,
         }
     }
 
@@ -478,6 +662,9 @@ impl SettingsApp {
         placeholder: &str,
         field: AppTextField,
     ) {
+        if self.drawing_content && !self.is_y_visible(y, 50) {
+            return;
+        }
         let w = self.width as i32;
         let h = self.height as i32;
         let accent = self.config.accent_rgb();
@@ -541,9 +728,35 @@ impl SettingsApp {
         });
     }
 
+    fn remember_current_device_audio_state(&mut self, bt_mode: Option<&str>) {
+        let hw_sink = self.snapshot.effective_hardware_output_sink_name();
+        if hw_sink.is_empty() {
+            return;
+        }
+        let (vol, muted) = self.snapshot.default_output_vol();
+        let eff_vol = self.config.saved_volume_pct.or(Some(vol));
+        let eff_muted = self.config.saved_muted.or(Some(muted));
+        let resolved_bt_mode = bt_mode.map(str::to_string).or_else(|| {
+            let key = canonical_audio_device_key(&hw_sink);
+            self.snapshot
+                .bt_audio_devices
+                .iter()
+                .find(|b| key.contains(&b.mac.replace(':', "_").to_ascii_lowercase()))
+                .map(|b| b.active_mode.clone())
+        });
+        self.config.record_recent_output_device(&hw_sink);
+        self.config.remember_device_audio_state(
+            &hw_sink,
+            eff_vol,
+            eff_muted,
+            resolved_bt_mode.as_deref(),
+        );
+    }
+
     fn save_config(&mut self, note: &str) {
         if self.config.save() {
             self.last_saved_at = Some(Instant::now());
+            self.config_mtime_nanos = Config::config_modified_nanos();
             self.status_note = format!("Saved • {note} (live applied)");
         } else {
             self.status_note = "Failed to save ~/.config/velox-wm/config.toml".to_string();
@@ -678,154 +891,753 @@ impl SettingsApp {
         self.needs_redraw = true;
     }
 
+    fn is_y_visible(&self, y: i32, elem_h: i32) -> bool {
+        let bottom = self.height as i32;
+        y + elem_h > TITLEBAR_H && y < bottom
+    }
+
+    fn present_if_needed(&mut self, qh: &QueueHandle<Self>) {
+        if self.needs_redraw && !self.frame_pending && self.configured {
+            self.render_ui(qh);
+        }
+    }
+
+    /// Reads 60 Hz LADSPA shared-memory telemetry directly (zero IPC wait) and smoothly decays
+    /// output/band meters to silent rest whenever PipeWire suspends the DSP node on pause/stop.
+    fn poll_live_dsp_telemetry(&mut self) -> (bool, bool) {
+        if !self.config.audio_dsp_enabled || !self.snapshot.dsp_active {
+            let mut silent =
+                velox_dsp::DspLiveTelemetry::silent(self.config.effective_dsp_sample_rate());
+            silent.clipped_peaks_saved = self.live_telem.clipped_peaks_saved;
+            self.live_telem = silent;
+            let mut changed = false;
+            let snap_decay = |cur: &mut f32, rest: f32, eps: f32| -> bool {
+                if (*cur - rest).abs() <= eps {
+                    let was = (*cur - rest).abs() > 1e-6;
+                    *cur = rest;
+                    was
+                } else {
+                    *cur += (rest - *cur) * 0.36;
+                    true
+                }
+            };
+            changed |= snap_decay(&mut self.ui_out_peak_l_db, -96.0, 0.25);
+            changed |= snap_decay(&mut self.ui_out_peak_r_db, -96.0, 0.25);
+            for k in 0..4 {
+                changed |= snap_decay(&mut self.ui_band_level_db[k], -96.0, 0.25);
+                changed |= snap_decay(&mut self.ui_band_gr_db[k], 0.0, 0.05);
+            }
+            changed |= snap_decay(&mut self.ui_limiter_gr_db, 0.0, 0.05);
+            changed |= snap_decay(&mut self.ui_dyn_bass_db, 0.0, 0.05);
+            changed |= snap_decay(&mut self.ui_power_pct, 100.0, 0.25);
+            changed |= snap_decay(&mut self.ui_membrane_pct, 0.0, 0.25);
+            let still_moving = (self.ui_out_peak_l_db - (-96.0)).abs() > 0.25
+                || self.ui_band_level_db.iter().any(|&v| v > -95.75);
+            return (changed, still_moving);
+        }
+
+        if self.dsp_shm.is_none() {
+            self.dsp_shm = velox_dsp::ShmMapping::open_or_create_default();
+        }
+        let raw = self
+            .dsp_shm
+            .as_ref()
+            .map(|shm| shm.as_ref().read_telemetry())
+            .unwrap_or(self.snapshot.dsp_telemetry);
+
+        let now = Instant::now();
+        let mut target = raw;
+        let active_now = if raw.active_frames != self.last_shm_active_frames {
+            self.last_shm_active_frames = raw.active_frames;
+            self.last_shm_frame_at = now;
+            true
+        } else if now.duration_since(self.last_shm_frame_at) >= Duration::from_millis(90) {
+            let mut silent = velox_dsp::DspLiveTelemetry::silent(raw.sample_rate_hz);
+            silent.seq = raw.seq;
+            silent.active_frames = raw.active_frames;
+            silent.clipped_peaks_saved = raw.clipped_peaks_saved;
+            target = silent;
+            false
+        } else {
+            return (false, true);
+        };
+
+        self.live_telem = target;
+        let follow = |cur: &mut f32, tgt: f32, atk: f32, rel: f32, eps: f32| -> bool {
+            let diff = tgt - *cur;
+            if diff.abs() <= eps {
+                let changed = diff.abs() > 1e-6;
+                *cur = tgt;
+                changed
+            } else {
+                let a = if diff > 0.0 { atk } else { rel };
+                *cur += diff * a;
+                true
+            }
+        };
+
+        let mut redraw = false;
+        redraw |= follow(&mut self.ui_out_peak_l_db, target.out_peak_l_db, 0.88, 0.34, 0.20);
+        redraw |= follow(&mut self.ui_out_peak_r_db, target.out_peak_r_db, 0.88, 0.34, 0.20);
+        for k in 0..4 {
+            redraw |= follow(
+                &mut self.ui_band_level_db[k],
+                target.band_level_db[k],
+                0.88,
+                0.32,
+                0.20,
+            );
+            redraw |= follow(&mut self.ui_band_gr_db[k], target.band_gr_db[k], 0.35, 0.65, 0.04);
+        }
+        redraw |= follow(&mut self.ui_limiter_gr_db, target.limiter_gr_db, 0.35, 0.65, 0.04);
+        redraw |= follow(&mut self.ui_dyn_bass_db, target.dyn_bass_active_db, 0.50, 0.34, 0.04);
+        redraw |= follow(
+            &mut self.ui_power_pct,
+            target.active_power_pct.max(100.0),
+            0.50,
+            0.34,
+            0.25,
+        );
+        redraw |= follow(&mut self.ui_membrane_pct, target.membrane_load_pct, 0.60, 0.34, 0.25);
+
+        let keep_fast = active_now
+            || self.ui_out_peak_l_db > -95.5
+            || self.ui_out_peak_r_db > -95.5
+            || self.ui_band_level_db.iter().any(|&v| v > -95.5)
+            || self.ui_membrane_pct > 0.25;
+        (redraw, keep_fast)
+    }
+
+    fn push_live_dsp_to_shm(&mut self) {
+        if self.dsp_shm.is_none() {
+            self.dsp_shm = velox_dsp::ShmMapping::open_or_create_default();
+        }
+        if let Some(ref shm) = self.dsp_shm {
+            shm.as_ref().write_params(&self.config.to_dsp_params());
+        }
+    }
+
     fn apply_slider_at(&mut self, target: SliderTarget, rect: HitRect, px: i32, persist: bool) {
         let t = slider_ratio(px, rect);
+        let max_vol = self.config.max_hardware_volume_pct() as f32;
+        let qval = match target {
+            SliderTarget::CornerRadius => (t * 24.0).round() as i32,
+            SliderTarget::BorderWidth => (t * 6.0).round() as i32,
+            SliderTarget::PanelHeight => 34 + (t * 30.0).round() as i32,
+            SliderTarget::PanelOpacity => (140.0 + t * 115.0).round().clamp(140.0, 255.0) as i32,
+            SliderTarget::AnimationSpeed => ((0.10 + t * 0.55).clamp(0.10, 0.65) * 100.0).round() as i32,
+            SliderTarget::WindowGap => (t * 28.0).round() as i32,
+            SliderTarget::MasterRatio => ((0.35 + t * 0.40).clamp(0.35, 0.75) * 100.0).round() as i32,
+            SliderTarget::MinWindowWidth => (160.0 + t * 740.0).round().clamp(160.0, 900.0) as i32,
+            SliderTarget::MinWindowHeight => (120.0 + t * 580.0).round().clamp(120.0, 700.0) as i32,
+            SliderTarget::MasterOutVolume
+            | SliderTarget::MasterInVolume
+            | SliderTarget::SinkVolume { .. }
+            | SliderTarget::SourceVolume { .. }
+            | SliderTarget::StreamVolume { .. }
+            | SliderTarget::CaptureStreamVolume { .. } => (t * max_vol).round().clamp(0.0, max_vol) as i32,
+            SliderTarget::Brightness => (5.0 + t * 95.0).round().clamp(5.0, 100.0) as i32,
+            SliderTarget::DynamicContrastStrength
+            | SliderTarget::DynamicBlackFloor
+            | SliderTarget::DynamicVisibilityBoost => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::IdleDimLevel => (40.0 + t * 54.0).round().clamp(40.0, 94.0) as i32,
+            SliderTarget::UnfocusedDimOpacity => ((t * 0.60).clamp(0.0, 0.60) * 100.0).round() as i32,
+            SliderTarget::UnfocusedWindowAlpha => {
+                ((0.65 + t * 0.35).clamp(0.65, 1.0) * 100.0).round() as i32
+            }
+            SliderTarget::RamThresholdPct => (55.0 + t * 37.0).round().clamp(55.0, 92.0) as i32,
+            SliderTarget::DspPreampDb => (-180.0 + t * 240.0).round().clamp(-180.0, 60.0) as i32,
+            SliderTarget::DspSubsonicHz => (t * 180.0).round().clamp(0.0, 180.0) as i32,
+            SliderTarget::DspDynBassDb => (t * 140.0).round().clamp(0.0, 140.0) as i32,
+            SliderTarget::DspDynBassFreq => (28.0 + t * 112.0).round().clamp(28.0, 140.0) as i32,
+            SliderTarget::DspDynBassPunch => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::DspMudCutDb => (-80.0 + t * 120.0).round().clamp(-80.0, 40.0) as i32,
+            SliderTarget::DspVocalPresDb => (-60.0 + t * 140.0).round().clamp(-60.0, 80.0) as i32,
+            SliderTarget::DspClearTrebleDb => (-60.0 + t * 180.0).round().clamp(-60.0, 120.0) as i32,
+            SliderTarget::DspTrebleFreq => (3800.0 + t * 10200.0).round().clamp(3800.0, 14000.0) as i32,
+            SliderTarget::DspAirShimmerDb => (-40.0 + t * 140.0).round().clamp(-40.0, 100.0) as i32,
+            SliderTarget::DspDeEssAmount => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::DspDynVolAmount => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::DspDynVolTarget => (-240.0 + t * 150.0).round().clamp(-240.0, -90.0) as i32,
+            SliderTarget::DspDynVolMaxBoost => (t * 140.0).round().clamp(0.0, 140.0) as i32,
+            SliderTarget::DspNormalizeStrength => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::DspPowerUtilization => (100.0 + t * 100.0).round().clamp(100.0, 200.0) as i32,
+            SliderTarget::DspStereoWidth => (50.0 + t * 170.0).round().clamp(50.0, 220.0) as i32,
+            SliderTarget::DspCrossfeed => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::DspChannelBalance => (-50.0 + t * 100.0).round().clamp(-50.0, 50.0) as i32,
+            SliderTarget::DspTubeWarmth => (t * 100.0).round().clamp(0.0, 100.0) as i32,
+            SliderTarget::DspLimiterCeiling => (-160.0 + t * 159.0).round().clamp(-160.0, -1.0) as i32,
+            SliderTarget::DspLimiterRelease => (15.0 + t * 235.0).round().clamp(15.0, 250.0) as i32,
+            SliderTarget::DspSpatialIntensity | SliderTarget::DspSubBassDepth => {
+                (t * 100.0).round().clamp(0.0, 100.0) as i32
+            }
+            SliderTarget::DspEqBand { .. } => (-120.0 + t * 240.0).round().clamp(-120.0, 120.0) as i32,
+        };
+        if !persist && self.last_slider_quantized == Some((target, qval)) {
+            return;
+        }
+        self.confirm_revert_profile = false;
+        self.last_slider_quantized = Some((target, qval));
+        let send_ipc = persist || self.last_slider_ipc.elapsed() >= Duration::from_millis(24);
+        if send_ipc {
+            self.last_slider_ipc = Instant::now();
+        }
+
         match target {
             SliderTarget::CornerRadius => {
-                self.config.corner_radius = (t * 24.0).round() as i32;
+                self.config.corner_radius = qval;
                 self.dirty_config = true;
             }
             SliderTarget::BorderWidth => {
-                self.config.border_width = (t * 6.0).round() as i32;
+                self.config.border_width = qval;
                 self.dirty_config = true;
             }
             SliderTarget::PanelHeight => {
-                self.config.panel_height = 34 + (t * 30.0).round() as i32;
+                self.config.panel_height = qval;
                 self.dirty_config = true;
             }
             SliderTarget::PanelOpacity => {
-                self.config.panel_opacity = (140.0 + t * 115.0).round().clamp(140.0, 255.0) as u8;
+                self.config.panel_opacity = qval as u8;
                 self.dirty_config = true;
             }
             SliderTarget::AnimationSpeed => {
-                let speed = (0.10 + t * 0.55).clamp(0.10, 0.65);
-                self.config.animation_speed = (speed * 100.0).round() / 100.0;
+                self.config.animation_speed = qval as f32 / 100.0;
                 self.dirty_config = true;
             }
             SliderTarget::WindowGap => {
-                self.config.gap_px = (t * 28.0).round() as i32;
+                self.config.gap_px = qval;
                 self.dirty_config = true;
             }
             SliderTarget::MasterRatio => {
-                let ratio = (0.35 + t * 0.40).clamp(0.35, 0.75);
-                self.config.master_ratio = (ratio * 100.0).round() / 100.0;
+                self.config.master_ratio = qval as f32 / 100.0;
                 self.dirty_config = true;
             }
+            SliderTarget::MinWindowWidth => {
+                self.config.min_window_size.0 = qval.clamp(160, 900);
+                self.dirty_config = true;
+                self.status_note = format!(
+                    "Minimum window size {}x{} px (will save)",
+                    self.config.min_window_size.0, self.config.min_window_size.1
+                );
+            }
+            SliderTarget::MinWindowHeight => {
+                self.config.min_window_size.1 = qval.clamp(120, 700);
+                self.dirty_config = true;
+                self.status_note = format!(
+                    "Minimum window size {}x{} px (will save)",
+                    self.config.min_window_size.0, self.config.min_window_size.1
+                );
+            }
             SliderTarget::MasterOutVolume => {
-                let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
-                let sink = if self.snapshot.default_sink.is_empty() {
-                    "@DEFAULT_SINK@".to_string()
-                } else {
-                    self.snapshot.default_sink.clone()
-                };
-                self.sys_ctrl.send(SysCommand::SetSinkVolume { name: sink, pct });
+                let pct = qval as u8;
+                let sink = self.snapshot.resolve_sink_target_name("@DEFAULT_SINK@");
+                if let Some(s) = self
+                    .snapshot
+                    .sinks
+                    .iter_mut()
+                    .find(|d| d.name == sink || d.is_default)
+                {
+                    s.volume_pct = pct;
+                }
+                if send_ipc {
+                    self.sys_ctrl.send(SysCommand::SetSinkVolume {
+                        name: "@DEFAULT_SINK@".to_string(),
+                        pct,
+                    });
+                }
                 self.config.saved_volume_pct = Some(pct);
                 self.dirty_config = true;
-                self.snapshot = self.sys_ctrl.snapshot();
                 self.status_note = format!("Output volume {pct}% (will save)");
             }
             SliderTarget::MasterInVolume => {
-                let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
+                let pct = qval as u8;
                 let src = if self.snapshot.default_source.is_empty() {
                     "@DEFAULT_SOURCE@".to_string()
                 } else {
                     self.snapshot.default_source.clone()
                 };
-                self.sys_ctrl.send(SysCommand::SetSourceVolume { name: src, pct });
+                if let Some(s) = self
+                    .snapshot
+                    .sources
+                    .iter_mut()
+                    .find(|d| d.name == src || d.is_default)
+                {
+                    s.volume_pct = pct;
+                }
+                if send_ipc {
+                    self.sys_ctrl.send(SysCommand::SetSourceVolume { name: src, pct });
+                }
                 self.config.saved_mic_volume_pct = Some(pct);
                 self.dirty_config = true;
-                self.snapshot = self.sys_ctrl.snapshot();
                 self.status_note = format!("Microphone gain {pct}% (will save)");
             }
             SliderTarget::SinkVolume { index } => {
-                let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
+                let pct = qval as u8;
                 if let Some((name, is_default, desc)) = self
                     .snapshot
                     .sinks
-                    .iter()
+                    .iter_mut()
                     .find(|d| d.index == index)
-                    .map(|d| (d.name.clone(), d.is_default, d.description.clone()))
+                    .map(|d| {
+                        d.volume_pct = pct;
+                        (d.name.clone(), d.is_default, d.description.clone())
+                    })
                 {
-                    self.sys_ctrl.send(SysCommand::SetSinkVolume { name, pct });
+                    if send_ipc {
+                        self.sys_ctrl.send(SysCommand::SetSinkVolume { name, pct });
+                    }
                     if is_default {
                         self.config.saved_volume_pct = Some(pct);
                         self.dirty_config = true;
                     }
-                    self.snapshot = self.sys_ctrl.snapshot();
                     self.status_note = format!("{desc} volume {pct}%");
                 }
             }
             SliderTarget::SourceVolume { index } => {
-                let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
+                let pct = qval as u8;
                 if let Some((name, is_default, desc)) = self
                     .snapshot
                     .sources
-                    .iter()
+                    .iter_mut()
                     .find(|d| d.index == index)
-                    .map(|d| (d.name.clone(), d.is_default, d.description.clone()))
+                    .map(|d| {
+                        d.volume_pct = pct;
+                        (d.name.clone(), d.is_default, d.description.clone())
+                    })
                 {
-                    self.sys_ctrl.send(SysCommand::SetSourceVolume { name, pct });
+                    if send_ipc {
+                        self.sys_ctrl.send(SysCommand::SetSourceVolume { name, pct });
+                    }
                     if is_default {
                         self.config.saved_mic_volume_pct = Some(pct);
                         self.dirty_config = true;
                     }
-                    self.snapshot = self.sys_ctrl.snapshot();
                     self.status_note = format!("{desc} gain {pct}%");
                 }
             }
             SliderTarget::Brightness => {
-                let pct = (5.0 + t * 95.0).round().clamp(5.0, 100.0) as u8;
-                self.sys_ctrl.send(SysCommand::SetBrightness { pct });
+                let pct = qval as u8;
+                self.snapshot.brightness_pct = pct;
+                if send_ipc {
+                    self.sys_ctrl.send(SysCommand::SetBrightness { pct });
+                }
                 self.config.saved_brightness_pct = Some(pct);
                 self.dirty_config = true;
-                self.snapshot = self.sys_ctrl.snapshot();
                 self.status_note = format!("Brightness {pct}% (will save)");
             }
-            SliderTarget::UnfocusedDimOpacity => {
-                let dim = (t * 0.60).clamp(0.0, 0.60);
-                self.config.unfocused_dim_opacity = (dim * 100.0).round() / 100.0;
+            SliderTarget::DynamicContrastStrength => {
+                self.config.dynamic_contrast_strength = (qval as f32 / 100.0).clamp(0.0, 1.0);
                 self.dirty_config = true;
-                self.status_note = format!(
-                    "Unfocused dim {}%",
-                    (self.config.unfocused_dim_opacity * 100.0).round() as i32
-                );
+                self.status_note = format!("Dynamic contrast {qval}%");
+            }
+            SliderTarget::DynamicBlackFloor => {
+                self.config.dynamic_black_floor = (qval as f32 / 100.0).clamp(0.0, 1.0);
+                self.dirty_config = true;
+                self.status_note = format!("OLED black floor sink {qval}%");
+            }
+            SliderTarget::DynamicVisibilityBoost => {
+                self.config.dynamic_visibility_boost = (qval as f32 / 100.0).clamp(0.0, 1.0);
+                self.dirty_config = true;
+                self.status_note = format!("Visibility protection {qval}%");
+            }
+            SliderTarget::IdleDimLevel => {
+                self.config.idle_dim_level = (qval as f32 / 100.0).clamp(0.40, 0.94);
+                self.dirty_config = true;
+                self.status_note = format!("Deep idle dim depth {qval}%");
+            }
+            SliderTarget::UnfocusedDimOpacity => {
+                self.config.unfocused_dim_opacity = qval as f32 / 100.0;
+                self.dirty_config = true;
+                self.status_note = format!("Unfocused dim {qval}%");
             }
             SliderTarget::UnfocusedWindowAlpha => {
-                let alpha = (0.65 + t * 0.35).clamp(0.65, 1.0);
-                self.config.unfocused_window_opacity = (alpha * 100.0).round() / 100.0;
+                self.config.unfocused_window_opacity = qval as f32 / 100.0;
                 self.dirty_config = true;
-                self.status_note = format!(
-                    "Inactive opacity {}%",
-                    (self.config.unfocused_window_opacity * 100.0).round() as i32
-                );
+                self.status_note = format!("Inactive opacity {qval}%");
             }
             SliderTarget::RamThresholdPct => {
-                let pct = (55.0 + t * 37.0).round().clamp(55.0, 92.0) as u8;
+                let pct = qval as u8;
                 self.config.ram_cache_threshold_pct = pct;
                 self.dirty_config = true;
                 self.status_note = format!("Auto-clean threshold {pct}%");
             }
             SliderTarget::StreamVolume { index } => {
-                let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
-                self.sys_ctrl.send(SysCommand::SetStreamVolume {
-                    is_input: false,
-                    index,
-                    pct,
-                });
-                self.snapshot = self.sys_ctrl.snapshot();
+                let pct = qval as u8;
+                if let Some(st) = self.snapshot.sink_inputs.iter_mut().find(|s| s.index == index) {
+                    st.volume_pct = pct;
+                }
+                if send_ipc {
+                    self.sys_ctrl.send(SysCommand::SetStreamVolume {
+                        is_input: false,
+                        index,
+                        pct,
+                    });
+                }
             }
             SliderTarget::CaptureStreamVolume { index } => {
-                let pct = (t * 100.0).round().clamp(0.0, 100.0) as u8;
-                self.sys_ctrl.send(SysCommand::SetStreamVolume {
-                    is_input: true,
-                    index,
-                    pct,
-                });
-                self.snapshot = self.sys_ctrl.snapshot();
+                let pct = qval as u8;
+                if let Some(st) = self
+                    .snapshot
+                    .source_outputs
+                    .iter_mut()
+                    .find(|s| s.index == index)
+                {
+                    st.volume_pct = pct;
+                }
+                if send_ipc {
+                    self.sys_ctrl.send(SysCommand::SetStreamVolume {
+                        is_input: true,
+                        index,
+                        pct,
+                    });
+                }
+            }
+            SliderTarget::DspPreampDb => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_preamp_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("DSP Preamp {:+.1} dB", self.config.audio_dsp_preamp_db);
+            }
+            SliderTarget::DspSubsonicHz => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_subsonic_hz = qval as f32;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Subsonic HPF {} Hz", qval);
+            }
+            SliderTarget::DspDynBassDb => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_bass_db = qval as f32 / 10.0;
+                self.config.audio_dsp_dynamic_bass_enabled = self.config.audio_dsp_dynamic_bass_db > 0.05;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Dynamic Bass +{:.1} dB", self.config.audio_dsp_dynamic_bass_db);
+            }
+            SliderTarget::DspDynBassFreq => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_bass_enabled = true;
+                self.config.audio_dsp_dynamic_bass_freq_hz = qval as f32;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Dynamic Bass frequency {} Hz", qval);
+            }
+            SliderTarget::DspDynBassPunch => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_bass_enabled = true;
+                self.config.audio_dsp_dynamic_bass_punch = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Dynamic Bass tightness {}%", qval);
+            }
+            SliderTarget::DspMudCutDb => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_mud_cut_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Low-Mid Mud trim {:+.1} dB", self.config.audio_dsp_mud_cut_db);
+            }
+            SliderTarget::DspVocalPresDb => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_vocal_presence_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Vocal Presence {:+.1} dB", self.config.audio_dsp_vocal_presence_db);
+            }
+            SliderTarget::DspClearTrebleDb => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_clear_treble_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Clear Treble {:+.1} dB", self.config.audio_dsp_clear_treble_db);
+            }
+            SliderTarget::DspTrebleFreq => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_treble_freq_hz = qval as f32;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Treble shelf {:.1} kHz", self.config.audio_dsp_treble_freq_hz / 1000.0);
+            }
+            SliderTarget::DspAirShimmerDb => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_air_shimmer_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Air Shimmer {:+.1} dB", self.config.audio_dsp_air_shimmer_db);
+            }
+            SliderTarget::DspDeEssAmount => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_de_ess_amount = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("De-Sibilance Guard {}%", qval);
+            }
+            SliderTarget::DspDynVolAmount => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_volume_amount = qval as f32 / 100.0;
+                self.config.audio_dsp_dynamic_volume_enabled = qval > 1;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Dynamic Volume intensity {}%", qval);
+            }
+            SliderTarget::DspDynVolTarget => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_volume_enabled = true;
+                self.config.audio_dsp_dynamic_volume_target_lufs = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Target loudness {:.1} dBFS", self.config.audio_dsp_dynamic_volume_target_lufs);
+            }
+            SliderTarget::DspDynVolMaxBoost => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_volume_enabled = true;
+                self.config.audio_dsp_dynamic_volume_max_boost_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Dynamic Volume max boost +{:.1} dB", self.config.audio_dsp_dynamic_volume_max_boost_db);
+            }
+            SliderTarget::DspNormalizeStrength => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_normalize_strength = qval as f32 / 100.0;
+                self.config.audio_dsp_normalize_enabled = qval > 1;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Full-Harmony 4-Band Normalize {}%", qval);
+            }
+            SliderTarget::DspPowerUtilization => {
+                self.config.audio_dsp_enabled = true;
+                let dev_prof = self.snapshot.effective_device_profile();
+                let max_pct = if self.config.audio_dsp_membrane_guard {
+                    dev_prof.max_safe_power_pct
+                } else {
+                    200.0
+                };
+                self.config.audio_dsp_power_utilization_pct = (qval as f32).clamp(100.0, max_pct);
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!(
+                    "Smart Device Power Reserve {:.0}% (safe max {:.0}% for {})",
+                    self.config.audio_dsp_power_utilization_pct,
+                    max_pct,
+                    dev_prof.short_name
+                );
+            }
+            SliderTarget::DspStereoWidth => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_stereo_width = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Stereo Width {:.2}x", self.config.audio_dsp_stereo_width);
+            }
+            SliderTarget::DspCrossfeed => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_crossfeed_amount = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Headphone Crossfeed {}%", qval);
+            }
+            SliderTarget::DspChannelBalance => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_channel_balance = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Channel Balance {:+}", qval);
+            }
+            SliderTarget::DspTubeWarmth => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_tube_warmth = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Tube Even-Harmonic Warmth {}%", qval);
+            }
+            SliderTarget::DspLimiterCeiling => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_limiter_enabled = true;
+                self.config.audio_dsp_limiter_ceiling_db = qval as f32 / 10.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("True-Peak Limiter Ceiling {:.1} dBFS", self.config.audio_dsp_limiter_ceiling_db);
+            }
+            SliderTarget::DspLimiterRelease => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_limiter_enabled = true;
+                self.config.audio_dsp_limiter_release_ms = qval as f32;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Limiter Release {} ms", qval);
+            }
+            SliderTarget::DspSpatialIntensity => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_spatial_intensity = qval as f32 / 100.0;
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Spatial Immersion {}%", qval);
+            }
+            SliderTarget::DspSubBassDepth => {
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_dynamic_bass_enabled = true;
+                self.config.audio_dsp_sub_bass_depth = qval as f32 / 100.0;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.dirty_config = true;
+                if send_ipc {
+                    self.push_live_dsp_to_shm();
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.status_note = format!("Tactile Sub-Bass Depth {}%", qval);
+            }
+            SliderTarget::DspEqBand { band } => {
+                if band < 10 {
+                    self.config.audio_dsp_enabled = true;
+                    let db = qval as f32 / 10.0;
+                    self.config.audio_dsp_eq_bands_db[band] = db;
+                    self.config.audio_dsp_preset = "custom".to_string();
+                    self.dirty_config = true;
+                    if send_ipc {
+                        self.push_live_dsp_to_shm();
+                        self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                    }
+                    self.status_note = format!(
+                        "EQ {} -> {:+.1} dB",
+                        velox_dsp::EQ_BAND_LABELS[band], db
+                    );
+                }
             }
         }
         if persist && self.dirty_config {
-            self.save_config("Preference updated");
+            let is_audio_slider = matches!(
+                target,
+                SliderTarget::MasterOutVolume
+                    | SliderTarget::SinkVolume { .. }
+                    | SliderTarget::DspPreampDb
+                    | SliderTarget::DspSubsonicHz
+                    | SliderTarget::DspDynBassDb
+                    | SliderTarget::DspDynBassFreq
+                    | SliderTarget::DspDynBassPunch
+                    | SliderTarget::DspMudCutDb
+                    | SliderTarget::DspVocalPresDb
+                    | SliderTarget::DspClearTrebleDb
+                    | SliderTarget::DspTrebleFreq
+                    | SliderTarget::DspAirShimmerDb
+                    | SliderTarget::DspDeEssAmount
+                    | SliderTarget::DspDynVolAmount
+                    | SliderTarget::DspDynVolTarget
+                    | SliderTarget::DspDynVolMaxBoost
+                    | SliderTarget::DspNormalizeStrength
+                    | SliderTarget::DspPowerUtilization
+                    | SliderTarget::DspStereoWidth
+                    | SliderTarget::DspCrossfeed
+                    | SliderTarget::DspChannelBalance
+                    | SliderTarget::DspTubeWarmth
+                    | SliderTarget::DspLimiterCeiling
+                    | SliderTarget::DspLimiterRelease
+                    | SliderTarget::DspSpatialIntensity
+                    | SliderTarget::DspSubBassDepth
+                    | SliderTarget::DspEqBand { .. }
+            );
+            if is_audio_slider {
+                self.remember_current_device_audio_state(None);
+                self.save_config("Preference updated");
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+            } else {
+                self.save_config("Preference updated");
+            }
         } else {
             self.needs_redraw = true;
         }
@@ -849,6 +1661,7 @@ impl SettingsApp {
             HitAction::SelectTab(tab) => {
                 self.active_tab = tab;
                 self.scroll_y = 0;
+                self.confirm_revert_profile = false;
                 self.needs_redraw = true;
             }
             HitAction::ResetDefaults => {
@@ -1046,13 +1859,51 @@ impl SettingsApp {
                 self.config.idle_inhibit_on_video = !self.config.idle_inhibit_on_video;
                 self.save_config("Video idle inhibit updated");
             }
+            HitAction::SetDynamicBrightnessMode(mode) => {
+                self.config.dynamic_brightness_mode = mode;
+                let lbl = mode.label().to_string();
+                self.save_config(&format!("Dynamic brightness -> {lbl}"));
+            }
+            HitAction::ToggleDynamicBacklightSync => {
+                self.config.dynamic_power_backlight_sync = !self.config.dynamic_power_backlight_sync;
+                self.save_config(if self.config.dynamic_power_backlight_sync {
+                    "Auto hardware backlight power sync ON"
+                } else {
+                    "Auto hardware backlight power sync OFF"
+                });
+            }
+            HitAction::ToggleDynamicBrightnessInGames => {
+                self.config.dynamic_brightness_in_games = !self.config.dynamic_brightness_in_games;
+                self.save_config(if self.config.dynamic_brightness_in_games {
+                    "OLED dynamic contrast enabled in fullscreen games"
+                } else {
+                    "Fullscreen games bypass dynamic shader (zero latency)"
+                });
+            }
+            HitAction::ToggleVaBurnInGuard => {
+                self.config.va_burnin_guard = !self.config.va_burnin_guard;
+                self.save_config(if self.config.va_burnin_guard {
+                    "VA Anti-Burnout 3-stage idle + pixel shift ON"
+                } else {
+                    "VA Anti-Burnout Guard OFF"
+                });
+            }
             HitAction::ToggleLockOnSleep => {
                 self.config.lock_on_sleep = !self.config.lock_on_sleep;
                 self.save_config("Lock screen on sleep updated");
             }
+            HitAction::ToggleLockScreenMode => {
+                self.config.lock_screen_mode = match self.config.lock_screen_mode {
+                    LockScreenMode::LightDm => LockScreenMode::BuiltInLegacy,
+                    LockScreenMode::BuiltInLegacy => LockScreenMode::LightDm,
+                };
+                let label = self.config.lock_screen_mode.label().to_string();
+                self.save_config(&format!("Lock screen -> {label}"));
+            }
             HitAction::LockScreenNow => {
                 send_external_cmd("lock-screen");
-                self.status_note = "Locking screen via Velox WM".to_string();
+                self.status_note =
+                    format!("Locking screen via {}", self.config.lock_screen_mode.label());
                 self.needs_redraw = true;
             }
             HitAction::ToggleAnimations => {
@@ -1142,6 +1993,9 @@ impl SettingsApp {
                 });
             }
             HitAction::CleanRamCache { deep_kernel } => {
+                self.painter.trim_glyph_cache(0);
+                trim_icon_cache(24);
+                trim_process_heaps();
                 self.sys_ctrl.send(SysCommand::CleanRamCache { deep_kernel });
                 self.snapshot = self.sys_ctrl.snapshot();
                 self.status_note = if deep_kernel {
@@ -1158,6 +2012,350 @@ impl SettingsApp {
                 self.snapshot = self.sys_ctrl.snapshot();
                 self.save_config("Auto role routing");
             }
+            HitAction::ToggleVirtualRoleDevices => {
+                let next = !self.config.enable_virtual_role_devices;
+                self.config.enable_virtual_role_devices = next;
+                self.sys_ctrl.send(SysCommand::SetVirtualRoleDevices { enabled: next });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config(if next {
+                    "Virtual Comms/Playback devices enabled"
+                } else {
+                    "Virtual Comms/Playback devices disabled"
+                });
+            }
+            HitAction::TogglePreventClipping => {
+                self.config.audio_prevent_clipping = !self.config.audio_prevent_clipping;
+                if self.config.audio_prevent_clipping {
+                    if let Some(v) = self.config.saved_volume_pct {
+                        if v > 100 { self.config.saved_volume_pct = Some(100); }
+                    }
+                    if let Some(v) = self.config.saved_mic_volume_pct {
+                        if v > 100 { self.config.saved_mic_volume_pct = Some(100); }
+                    }
+                }
+                self.remember_current_device_audio_state(None);
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config(if self.config.audio_prevent_clipping {
+                    "Zero-clipping 100% cap enabled"
+                } else {
+                    "150% software overdrive unlocked"
+                });
+            }
+            HitAction::ToggleDspEnabled => {
+                self.config.audio_dsp_enabled = !self.config.audio_dsp_enabled;
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config(if self.config.audio_dsp_enabled {
+                    "Audiophile DSP Engine enabled"
+                } else {
+                    "Audiophile DSP Engine bypassed"
+                });
+            }
+            HitAction::ToggleDspApplyComms => {
+                self.config.audio_dsp_apply_to_comms = !self.config.audio_dsp_apply_to_comms;
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config("DSP voice/comms processing toggled");
+            }
+            HitAction::ToggleDspAutoHeadroom => {
+                self.config.audio_dsp_auto_headroom = !self.config.audio_dsp_auto_headroom;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("Auto-headroom EQ compensation toggled");
+            }
+            HitAction::ToggleDspDynBass => {
+                self.config.audio_dsp_dynamic_bass_enabled = !self.config.audio_dsp_dynamic_bass_enabled;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("Dynamic Bass toggled");
+            }
+            HitAction::ToggleDspClarity => {
+                self.config.audio_dsp_clarity_enabled = !self.config.audio_dsp_clarity_enabled;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("Clear Treble & Clarity toggled");
+            }
+            HitAction::ToggleDspDynVol => {
+                self.config.audio_dsp_dynamic_volume_enabled = !self.config.audio_dsp_dynamic_volume_enabled;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("Dynamic Volume leveler toggled");
+            }
+            HitAction::ToggleDspNormalize => {
+                self.config.audio_dsp_normalize_enabled = !self.config.audio_dsp_normalize_enabled;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(if self.config.audio_dsp_normalize_enabled {
+                    "Full-Harmony 4-Band Normalization enabled"
+                } else {
+                    "4-Band Normalization bypassed"
+                });
+            }
+            HitAction::ToggleDspBandPeakGuard => {
+                self.config.audio_dsp_band_peak_guard = !self.config.audio_dsp_band_peak_guard;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(if self.config.audio_dsp_band_peak_guard {
+                    "Per-Hz Selective Peak Guard enabled (full fidelity)"
+                } else {
+                    "Per-Hz Selective Peak Guard disabled"
+                });
+            }
+            HitAction::ToggleDspMembraneGuard => {
+                self.config.audio_dsp_membrane_guard = !self.config.audio_dsp_membrane_guard;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(if self.config.audio_dsp_membrane_guard {
+                    "Speaker Membrane Excursion Guard enabled"
+                } else {
+                    "Speaker Membrane Excursion Guard bypassed"
+                });
+            }
+            HitAction::SetDspSplCap(cap) => {
+                self.config.audio_dsp_spl_cap_db = cap;
+                if cap == 75 {
+                    self.config.audio_dsp_limiter_ceiling_db = -11.0;
+                    self.config.audio_dsp_power_utilization_pct =
+                        self.config.audio_dsp_power_utilization_pct.min(125.0);
+                } else if cap == 85 {
+                    self.config.audio_dsp_limiter_ceiling_db = -5.5;
+                    self.config.audio_dsp_power_utilization_pct =
+                        self.config.audio_dsp_power_utilization_pct.min(145.0);
+                } else if self.config.audio_dsp_limiter_ceiling_db < -3.0 {
+                    self.config.audio_dsp_limiter_ceiling_db = -0.3;
+                }
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(&match cap {
+                    75 => "Hearing Safe 75 dB Kids ANC ceiling (-11.0 dBFS) applied",
+                    85 => "Travel Mode 85 dB SPL ceiling (-5.5 dBFS) applied",
+                    _ => "Full Dynamic Range SPL mode restored",
+                });
+            }
+            HitAction::SetDspDeviceBrand(brand) => {
+                self.dsp_device_brand = brand;
+                self.dsp_device_page = 0;
+                self.needs_redraw = true;
+            }
+            HitAction::SetDspDevicePage(page) => {
+                self.dsp_device_page = page;
+                self.needs_redraw = true;
+            }
+            HitAction::ClearDspDeviceSearch => {
+                self.dsp_device_query.clear();
+                self.dsp_device_brand = "All".to_string();
+                self.dsp_device_page = 0;
+                self.needs_redraw = true;
+            }
+            HitAction::SelectAcousticDeviceProfile(profile_id) => {
+                let hw_sink = self
+                    .snapshot
+                    .hardware_output_sink()
+                    .map(|s| s.name.clone());
+                let prof = velox_dsp::profile_by_id(&profile_id);
+                self.config
+                    .bind_and_apply_device_profile(hw_sink.as_deref(), prof.id);
+                self.confirm_revert_profile = false;
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config(&format!(
+                    "Applied acoustic tuning & membrane safety: {}",
+                    prof.display_title()
+                ));
+            }
+            HitAction::SetAudioSubTab(sub) => {
+                self.audio_subtab = sub;
+                self.scroll_y = 0;
+                self.confirm_revert_profile = false;
+                self.needs_redraw = true;
+            }
+            HitAction::SaveProfileTuning => {
+                let hw_sink = self
+                    .snapshot
+                    .hardware_output_sink()
+                    .map(|s| s.name.clone());
+                let prof = self.snapshot.effective_device_profile();
+                self.config
+                    .save_active_profile_tuning(hw_sink.as_deref(), prof.id);
+                self.confirm_revert_profile = false;
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config(&format!("Saved custom tuning to {}", prof.short_name));
+            }
+            HitAction::RequestRevertProfileTuning => {
+                self.confirm_revert_profile = true;
+                self.status_note =
+                    "Double-check: click Confirm Revert to restore profile or Cancel".to_string();
+                self.needs_redraw = true;
+            }
+            HitAction::ConfirmRevertProfileTuning { to_factory } => {
+                let prof = self.snapshot.effective_device_profile();
+                self.config.revert_profile_tuning(prof.id, to_factory);
+                self.confirm_revert_profile = false;
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                let msg = if to_factory {
+                    format!("Reverted {} to factory defaults", prof.short_name)
+                } else {
+                    format!("Restored saved tuning for {}", prof.short_name)
+                };
+                self.save_config(&msg);
+            }
+            HitAction::CancelRevertProfileTuning => {
+                self.confirm_revert_profile = false;
+                self.status_note = "Revert cancelled — current tuning kept".to_string();
+                self.needs_redraw = true;
+            }
+            HitAction::ToggleDspLimiter => {
+                self.confirm_revert_profile = false;
+                self.config.audio_dsp_limiter_enabled = !self.config.audio_dsp_limiter_enabled;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("5ms Lookahead True-Peak Limiter toggled");
+            }
+            HitAction::ToggleDspSoftClip => {
+                self.confirm_revert_profile = false;
+                self.config.audio_dsp_soft_clip_enabled = !self.config.audio_dsp_soft_clip_enabled;
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("Analog soft-knee limiter curve toggled");
+            }
+            HitAction::SelectDspPreset(preset) => {
+                self.confirm_revert_profile = false;
+                self.config.apply_dsp_preset(preset);
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config(&format!("Loaded DSP preset: {}", preset.label()));
+            }
+            HitAction::MaximizeMoboDac => {
+                self.confirm_revert_profile = false;
+                let mobo_sink = self
+                    .snapshot
+                    .sinks
+                    .iter()
+                    .find(|s| {
+                        !s.disabled
+                            && !s.is_virtual_role
+                            && s.name != "velox_audiophile_dsp"
+                            && s.name.contains("pci-")
+                            && !s.name.to_ascii_lowercase().contains("hdmi")
+                    })
+                    .map(|s| s.name.clone())
+                    .or_else(|| self.snapshot.hardware_output_sink().map(|s| s.name.clone()));
+                self.config
+                    .bind_and_apply_device_profile(mobo_sink.as_deref(), "mobo_alc_hiend");
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_clarity_enabled = true;
+                self.config.audio_dsp_dynamic_bass_enabled = true;
+                self.config.audio_dsp_normalize_enabled = true;
+                self.config.audio_dsp_band_peak_guard = true;
+                self.config.audio_dsp_limiter_enabled = true;
+                self.config.audio_dsp_power_utilization_pct = 200.0;
+                self.config.audio_dsp_sample_rate = 96000;
+                self.config.audio_dsp_quantum = 1024;
+                self.config.saved_volume_pct = Some(100);
+                self.config.saved_muted = Some(false);
+                if let Some(ref s) = mobo_sink {
+                    self.config.record_recent_output_device(s);
+                    self.config
+                        .remember_device_audio_state(s, Some(100), Some(false), None);
+                } else {
+                    self.remember_current_device_audio_state(None);
+                }
+                self.sys_ctrl.send(SysCommand::MaximizeHardwareDac {
+                    sink: mobo_sink,
+                    sample_rate: 96000,
+                });
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config("Motherboard DAC unlocked: 100% (0 dB), 96 kHz Hi-Res & 200% Mobo Hi-End DSP");
+            }
+            HitAction::SetDspQuantum(q) => {
+                self.config.audio_dsp_quantum = q;
+                self.remember_current_device_audio_state(None);
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(&format!("DSP buffer quantum set to {q} samples"));
+            }
+            HitAction::SetDspSampleRate(sr) => {
+                self.config.audio_dsp_sample_rate = sr;
+                if sr >= 176400 && self.config.audio_dsp_quantum < 2048 {
+                    self.config.audio_dsp_quantum = 2048;
+                }
+                self.remember_current_device_audio_state(None);
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(&if sr >= 176400 {
+                    format!("DSP sample rate set to {sr} Hz (quantum raised to 2048 for stability)")
+                } else {
+                    format!("DSP sample rate set to {sr} Hz")
+                });
+            }
+            HitAction::ResetDspEqFlat => {
+                self.confirm_revert_profile = false;
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_eq_bands_db = [0.0; 10];
+                self.config.audio_dsp_preset = "custom".to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config("10-band EQ reset to flat 0.0 dB");
+            }
+            HitAction::SetSpatialChannels(ch) => {
+                self.confirm_revert_profile = false;
+                self.config.audio_dsp_enabled = true;
+                let mode = velox_dsp::SpatialChannelsMode::from_channels(ch);
+                self.config.audio_dsp_spatial_channels = mode.channel_count();
+                if mode != velox_dsp::SpatialChannelsMode::Stereo20
+                    && velox_dsp::SpatialMode::from_key(&self.config.audio_dsp_spatial_mode)
+                        == velox_dsp::SpatialMode::Off
+                {
+                    self.config.audio_dsp_spatial_mode =
+                        velox_dsp::SpatialMode::DtsXHeadphone.as_key().to_string();
+                }
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(&format!("Audio channel layout set to {}", mode.label()));
+            }
+            HitAction::SetSpatialMode(mode) => {
+                self.confirm_revert_profile = false;
+                self.config.audio_dsp_enabled = true;
+                self.config.audio_dsp_spatial_mode = mode.as_key().to_string();
+                self.remember_current_device_audio_state(None);
+                self.push_live_dsp_to_shm();
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.save_config(&format!("Spatial audio engine set to {}", mode.label()));
+            }
             HitAction::ToggleOutMute(name) => {
                 let next_muted = self
                     .snapshot
@@ -1168,6 +2366,8 @@ impl SettingsApp {
                     .unwrap_or(!self.snapshot.default_output_vol().1);
                 self.sys_ctrl.send(SysCommand::ToggleSinkMute { name });
                 self.config.saved_muted = Some(next_muted);
+                self.remember_current_device_audio_state(None);
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
                 self.snapshot = self.sys_ctrl.snapshot();
                 self.save_config(if next_muted { "Output muted" } else { "Output unmuted" });
             }
@@ -1185,7 +2385,11 @@ impl SettingsApp {
                 self.save_config(if next_muted { "Microphone muted" } else { "Microphone unmuted" });
             }
             HitAction::SetDefaultOut(name) => {
-                self.sys_ctrl.send(SysCommand::SetDefaultSink { name });
+                self.remember_current_device_audio_state(None);
+                self.save_config("Saved current output device settings");
+                self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                self.sys_ctrl.send(SysCommand::SetDefaultSink { name: name.clone() });
+                send_external_cmd(&format!("dsp-target:{name}"));
                 self.snapshot = self.sys_ctrl.snapshot();
                 self.status_note = "Default output switched".to_string();
                 self.needs_redraw = true;
@@ -1210,7 +2414,14 @@ impl SettingsApp {
                     if !list.contains(&name) {
                         list.push(name.clone());
                     }
-                    if !is_input {
+                    if is_input {
+                        if self.config.comms_input_device.as_deref() == Some(name.as_str()) {
+                            self.config.comms_input_device = None;
+                        }
+                        if self.config.media_input_device.as_deref() == Some(name.as_str()) {
+                            self.config.media_input_device = None;
+                        }
+                    } else {
                         if self.config.comms_output_device.as_deref() == Some(name.as_str()) {
                             self.config.comms_output_device = None;
                         }
@@ -1242,7 +2453,7 @@ impl SettingsApp {
                     target_sink: Some(name),
                 });
                 self.snapshot = self.sys_ctrl.snapshot();
-                self.save_config("Comms audio device updated");
+                self.save_config("Comms audio output updated");
             }
             HitAction::SetMediaRole(name) => {
                 self.config.media_output_device = Some(name.clone());
@@ -1251,11 +2462,31 @@ impl SettingsApp {
                     target_sink: Some(name),
                 });
                 self.snapshot = self.sys_ctrl.snapshot();
-                self.save_config("Playback audio device updated");
+                self.save_config("Playback audio output updated");
+            }
+            HitAction::SetCommsInRole(name) => {
+                self.config.comms_input_device = Some(name.clone());
+                self.sys_ctrl.send(SysCommand::RouteInputRole {
+                    is_comms: true,
+                    target_source: Some(name),
+                });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config("Comms microphone updated");
+            }
+            HitAction::SetMediaInRole(name) => {
+                self.config.media_input_device = Some(name.clone());
+                self.sys_ctrl.send(SysCommand::RouteInputRole {
+                    is_comms: false,
+                    target_source: Some(name),
+                });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.save_config("Playback microphone updated");
             }
             HitAction::ClearRoles => {
                 self.config.comms_output_device = None;
                 self.config.media_output_device = None;
+                self.config.comms_input_device = None;
+                self.config.media_input_device = None;
                 self.sys_ctrl.send(SysCommand::RouteRole {
                     is_comms: true,
                     target_sink: None,
@@ -1264,8 +2495,49 @@ impl SettingsApp {
                     is_comms: false,
                     target_sink: None,
                 });
+                self.sys_ctrl.send(SysCommand::RouteInputRole {
+                    is_comms: true,
+                    target_source: None,
+                });
+                self.sys_ctrl.send(SysCommand::RouteInputRole {
+                    is_comms: false,
+                    target_source: None,
+                });
                 self.snapshot = self.sys_ctrl.snapshot();
-                self.save_config("Cleared role device overrides");
+                self.save_config("Cleared output & mic role overrides");
+            }
+            HitAction::SetAppAudioRoleOverride { app_key, role } => {
+                self.config.set_audio_app_role(&app_key, role.as_deref());
+                self.sys_ctrl.send(SysCommand::SetAudioRoleOverrides {
+                    overrides: self.config.audio_app_role_overrides.clone(),
+                });
+                self.snapshot = self.sys_ctrl.snapshot();
+                let lbl = role.as_deref().unwrap_or("auto");
+                self.save_config(&format!("App '{app_key}' role -> {lbl}"));
+            }
+            HitAction::ApplyBluetoothAudioMode { mac, name, mode } => {
+                if matches!(
+                    mode.as_str(),
+                    "auto" | "mic_audio" | "audio_only" | "mic_only"
+                ) {
+                    let bt_key = canonical_audio_device_key(&format!(
+                        "bluez_output.{}",
+                        mac.replace(':', "_")
+                    ));
+                    self.config.remember_device_audio_state(
+                        &bt_key,
+                        self.config.saved_volume_pct,
+                        self.config.saved_muted,
+                        Some(&mode),
+                    );
+                    self.save_config("Bluetooth audio profile mode saved");
+                    self.sys_ctrl.sync_audio_dsp_from_config(&self.config);
+                }
+                self.sys_ctrl
+                    .send(SysCommand::ApplyBluetoothAudioMode { mac, name, mode });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.status_note = "Bluetooth audio mode updated".to_string();
+                self.needs_redraw = true;
             }
             HitAction::ToggleStreamMute { is_input, index } => {
                 self.sys_ctrl
@@ -1275,9 +2547,9 @@ impl SettingsApp {
             }
             HitAction::CycleStreamDevice { is_input, index } => {
                 let devices: Vec<&AudioDevice> = if is_input {
-                    self.snapshot.sources.iter().filter(|d| !d.disabled).collect()
+                    self.snapshot.visible_sources().collect()
                 } else {
-                    self.snapshot.sinks.iter().filter(|d| !d.disabled).collect()
+                    self.snapshot.visible_sinks().collect()
                 };
                 if !devices.is_empty() {
                     let stream_opt = if is_input {
@@ -1308,6 +2580,62 @@ impl SettingsApp {
             }
             HitAction::ToggleBluetooth => {
                 self.sys_ctrl.send(SysCommand::ToggleBluetooth);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.needs_redraw = true;
+            }
+            HitAction::ScanBluetooth => {
+                self.sys_ctrl.send(SysCommand::ScanBluetooth);
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.needs_redraw = true;
+            }
+            HitAction::ConnectBluetooth(mac) => {
+                self.sys_ctrl.send(SysCommand::ConnectBluetooth { mac });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.needs_redraw = true;
+            }
+            HitAction::DisconnectBluetooth(mac) => {
+                self.sys_ctrl.send(SysCommand::DisconnectBluetooth { mac });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.needs_redraw = true;
+            }
+            HitAction::ForgetBluetooth(mac) => {
+                self.sys_ctrl.send(SysCommand::ForgetBluetooth { mac });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.needs_redraw = true;
+            }
+            HitAction::RespondBtPairing {
+                prompt_id,
+                accepted,
+                use_input,
+            } => {
+                let input = if accepted && use_input {
+                    let trimmed = self.bt_pin_draft.trim();
+                    if !trimmed.is_empty() {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                self.bt_pin_draft.clear();
+                self.active_text_field = None;
+                self.sys_ctrl.send(SysCommand::RespondBluetoothPairing {
+                    prompt_id,
+                    accepted,
+                    input,
+                });
+                self.snapshot = self.sys_ctrl.snapshot();
+                self.needs_redraw = true;
+            }
+            HitAction::SubmitBtPinCode { prompt_id, pin } => {
+                self.bt_pin_draft.clear();
+                self.active_text_field = None;
+                self.sys_ctrl.send(SysCommand::RespondBluetoothPairing {
+                    prompt_id,
+                    accepted: true,
+                    input: Some(pin),
+                });
                 self.snapshot = self.sys_ctrl.snapshot();
                 self.needs_redraw = true;
             }
@@ -1729,6 +3057,135 @@ impl SettingsApp {
                 self.config.minimal_view_enabled = !self.config.minimal_view_enabled;
                 self.save_config("Compact window Minimal View updated");
             }
+            HitAction::SetKbLayout(code) => {
+                if self.config.kb_layout != code {
+                    self.config.kb_layout = code.clone();
+                    self.config.kb_variant.clear();
+                    self.config.kb_extra_layouts.retain(|c| c != &code);
+                }
+                self.save_config(&format!("Układ klawiatury: {code}"));
+            }
+            HitAction::SetKbVariant(variant) => {
+                self.config.kb_variant = variant.clone();
+                let label = if variant.is_empty() {
+                    "domyślny (programisty)".to_string()
+                } else {
+                    variant
+                };
+                self.save_config(&format!("Wariant klawiatury: {label}"));
+            }
+            HitAction::SetKbOptions(opts) => {
+                self.config.kb_options = opts.clone();
+                self.save_config("Skrót przełączania układów XKB zaktualizowany");
+            }
+            HitAction::ToggleExtraKbLayout(code) => {
+                if self.config.toggle_extra_kb_layout(&code) {
+                    self.save_config(&format!(
+                        "Układy klawiatury: {}",
+                        self.config.effective_kb_layouts_csv()
+                    ));
+                }
+            }
+            HitAction::CycleKbLayoutNow => {
+                let next = self.config.cycle_kb_layout();
+                self.save_config(&format!("Przełączono aktywny układ na: {next}"));
+            }
+            HitAction::StepKbLayoutPage(delta) => {
+                let next = (self.kb_layout_page as isize + delta).max(0) as usize;
+                self.kb_layout_page = next;
+                self.needs_redraw = true;
+            }
+            HitAction::ClearKbLayoutSearch => {
+                self.kb_search_query.clear();
+                self.kb_layout_page = 0;
+                self.needs_redraw = true;
+            }
+            HitAction::StartCaptureShortcut(id) => {
+                self.active_text_field = None;
+                self.capturing_pending_super = false;
+                if self.capturing_shortcut_id.as_deref() == Some(id.as_str()) {
+                    self.capturing_shortcut_id = None;
+                    self.status_note = "Shortcut capture cancelled".to_string();
+                } else {
+                    self.capturing_shortcut_id = Some(id);
+                    self.status_note =
+                        "Press desired key combination (Esc to cancel)".to_string();
+                }
+                self.needs_redraw = true;
+            }
+            HitAction::ResetShortcut(id) => {
+                self.capturing_shortcut_id = None;
+                self.capturing_pending_super = false;
+                self.config.set_custom_shortcut(&id, None);
+                self.save_config("Shortcut reset to default");
+            }
+            HitAction::ResetAllShortcuts => {
+                self.capturing_shortcut_id = None;
+                self.capturing_pending_super = false;
+                self.config.custom_shortcuts.clear();
+                self.save_config("All shortcuts reset to defaults");
+            }
+            HitAction::SetTaskbarAppAlignment(align) => {
+                self.config.taskbar_app_alignment = align;
+                self.save_config(&format!("Wyrównanie aplikacji paska: {}", align.short_label()));
+            }
+            HitAction::ToggleDynamicClassicOnExpand => {
+                self.config.dynamic_classic_on_expand = !self.config.dynamic_classic_on_expand;
+                self.save_config(if self.config.dynamic_classic_on_expand {
+                    "Auto Classic Dock on Expanded Apps ON (Anti Burn-In)"
+                } else {
+                    "Auto Classic Dock on Expanded Apps OFF"
+                });
+            }
+            HitAction::SetInitialVisibleWorkspaces(count) => {
+                self.config.initial_visible_workspaces = count.clamp(1, 9);
+                self.save_config(&format!("Initial workspaces shown: {}", self.config.initial_visible_workspaces));
+            }
+            HitAction::SetTaskbarExpansionMode(mode) => {
+                self.config.taskbar_expansion_mode = mode;
+                self.save_config(&format!("Tryb rozwijania kafelków: {}", mode.label()));
+            }
+            HitAction::SetTaskbarAppTileStyle(style) => {
+                self.config.taskbar_app_tile_style = style;
+                self.save_config(&format!("Taskbar app tiles: {}", style.label()));
+            }
+            HitAction::SetMultiMonitorTaskbar(mode) => {
+                self.config.multi_monitor_taskbar = mode;
+                self.save_config(&format!("Multi-monitor taskbar: {}", mode.short_label()));
+            }
+            HitAction::ToggleTaskbarPerMonitorWindows => {
+                self.config.taskbar_per_monitor_windows = !self.config.taskbar_per_monitor_windows;
+                self.save_config(if self.config.taskbar_per_monitor_windows {
+                    "Taskbar filters open apps per monitor ON"
+                } else {
+                    "Taskbars show all active workspace apps"
+                });
+            }
+            HitAction::ToggleTaskbarSingleTray => {
+                self.config.taskbar_single_tray = !self.config.taskbar_single_tray;
+                self.save_config(if self.config.taskbar_single_tray {
+                    "Quick tray shown only on rightmost monitor ON"
+                } else {
+                    "Quick tray duplicated on every monitor"
+                });
+            }
+            HitAction::ToggleTaskbarDynamicWidth => {
+                self.config.taskbar_dynamic_width = !self.config.taskbar_dynamic_width;
+                self.save_config(if self.config.taskbar_dynamic_width {
+                    "Dynamic window-matched taskbar width ON"
+                } else {
+                    "Full-width taskbar ON"
+                });
+            }
+            HitAction::ToggleAltTabMonitorOnly => {
+                self.config.alt_tab_current_monitor_only =
+                    !self.config.alt_tab_current_monitor_only;
+                self.save_config(if self.config.alt_tab_current_monitor_only {
+                    "Alt+Tab scoped to active monitor ON"
+                } else {
+                    "Alt+Tab shows windows across all monitors"
+                });
+            }
             HitAction::OpenAppCtxMenu { app_id, x, y } => {
                 self.app_ctx_menu = Some((app_id, x, y));
                 self.needs_redraw = true;
@@ -1790,6 +3247,9 @@ impl SettingsApp {
         action: HitAction,
     ) {
         let accent = self.config.accent_rgb();
+        if self.drawing_content && !self.is_y_visible(y, 56) {
+            return;
+        }
         let w = self.width as i32;
         let h = self.height as i32;
         let card_w = (w - SIDEBAR_W - 60).max(260);
@@ -1877,6 +3337,9 @@ impl SettingsApp {
         target: SliderTarget,
     ) {
         let accent = self.config.accent_rgb();
+        if self.drawing_content && !self.is_y_visible(y, 60) {
+            return;
+        }
         let w = self.width as i32;
         let h = self.height as i32;
         let card_w = (w - SIDEBAR_W - 60).max(260);
@@ -1943,6 +3406,9 @@ impl SettingsApp {
         target: SliderTarget,
     ) {
         let accent = self.config.accent_rgb();
+        if self.drawing_content && !self.is_y_visible(track_y - 12, 28) {
+            return;
+        }
         let w = self.width as i32;
         let h = self.height as i32;
         let track_h = 8;
@@ -1970,11 +3436,13 @@ impl SettingsApp {
             [accent[0], accent[1], accent[2], 245],
         );
         let knob_x = track_x + (track_w as f32 * ratio.clamp(0.0, 1.0)).round() as i32;
+        let knob_min = track_x + 6;
+        let knob_max = (track_x + track_w - 6).max(knob_min);
         fill_circle(
             &mut self.rgba_buf,
             w,
             h,
-            knob_x.clamp(track_x + 6, track_x + track_w - 6),
+            knob_x.clamp(knob_min, knob_max),
             track_y + track_h / 2,
             7,
             [246, 250, 255, 255],
@@ -1999,6 +3467,9 @@ impl SettingsApp {
         action: HitAction,
     ) {
         let accent = self.config.accent_rgb();
+        if self.drawing_content && !self.is_y_visible(y, ch + 2) {
+            return;
+        }
         let w = self.width as i32;
         let h = self.height as i32;
         let rect = HitRect::new(x, y, cw, ch);
@@ -2158,6 +3629,7 @@ impl SettingsApp {
         let card_w = (w - SIDEBAR_W - 60).max(260);
         let mut cy = TITLEBAR_H + 18 - self.scroll_y;
         let content_top = TITLEBAR_H + 4;
+        self.drawing_content = true;
 
         match self.active_tab {
             SettingsTab::Personalize => {
@@ -2308,7 +3780,167 @@ impl SettingsApp {
                 );
                 cy += 68;
 
-                self.draw_section_header(cx, &mut cy, "Taskbar Quick Access Tile Placement");
+                self.draw_section_header(cx, &mut cy, "Wyrównanie listy otwartych aplikacji na pasku (App Alignment)");
+                let align_w = (card_w - 20) / 3;
+                for (i, align) in [
+                    TaskbarAppAlignment::Left,
+                    TaskbarAppAlignment::Center,
+                    TaskbarAppAlignment::Right,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.draw_chip_button(
+                        cx + i as i32 * (align_w + 10),
+                        cy,
+                        align_w,
+                        34,
+                        align.label(),
+                        self.config.taskbar_app_alignment == align,
+                        None,
+                        HitAction::SetTaskbarAppAlignment(align),
+                    );
+                }
+                cy += 46;
+
+                self.draw_section_header(cx, &mut cy, "Zachowanie kafelków po kliknięciu (Dynamic Expansion)");
+                let exp_w = (card_w - 10) / 2;
+                for (i, mode) in [
+                    TaskbarExpansionMode::DynamicInline,
+                    TaskbarExpansionMode::AnchoredPopover,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.draw_chip_button(
+                        cx + i as i32 * (exp_w + 10),
+                        cy,
+                        exp_w,
+                        34,
+                        mode.label(),
+                        self.config.taskbar_expansion_mode == mode,
+                        None,
+                        HitAction::SetTaskbarExpansionMode(mode),
+                    );
+                }
+                cy += 46;
+
+                self.draw_section_header(cx, &mut cy, "Kafelki aplikacji na pasku (Expanded vs Compact Smart)");
+                let style_w = (card_w - 10) / 2;
+                for (i, style) in [
+                    TaskbarAppTileStyle::Expanded,
+                    TaskbarAppTileStyle::CompactSmart,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.draw_chip_button(
+                        cx + i as i32 * (style_w + 10),
+                        cy,
+                        style_w,
+                        34,
+                        style.label(),
+                        self.config.taskbar_app_tile_style == style,
+                        None,
+                        HitAction::SetTaskbarAppTileStyle(style),
+                    );
+                }
+                cy += 46;
+
+                self.draw_section_header(cx, &mut cy, "Pasek zadań na wielu monitorach (Multi-Monitor Taskbar)");
+                let mm_w = (card_w - 20) / 3;
+                for (i, mode) in [
+                    MultiMonitorTaskbarMode::PrimaryOnly,
+                    MultiMonitorTaskbarMode::IndependentAll,
+                    MultiMonitorTaskbarMode::SpannedAcross,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.draw_chip_button(
+                        cx + i as i32 * (mm_w + 10),
+                        cy,
+                        mm_w,
+                        34,
+                        mode.short_label(),
+                        self.config.multi_monitor_taskbar == mode,
+                        None,
+                        HitAction::SetMultiMonitorTaskbar(mode),
+                    );
+                }
+                cy += 42;
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 2,
+                    cy,
+                    card_w - 4,
+                    &format!("Mode: {} · Drag taskbar window buttons with LMB to reorder anytime", self.config.multi_monitor_taskbar.label()),
+                    11.5,
+                    [168, 184, 218, 235],
+                );
+                cy += 22;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Show Only Each Monitor's Open Apps on Its Taskbar",
+                    "Splits open window buttons per monitor when taskbars appear on secondary displays",
+                    self.config.taskbar_per_monitor_windows,
+                    HitAction::ToggleTaskbarPerMonitorWindows,
+                );
+                cy += 64;
+
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Single Quick Tray Only on Rightmost Monitor",
+                    "Shows Wi-Fi, Bluetooth, Brightness, Volume, Clock & Power once on the rightmost bar",
+                    self.config.taskbar_single_tray,
+                    HitAction::ToggleTaskbarSingleTray,
+                );
+                cy += 64;
+
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Dynamic Taskbar Width Matching Open Windows",
+                    "Smoothly shrinks the floating taskbar to hug open apps and expands as windows open",
+                    self.config.taskbar_dynamic_width,
+                    HitAction::ToggleTaskbarDynamicWidth,
+                );
+                cy += 64;
+
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Auto Classic Dock When Non-Game App Expands (Anti-Burn-In)",
+                    "Switches taskbar to full edge-to-edge opaque dark bar when non-game windows maximize",
+                    self.config.dynamic_classic_on_expand,
+                    HitAction::ToggleDynamicClassicOnExpand,
+                );
+                cy += 64;
+
+                self.draw_section_header(cx, &mut cy, "Visible Workspaces Before (+) Expander");
+                let ws_w = (card_w - 20) / 3;
+                for (i, (cnt, lbl)) in [(5usize, "5 Workspaces + (+)"), (6usize, "6 Workspaces + (+)"), (9usize, "All 9 Workspaces")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    self.draw_chip_button(
+                        cx + i as i32 * (ws_w + 10),
+                        cy,
+                        ws_w,
+                        32,
+                        lbl,
+                        self.config.effective_initial_visible_workspaces() == cnt,
+                        None,
+                        HitAction::SetInitialVisibleWorkspaces(cnt),
+                    );
+                }
+                cy += 44;
+
+                self.draw_section_header(cx, &mut cy, "Taskbar Quick Access Tile Placement (lub PPM na pasku -> Odblokuj Drag & Drop)");
                 let tiles_all = self.config.all_taskbar_tiles_ordered();
                 for (tile, visible) in tiles_all {
                     let hidden = !visible;
@@ -2769,6 +4401,133 @@ impl SettingsApp {
                 );
                 cy += 64;
 
+                self.draw_section_header(
+                    cx,
+                    &mut cy,
+                    "OLED Dynamic Brightness & Contrast (LCD / VA Panel -> OLED Look)",
+                );
+                let live_dyn_text = if self.config.dynamic_brightness_mode.is_active() {
+                    format!(
+                        "{} • Scene APL {}% • Dyn Gain {}% • Est. Power Saved ~{}% • Stage: {}",
+                        self.config.dynamic_brightness_mode.label(),
+                        self.display_telemetry.dynamic_scene_apl_pct,
+                        self.display_telemetry.dynamic_gain_pct,
+                        self.display_telemetry.dynamic_power_saved_pct,
+                        self.display_telemetry.idle_dim_stage_label,
+                    )
+                } else {
+                    format!(
+                        "Dynamic shader bypassed (direct scanout) • Stage: {}",
+                        self.display_telemetry.idle_dim_stage_label
+                    )
+                };
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    card_w,
+                    &live_dyn_text,
+                    12.0,
+                    [138, 224, 192, 248],
+                );
+                cy += 22;
+
+                let dm4 = (card_w - 30) / 4;
+                for (i, mode) in DynamicBrightnessMode::ALL.iter().enumerate() {
+                    self.draw_chip_button(
+                        cx + i as i32 * (dm4 + 10),
+                        cy,
+                        dm4,
+                        34,
+                        mode.label(),
+                        self.config.dynamic_brightness_mode == *mode,
+                        None,
+                        HitAction::SetDynamicBrightnessMode(*mode),
+                    );
+                }
+                cy += 42;
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    card_w,
+                    self.config.dynamic_brightness_mode.description(),
+                    11.5,
+                    [172, 190, 222, 235],
+                );
+                cy += 24;
+
+                let dc_lbl = format!(
+                    "{}%",
+                    (self.config.dynamic_contrast_strength * 100.0).round() as i32
+                );
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Samsung Contrast Enhancer (Midtone & Highlight Pop)",
+                    &dc_lbl,
+                    self.config.dynamic_contrast_strength.clamp(0.0, 1.0),
+                    SliderTarget::DynamicContrastStrength,
+                );
+                cy += 64;
+                let bf_lbl = format!(
+                    "{}%",
+                    (self.config.dynamic_black_floor * 100.0).round() as i32
+                );
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "VA True-Black Floor Sink (Cuts Grey Backlight Bleed)",
+                    &bf_lbl,
+                    self.config.dynamic_black_floor.clamp(0.0, 1.0),
+                    SliderTarget::DynamicBlackFloor,
+                );
+                cy += 64;
+                let vb_lbl = format!(
+                    "{}%",
+                    (self.config.dynamic_visibility_boost * 100.0).round() as i32
+                );
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Dynamic Visibility Guard (Keeps Text, HUD & Details Crisp)",
+                    &vb_lbl,
+                    self.config.dynamic_visibility_boost.clamp(0.0, 1.0),
+                    SliderTarget::DynamicVisibilityBoost,
+                );
+                cy += 66;
+                let bl_sub = if self.snapshot.brightness_supported {
+                    format!(
+                        "Automatically scales panel backlight ({}% -> {}%) cleanly when scenes turn dark",
+                        self.snapshot.brightness_pct, self.display_telemetry.effective_backlight_pct
+                    )
+                } else {
+                    "GPU OLED shader saves luminance on dark regions (hardware DDC/sysfs backlight not detected)"
+                        .to_string()
+                };
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Auto Hardware Backlight Power Sync (Sysfs / DDC)",
+                    &bl_sub,
+                    self.config.dynamic_power_backlight_sync,
+                    HitAction::ToggleDynamicBacklightSync,
+                );
+                cy += 62;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Apply Dynamic OLED Contrast in Fullscreen Games",
+                    "Off = zero-latency direct scanout in fullscreen games; On = apply contrast shaping",
+                    self.config.dynamic_brightness_in_games,
+                    HitAction::ToggleDynamicBrightnessInGames,
+                );
+                cy += 64;
+
                 self.draw_section_header(cx, &mut cy, "Idle Screen Dimming & Display Sleep (Energy Saver)");
                 self.painter.draw_text(
                     &mut self.rgba_buf,
@@ -2784,17 +4543,18 @@ impl SettingsApp {
                 cy += 22;
                 let dim_opts: &[(u32, &str)] = &[
                     (0, "Off"),
+                    (30, "30 s"),
                     (60, "1 min"),
                     (300, "5 min"),
                     (600, "10 min"),
                     (900, "15 min"),
                 ];
-                let d5 = (card_w - 32) / 5;
+                let d6 = (card_w - 40) / 6;
                 for (i, (secs, lbl)) in dim_opts.iter().enumerate() {
                     self.draw_chip_button(
-                        cx + i as i32 * (d5 + 8),
+                        cx + i as i32 * (d6 + 8),
                         cy,
-                        d5,
+                        d6,
                         32,
                         lbl,
                         self.config.idle_dim_secs == *secs,
@@ -2802,6 +4562,7 @@ impl SettingsApp {
                         HitAction::SetIdleDimSecs(*secs),
                     );
                 }
+                let d5 = (card_w - 32) / 5;
                 cy += 42;
 
                 self.painter.draw_text(
@@ -2863,6 +4624,26 @@ impl SettingsApp {
                 self.draw_toggle_pill(
                     cx,
                     cy,
+                    "VA Anti-Burnout Guard (3-Stage Ramp + Pixel-Orbit Shift)",
+                    "Progressive Soft-Fade -> Deep Dim -> +/-2px slow pixel orbit & peak-white limiter to stop burn-in",
+                    self.config.va_burnin_guard,
+                    HitAction::ToggleVaBurnInGuard,
+                );
+                cy += 62;
+                let idle_depth_lbl =
+                    format!("{}%", (self.config.idle_dim_level * 100.0).round() as i32);
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Deep Idle Dim Depth (Stage 2 Target Darkness)",
+                    &idle_depth_lbl,
+                    ((self.config.idle_dim_level - 0.40) / 0.54).clamp(0.0, 1.0),
+                    SliderTarget::IdleDimLevel,
+                );
+                cy += 64;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
                     "Prevent Idle Dim / Sleep During Video Playback",
                     "Keeps screen awake while video motion is actively detected",
                     self.config.idle_inhibit_on_video,
@@ -2873,17 +4654,46 @@ impl SettingsApp {
                     cx,
                     cy,
                     "Lock Screen Automatically on Display Sleep",
-                    "Requires login password (or Win+L anytime) after screen powers off",
+                    "Requires login password (or lock shortcut anytime) after screen powers off",
                     self.config.lock_on_sleep,
                     HitAction::ToggleLockOnSleep,
                 );
                 cy += 62;
+                let dm_tool_ok = std::path::Path::new("/usr/bin/dm-tool").exists();
+                let seat_ok = std::env::var_os("XDG_SEAT_PATH").is_some_and(|v| !v.is_empty());
+                let lock_backend_desc = format!(
+                    "{} • {}",
+                    self.config.lock_screen_mode.description(),
+                    if dm_tool_ok && seat_ok {
+                        "dm-tool + LightDM seat ready"
+                    } else if dm_tool_ok {
+                        "dm-tool found (XDG_SEAT_PATH unset -> auto-fallback)"
+                    } else {
+                        "dm-tool missing -> built-in fallback"
+                    }
+                );
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    &format!("Lock Backend: {}", self.config.lock_screen_mode.label()),
+                    &lock_backend_desc,
+                    self.config.lock_screen_mode == LockScreenMode::LightDm,
+                    HitAction::ToggleLockScreenMode,
+                );
+                cy += 62;
+                let lock_sc = self
+                    .config
+                    .effective_shortcut("lock_screen")
+                    .unwrap_or_else(|| "Win+L".to_string());
                 self.draw_chip_button(
                     cx,
                     cy,
                     card_w,
                     34,
-                    "Lock Screen Now (Win+L / Ctrl+Alt+L)",
+                    &format!(
+                        "Lock Screen Now ({lock_sc} -> {})",
+                        self.config.lock_screen_mode.label()
+                    ),
                     false,
                     None,
                     HitAction::LockScreenNow,
@@ -2912,19 +4722,79 @@ impl SettingsApp {
                 cy += 68;
             }
             SettingsTab::Multitasking => {
-                self.draw_section_header(cx, &mut cy, "Workspace Tiling Mode");
+                self.draw_section_header(cx, &mut cy, "Smart Layout Mode Advisor (Live Workspace)");
+                let advice = &self.workspace_telemetry.advice;
+                fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, 86, 12, [20, 29, 49, 236]);
+                stroke_rounded_rect(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    card_w,
+                    86,
+                    12,
+                    1,
+                    [accent[0], accent[1], accent[2], 185],
+                );
+                let out_lbl = if self.workspace_telemetry.focused_output.is_empty() {
+                    "Active Monitor"
+                } else {
+                    self.workspace_telemetry.focused_output.as_str()
+                };
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 14,
+                    cy + 11,
+                    card_w - 235,
+                    &format!("Recommended now: {} ({out_lbl})", advice.recommended_mode.label()),
+                    13.5,
+                    [242, 246, 255, 255],
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 14,
+                    cy + 34,
+                    card_w - 235,
+                    &advice.reason,
+                    11.5,
+                    [184, 198, 228, 240],
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 14,
+                    cy + 56,
+                    card_w - 235,
+                    &format!("Open state: {}", advice.summary),
+                    11.0,
+                    [138, 158, 196, 220],
+                );
+                self.draw_chip_button(
+                    cx + card_w - 208,
+                    cy + 24,
+                    194,
+                    36,
+                    &format!("Apply {}", advice.recommended_mode.short_label()),
+                    self.config.layout_mode == advice.recommended_mode,
+                    None,
+                    HitAction::SetLayoutMode(advice.recommended_mode),
+                );
+                cy += 98;
+
+                self.draw_section_header(cx, &mut cy, "Workspace Tiling Mode (6 Layouts)");
                 let m3 = (card_w - 20) / 3;
-                for (i, mode) in [
-                    LayoutMode::MasterStack,
-                    LayoutMode::Columns,
-                    LayoutMode::Floating,
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                for (i, mode) in LayoutMode::ALL.into_iter().enumerate() {
+                    let row = (i / 3) as i32;
+                    let col = (i % 3) as i32;
                     self.draw_chip_button(
-                        cx + i as i32 * (m3 + 10),
-                        cy,
+                        cx + col * (m3 + 10),
+                        cy + row * 40,
                         m3,
                         34,
                         mode.label(),
@@ -2933,7 +4803,18 @@ impl SettingsApp {
                         HitAction::SetLayoutMode(mode),
                     );
                 }
-                cy += 44;
+                cy += 88;
+
+                self.draw_section_header(cx, &mut cy, "Multi-Monitor Switching & Taskbar Scope");
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Scope Alt+Tab Window Switcher to Current Monitor",
+                    "Quickly cycle only apps opened on your active monitor (toggle anytime inside Alt+Tab too)",
+                    self.config.alt_tab_current_monitor_only,
+                    HitAction::ToggleAltTabMonitorOnly,
+                );
+                cy += 64;
 
                 self.draw_toggle_pill(
                     cx,
@@ -3070,128 +4951,797 @@ impl SettingsApp {
                     self.config.gap_px as f32 / 28.0,
                     SliderTarget::WindowGap,
                 );
+                cy += 66;
+                let (min_w, min_h) = self.config.effective_min_window_size();
+                let mw_val = format!("{min_w} px");
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Minimum Window Width (Prevents Electron/Discord UI Collapse)",
+                    &mw_val,
+                    ((min_w - 160) as f32 / 740.0).clamp(0.0, 1.0),
+                    SliderTarget::MinWindowWidth,
+                );
+                cy += 66;
+                let mh_val = format!("{min_h} px");
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Minimum Window Height Floor",
+                    &mh_val,
+                    ((min_h - 120) as f32 / 580.0).clamp(0.0, 1.0),
+                    SliderTarget::MinWindowHeight,
+                );
                 cy += 70;
 
-                self.draw_section_header(cx, &mut cy, "Multitasking Shortcut Reference");
-                let lines = [
-                    "Win (tap) -> Start Menu    |  Win+L -> Lock Screen  |  Win+X -> Power Menu",
-                    "Win+Tab -> Task View       |  Win+Shift+M -> Move Window Next Monitor",
-                    "Win+Left / Right -> Snap Half  |  Win+Up -> Expand   |  Win+Down -> Shrink / Minimize",
-                    "Win+D -> Show Desktop      |  Win+E -> Files    |  Win+I -> Velox Settings",
-                    "Alt+Tab -> Window Switcher |  Ctrl+Win+Left/Right -> Switch Workspace | Alt+F4 -> Close",
+                // --- MODULE 1: Keyboard / Layout Language Section (Dynamic System XKB Catalog) ---
+                self.draw_section_header(cx, &mut cy, "Klawiatura / Język układu (XKB Layouts)");
+                let catalog = system_xkb_catalog();
+                let active_code = self.config.kb_layout.trim().to_string();
+                let active_desc = layout_display_name(&active_code);
+                let active_var = if self.config.kb_variant.trim().is_empty() {
+                    if active_code == "pl" {
+                        "Polski (programisty — domyślny)".to_string()
+                    } else {
+                        "Domyślny (Standard)".to_string()
+                    }
+                } else {
+                    self.config.kb_variant.clone()
+                };
+                let all_active_csv = self.config.effective_kb_layouts_csv();
+
+                fill_rounded_rect(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    card_w,
+                    58,
+                    11,
+                    [20, 29, 49, 232],
+                );
+                stroke_rounded_rect(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    card_w,
+                    58,
+                    11,
+                    1,
+                    [accent[0], accent[1], accent[2], 170],
+                );
+                let summary_line1 = format!("Aktywny układ: {}  •  Wariant: {}", active_desc, active_var);
+                let summary_line2 = format!(
+                    "Skonfigurowane układy: [{}]  •  Polskie znaki AltGr (ą, ć, ę, ł, ń, ó, ś, ź, ż) aktywne",
+                    all_active_csv
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 14,
+                    cy + 10,
+                    card_w - 170,
+                    &summary_line1,
+                    13.0,
+                    [238, 245, 255, 255],
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 14,
+                    cy + 31,
+                    card_w - 170,
+                    &summary_line2,
+                    11.0,
+                    [156, 178, 214, 240],
+                );
+                if self.config.active_kb_layout_list().len() > 1 {
+                    self.draw_chip_button(
+                        cx + card_w - 150,
+                        cy + 13,
+                        138,
+                        32,
+                        "Przełącz układ",
+                        true,
+                        None,
+                        HitAction::CycleKbLayoutNow,
+                    );
+                }
+                cy += 68;
+
+                // Search input across all system XKB layouts
+                let kb_search_w = if self.kb_search_query.is_empty() {
+                    card_w
+                } else {
+                    card_w - 82
+                };
+                let kb_query_val = self.kb_search_query.clone();
+                self.draw_text_input(
+                    cx,
+                    cy,
+                    kb_search_w,
+                    &format!(
+                        "Szukaj języka / układu klawiatury (wczytano {} układów z systemu XKB)",
+                        catalog.layouts.len()
+                    ),
+                    &kb_query_val,
+                    "Wpisz np. pl, polski, english, us, german, de, ukrainian, dvorak...",
+                    AppTextField::KbLayoutSearch,
+                );
+                if !self.kb_search_query.is_empty() {
+                    self.draw_chip_button(
+                        cx + card_w - 74,
+                        cy + 17,
+                        74,
+                        30,
+                        "Wyczyść",
+                        false,
+                        None,
+                        HitAction::ClearKbLayoutSearch,
+                    );
+                }
+                cy += 56;
+
+                let q_kb = self.kb_search_query.trim().to_ascii_lowercase();
+                let filtered_layouts: Vec<_> = catalog
+                    .layouts
+                    .iter()
+                    .filter(|l| {
+                        if q_kb.is_empty() {
+                            return true;
+                        }
+                        l.code.to_ascii_lowercase().contains(&q_kb)
+                            || l.description.to_ascii_lowercase().contains(&q_kb)
+                            || l.variants
+                                .iter()
+                                .any(|v| v.description.to_ascii_lowercase().contains(&q_kb))
+                    })
+                    .collect();
+
+                let per_page = 8usize;
+                let total_pages = ((filtered_layouts.len() + per_page - 1) / per_page).max(1);
+                let cur_page = self.kb_layout_page.min(total_pages - 1);
+                let start_idx = cur_page * per_page;
+
+                for layout in filtered_layouts.iter().skip(start_idx).take(per_page) {
+                    let is_primary = self.config.kb_layout.trim().eq_ignore_ascii_case(&layout.code);
+                    let is_extra = self
+                        .config
+                        .kb_extra_layouts
+                        .iter()
+                        .any(|c| c.trim().eq_ignore_ascii_case(&layout.code));
+                    let row_w = card_w - 122;
+                    let lbl = format!(
+                        "{} ({}){}",
+                        layout.description,
+                        layout.code,
+                        if is_primary { "  [Główny]" } else { "" }
+                    );
+                    self.draw_chip_button(
+                        cx,
+                        cy,
+                        row_w,
+                        32,
+                        &lbl,
+                        is_primary,
+                        if is_primary {
+                            Some([52, 211, 153])
+                        } else {
+                            None
+                        },
+                        HitAction::SetKbLayout(layout.code.clone()),
+                    );
+                    let extra_lbl = if is_primary {
+                        "Aktywny"
+                    } else if is_extra {
+                        "✓ Dodatkowy"
+                    } else {
+                        "+ Dodatkowy"
+                    };
+                    self.draw_chip_button(
+                        cx + row_w + 8,
+                        cy,
+                        114,
+                        32,
+                        extra_lbl,
+                        is_extra,
+                        None,
+                        HitAction::ToggleExtraKbLayout(layout.code.clone()),
+                    );
+                    cy += 38;
+                }
+
+                if total_pages > 1 {
+                    let nav_w = 130;
+                    self.draw_chip_button(
+                        cx,
+                        cy,
+                        nav_w,
+                        28,
+                        "< Poprzednia",
+                        cur_page > 0,
+                        None,
+                        HitAction::StepKbLayoutPage(-1),
+                    );
+                    let page_txt = format!(
+                        "Strona {} / {} ({} układów)",
+                        cur_page + 1,
+                        total_pages,
+                        filtered_layouts.len()
+                    );
+                    self.painter.draw_text(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        cx + nav_w + 16,
+                        cy + 7,
+                        card_w - nav_w * 2 - 32,
+                        &page_txt,
+                        11.5,
+                        [180, 198, 228, 240],
+                    );
+                    self.draw_chip_button(
+                        cx + card_w - nav_w,
+                        cy,
+                        nav_w,
+                        28,
+                        "Następna >",
+                        cur_page + 1 < total_pages,
+                        None,
+                        HitAction::StepKbLayoutPage(1),
+                    );
+                    cy += 38;
+                }
+
+                // Variant selector for the active primary layout
+                if let Some(active_layout_info) = catalog
+                    .layouts
+                    .iter()
+                    .find(|l| l.code.eq_ignore_ascii_case(&active_code))
+                {
+                    self.draw_section_header(
+                        cx,
+                        &mut cy,
+                        &format!("Wariant układu ({})", active_layout_info.code),
+                    );
+                    let vcols = 2i32;
+                    let vbw = (card_w - 8) / vcols;
+                    for (vi, var) in active_layout_info.variants.iter().take(10).enumerate() {
+                        let r = (vi as i32) / vcols;
+                        let c = (vi as i32) % vcols;
+                        let is_sel = self.config.kb_variant.trim() == var.code;
+                        let vlabel = if var.code.is_empty() {
+                            var.description.clone()
+                        } else {
+                            format!("{} ({})", var.description, var.code)
+                        };
+                        self.draw_chip_button(
+                            cx + c * (vbw + 8),
+                            cy + r * 36,
+                            vbw,
+                            30,
+                            &vlabel,
+                            is_sel,
+                            None,
+                            HitAction::SetKbVariant(var.code.clone()),
+                        );
+                    }
+                    let vrows = ((active_layout_info.variants.len().min(10) as i32 + vcols - 1)
+                        / vcols)
+                        .max(1);
+                    cy += vrows * 36 + 10;
+                }
+
+                // Keyboard layout switch shortcut options
+                self.draw_section_header(cx, &mut cy, "Skrót przełączania układów klawiatury");
+                let opt_presets: &[(&str, &str)] = &[
+                    ("grp:alt_shift_toggle", "Alt + Shift"),
+                    ("grp:win_space_toggle", "Win + Space"),
+                    ("grp:ctrl_shift_toggle", "Ctrl + Shift"),
+                    ("grp:caps_toggle", "Caps Lock"),
                 ];
-                let box_h = lines.len() as i32 * 20 + 18;
-                fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, box_h, 11, [18, 27, 46, 225]);
-                for (idx, line) in lines.iter().enumerate() {
+                let ocols = 4i32;
+                let obw = (card_w - (ocols - 1) * 8) / ocols;
+                for (oi, (opt_code, opt_lbl)) in opt_presets.iter().enumerate() {
+                    let is_sel = self.config.kb_options.trim() == *opt_code;
+                    self.draw_chip_button(
+                        cx + (oi as i32) * (obw + 8),
+                        cy,
+                        obw,
+                        32,
+                        opt_lbl,
+                        is_sel,
+                        None,
+                        HitAction::SetKbOptions((*opt_code).to_string()),
+                    );
+                }
+                cy += 44;
+
+                self.draw_section_header(
+                    cx,
+                    &mut cy,
+                    "Global & Multitasking Shortcuts (Click Any Shortcut to Rebind)",
+                );
+                let custom_count = self.config.custom_shortcuts.len();
+                let banner_h = 40;
+                if !self.drawing_content || self.is_y_visible(cy, banner_h) {
+                    fill_rounded_rect(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        cx,
+                        cy,
+                        card_w,
+                        banner_h,
+                        10,
+                        [18, 27, 46, 232],
+                    );
+                    stroke_rounded_rect(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        cx,
+                        cy,
+                        card_w,
+                        banner_h,
+                        10,
+                        1,
+                        if self.capturing_shortcut_id.is_some() {
+                            [accent[0], accent[1], accent[2], 215]
+                        } else {
+                            [62, 82, 120, 110]
+                        },
+                    );
+                    let banner_txt = if let Some(ref cap_id) = self.capturing_shortcut_id {
+                        let lbl = SHORTCUT_CATALOG
+                            .iter()
+                            .find(|s| s.id == cap_id)
+                            .map(|s| s.label)
+                            .unwrap_or(cap_id.as_str());
+                        format!("Listening for '{lbl}': press new key combination now (Esc cancels)")
+                    } else {
+                        format!(
+                            "All defaults remain active unless rebound • {} custom override(s)",
+                            custom_count
+                        )
+                    };
                     self.painter.draw_text(
                         &mut self.rgba_buf,
                         w,
                         h,
                         cx + 12,
-                        cy + 10 + idx as i32 * 20,
-                        card_w - 24,
-                        line,
+                        cy + 13,
+                        card_w - 196,
+                        &banner_txt,
                         11.5,
-                        [184, 202, 232, 240],
+                        if self.capturing_shortcut_id.is_some() {
+                            [130, 224, 255, 255]
+                        } else {
+                            [184, 202, 232, 240]
+                        },
                     );
                 }
-                cy += box_h + 16;
+                self.draw_chip_button(
+                    cx + card_w - 172,
+                    cy + 6,
+                    162,
+                    28,
+                    "Reset All Defaults",
+                    custom_count > 0,
+                    None,
+                    HitAction::ResetAllShortcuts,
+                );
+                cy += banner_h + 10;
+
+                let mut categories: Vec<&'static str> = Vec::new();
+                for spec in SHORTCUT_CATALOG {
+                    if !categories.contains(&spec.category) {
+                        categories.push(spec.category);
+                    }
+                }
+                let cols = if card_w >= 640 { 2 } else { 1 };
+                let col_w = if cols == 2 { (card_w - 10) / 2 } else { card_w };
+                let row_h = 38;
+                for cat in categories {
+                    if !self.drawing_content || self.is_y_visible(cy, 20) {
+                        self.painter.draw_text(
+                            &mut self.rgba_buf,
+                            w,
+                            h,
+                            cx + 2,
+                            cy + 2,
+                            card_w,
+                            cat,
+                            11.5,
+                            [152, 184, 236, 240],
+                        );
+                    }
+                    cy += 22;
+                    let items: Vec<_> = SHORTCUT_CATALOG
+                        .iter()
+                        .filter(|s| s.category == cat)
+                        .collect();
+                    for (idx, spec) in items.iter().enumerate() {
+                        let r = (idx as i32) / cols;
+                        let c = (idx as i32) % cols;
+                        let bx = cx + c * (col_w + 10);
+                        let by = cy + r * (row_h + 6);
+                        let capturing =
+                            self.capturing_shortcut_id.as_deref() == Some(spec.id);
+                        let customized = self.config.is_shortcut_customized(spec.id);
+                        let combo = self
+                            .config
+                            .effective_shortcut(spec.id)
+                            .unwrap_or_else(|| spec.default_combo.to_string());
+                        if !self.drawing_content || self.is_y_visible(by, row_h + 2) {
+                            fill_rounded_rect(
+                                &mut self.rgba_buf,
+                                w,
+                                h,
+                                bx,
+                                by,
+                                col_w,
+                                row_h,
+                                9,
+                                if capturing {
+                                    [24, 38, 68, 244]
+                                } else {
+                                    [18, 26, 44, 224]
+                                },
+                            );
+                            stroke_rounded_rect(
+                                &mut self.rgba_buf,
+                                w,
+                                h,
+                                bx,
+                                by,
+                                col_w,
+                                row_h,
+                                9,
+                                1,
+                                if capturing {
+                                    [accent[0], accent[1], accent[2], 235]
+                                } else if customized {
+                                    [accent[0], accent[1], accent[2], 145]
+                                } else {
+                                    [58, 76, 112, 95]
+                                },
+                            );
+                            let reset_w = if customized && !capturing { 50 } else { 0 };
+                            let pill_txt = if capturing {
+                                "Press keys...".to_string()
+                            } else {
+                                combo
+                            };
+                            let pill_w = (self.painter.measure_text(&pill_txt, 11.5) + 22)
+                                .clamp(90, (col_w / 2).max(112));
+                            let pill_x = bx + col_w - 8 - reset_w - (if reset_w > 0 { 6 } else { 0 }) - pill_w;
+                            self.painter.draw_text(
+                                &mut self.rgba_buf,
+                                w,
+                                h,
+                                bx + 11,
+                                by + 12,
+                                (pill_x - bx - 16).max(60),
+                                spec.label,
+                                11.5,
+                                [230, 238, 252, 255],
+                            );
+                            let pill_rect = HitRect::new(pill_x, by + 6, pill_w, 26);
+                            let pill_hover = self.hovered_rect(pill_rect);
+                            fill_rounded_rect(
+                                &mut self.rgba_buf,
+                                w,
+                                h,
+                                pill_rect.x,
+                                pill_rect.y,
+                                pill_rect.w,
+                                pill_rect.h,
+                                7,
+                                if capturing {
+                                    [accent[0], accent[1], accent[2], 230]
+                                } else if customized {
+                                    [accent[0], accent[1], accent[2], 165]
+                                } else if pill_hover {
+                                    [46, 62, 98, 235]
+                                } else {
+                                    [30, 42, 68, 230]
+                                },
+                            );
+                            self.painter.draw_text(
+                                &mut self.rgba_buf,
+                                w,
+                                h,
+                                pill_rect.x + 10,
+                                pill_rect.y + 7,
+                                pill_rect.w - 16,
+                                &pill_txt,
+                                11.2,
+                                [246, 250, 255, 255],
+                            );
+                            self.hit_regions.push(HitRegion {
+                                rect: pill_rect,
+                                action: HitAction::StartCaptureShortcut(spec.id.to_string()),
+                            });
+                            if reset_w > 0 {
+                                let rx = bx + col_w - 8 - reset_w;
+                                let r_rect = HitRect::new(rx, by + 6, reset_w, 26);
+                                let r_hover = self.hovered_rect(r_rect);
+                                fill_rounded_rect(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    r_rect.x,
+                                    r_rect.y,
+                                    r_rect.w,
+                                    r_rect.h,
+                                    7,
+                                    if r_hover {
+                                        [86, 52, 66, 235]
+                                    } else {
+                                        [46, 36, 52, 215]
+                                    },
+                                );
+                                self.painter.draw_text(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    r_rect.x + 8,
+                                    r_rect.y + 7,
+                                    r_rect.w - 12,
+                                    "Reset",
+                                    10.5,
+                                    [242, 224, 230, 255],
+                                );
+                                self.hit_regions.push(HitRegion {
+                                    rect: r_rect,
+                                    action: HitAction::ResetShortcut(spec.id.to_string()),
+                                });
+                            }
+                        }
+                    }
+                    let rows = ((items.len() as i32) + cols - 1) / cols;
+                    cy += rows * (row_h + 6) + 8;
+                }
+                cy += 8;
             }
             SettingsTab::Audio => {
-                let (out_vol, out_muted) = self.snapshot.default_output_vol();
-                let (in_vol, in_muted) = self.snapshot.default_input_vol();
-
-                self.draw_section_header(cx, &mut cy, "Master Output & Microphone Levels");
-                let out_lbl = if out_muted {
-                    format!("{out_vol}% (MUTED)")
-                } else {
-                    format!("{out_vol}%")
-                };
-                self.draw_slider_row(
-                    cx,
-                    cy,
-                    "Default Output Volume",
-                    &out_lbl,
-                    out_vol as f32 / 100.0,
-                    SliderTarget::MasterOutVolume,
-                );
-                cy += 64;
-                let in_lbl = if in_muted {
-                    format!("{in_vol}% (MUTED)")
-                } else {
-                    format!("{in_vol}%")
-                };
-                self.draw_slider_row(
-                    cx,
-                    cy,
-                    "Default Microphone Input Gain",
-                    &in_lbl,
-                    in_vol as f32 / 100.0,
-                    SliderTarget::MasterInVolume,
-                );
-                cy += 64;
-
-                let m2 = (card_w - 10) / 2;
-                let out_name = if self.snapshot.default_sink.is_empty() {
-                    "@DEFAULT_SINK@".to_string()
-                } else {
-                    self.snapshot.default_sink.clone()
-                };
-                let in_name = if self.snapshot.default_source.is_empty() {
-                    "@DEFAULT_SOURCE@".to_string()
-                } else {
-                    self.snapshot.default_source.clone()
-                };
-                self.draw_chip_button(
-                    cx,
-                    cy,
-                    m2,
-                    32,
-                    if out_muted { "Unmute Speakers" } else { "Mute Speakers" },
-                    out_muted,
-                    None,
-                    HitAction::ToggleOutMute(out_name),
-                );
-                self.draw_chip_button(
-                    cx + m2 + 10,
-                    cy,
-                    m2,
-                    32,
-                    if in_muted { "Unmute Mic" } else { "Mute Mic" },
-                    in_muted,
-                    None,
-                    HitAction::ToggleInMute(in_name),
-                );
+                let sub_tabs = AudioStudioSubTab::ALL;
+                let st_gap = 8;
+                let st_w = (card_w - st_gap * (sub_tabs.len() as i32 - 1)) / sub_tabs.len() as i32;
+                for (si, sub) in sub_tabs.into_iter().enumerate() {
+                    self.draw_chip_button(
+                        cx + si as i32 * (st_w + st_gap),
+                        cy,
+                        st_w,
+                        32,
+                        sub.label(),
+                        self.audio_subtab == sub,
+                        None,
+                        HitAction::SetAudioSubTab(sub),
+                    );
+                }
                 cy += 42;
 
-                self.draw_toggle_pill(
-                    cx,
-                    cy,
-                    "Auto-Route Apps by Role (Comms vs Playback)",
-                    "Route Discord/Zoom calls to Comms headset and media players to Playback output",
-                    self.config.auto_route_audio_roles,
-                    HitAction::ToggleAutoRouteAudio,
-                );
-                cy += 64;
-
-                self.draw_section_header(cx, &mut cy, "Output Devices, Volume & Role Assignment");
-                self.draw_audio_device_cards(cx, &mut cy, card_w, false);
-                if self.snapshot.sinks.iter().any(|s| !s.disabled) {
+                if !self.config.audio_dsp_enabled {
                     self.draw_chip_button(
                         cx,
                         cy,
-                        210,
+                        card_w,
+                        36,
+                        "DSP Engine is Currently BYPASSED — Click Here to Enable Audiophile DSP & Hear Tweaks",
+                        true,
+                        Some([236, 134, 52]),
+                        HitAction::ToggleDspEnabled,
+                    );
+                    cy += 44;
+                }
+
+                let show_master_vol = matches!(
+                    self.audio_subtab,
+                    AudioStudioSubTab::AllOverview | AudioStudioSubTab::EqRouting
+                );
+                let show_routing = show_master_vol;
+
+                if show_master_vol {
+                    let max_vol = self.config.max_hardware_volume_pct().max(1) as f32;
+                    let (out_vol, out_muted) = self.snapshot.default_output_vol();
+                    let (in_vol, in_muted) = self.snapshot.default_input_vol();
+
+                    self.draw_section_header(cx, &mut cy, "Master Output (Destination Volume) & Microphone Levels");
+                    let out_lbl = if out_muted {
+                        format!("{out_vol}% (MUTED)")
+                    } else {
+                        format!("{out_vol}% Dest")
+                    };
+                    self.draw_slider_row(
+                        cx,
+                        cy,
+                        "Destination Output Volume (Dynamic Reserve Stays Transparent)",
+                        &out_lbl,
+                        out_vol as f32 / max_vol,
+                        SliderTarget::MasterOutVolume,
+                    );
+                    cy += 64;
+                    let in_lbl = if in_muted {
+                        format!("{in_vol}% (MUTED)")
+                    } else {
+                        format!("{in_vol}%")
+                    };
+                    self.draw_slider_row(
+                        cx,
+                        cy,
+                        "Default Microphone Input Gain",
+                        &in_lbl,
+                        in_vol as f32 / max_vol,
+                        SliderTarget::MasterInVolume,
+                    );
+                    cy += 64;
+
+                    let m2 = (card_w - 10) / 2;
+                    let out_name = self.snapshot.resolve_sink_target_name("@DEFAULT_SINK@");
+                    let in_name = if self.snapshot.default_source.is_empty() {
+                        "@DEFAULT_SOURCE@".to_string()
+                    } else {
+                        self.snapshot.default_source.clone()
+                    };
+                    self.draw_chip_button(
+                        cx,
+                        cy,
+                        m2,
+                        32,
+                        if out_muted { "Unmute Speakers" } else { "Mute Speakers" },
+                        out_muted,
+                        None,
+                        HitAction::ToggleOutMute(out_name),
+                    );
+                    self.draw_chip_button(
+                        cx + m2 + 10,
+                        cy,
+                        m2,
+                        32,
+                        if in_muted { "Unmute Mic" } else { "Mute Mic" },
+                        in_muted,
+                        None,
+                        HitAction::ToggleInMute(in_name),
+                    );
+                    cy += 42;
+
+                    self.draw_toggle_pill(
+                        cx,
+                        cy,
+                        "Zero-Clipping Safe 100% Volume Cap",
+                        "Prevent PipeWire >100% digital overdrive so bass/peaks remain undistorted (recommended ON)",
+                        self.config.audio_prevent_clipping,
+                        HitAction::TogglePreventClipping,
+                    );
+                    cy += 64;
+                }
+
+                self.draw_audiophile_dsp_console(cx, &mut cy, card_w);
+
+                if show_routing {
+                    self.draw_toggle_pill(
+                        cx,
+                        cy,
+                        "Auto-Route Apps by Role (Comms vs Playback)",
+                        "Route Discord/TeamSpeak/Teams/Meet/Zoom calls & mics to Comms and media apps to Playback",
+                        self.config.auto_route_audio_roles,
+                        HitAction::ToggleAutoRouteAudio,
+                    );
+                    cy += 64;
+
+                    self.draw_toggle_pill(
+                        cx,
+                        cy,
+                        "Virtual System Devices (Comms: <dev> / Playback: <dev>)",
+                        "Expose dedicated Comms & Playback virtual outputs + mics for apps & mixers",
+                        self.config.enable_virtual_role_devices,
+                        HitAction::ToggleVirtualRoleDevices,
+                    );
+                    cy += 64;
+
+                if !self.snapshot.bt_audio_devices.is_empty() {
+                    self.draw_section_header(cx, &mut cy, "Connected Bluetooth Audio Devices");
+                    for bt in self.snapshot.bt_audio_devices.clone() {
+                        if self.drawing_content && !self.is_y_visible(cy, 88) {
+                            cy += 94;
+                            continue;
+                        }
+                        fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, 86, 10, [20, 30, 52, 232]);
+                        stroke_rounded_rect(
+                            &mut self.rgba_buf,
+                            w,
+                            h,
+                            cx,
+                            cy,
+                            card_w,
+                            86,
+                            10,
+                            1,
+                            [accent[0], accent[1], accent[2], 145],
+                        );
+                        self.painter.draw_text(
+                            &mut self.rgba_buf,
+                            w,
+                            h,
+                            cx + 12,
+                            cy + 10,
+                            card_w - 24,
+                            &bt.name,
+                            13.0,
+                            [240, 246, 255, 255],
+                        );
+                        let bt_key = canonical_audio_device_key(&format!(
+                            "bluez_output.{}",
+                            bt.mac.replace(':', "_")
+                        ));
+                        let bt_pref = self
+                            .config
+                            .audio_device_states
+                            .get(&bt_key)
+                            .and_then(|s| s.bt_preferred_mode.as_deref())
+                            .or_else(|| self.snapshot.bt_preferred_modes.get(&bt_key).map(String::as_str))
+                            .unwrap_or("auto")
+                            .to_string();
+                        let modes = [
+                            ("Auto", "auto", bt.has_audio && bt.has_mic),
+                            ("Mic + Audio", "mic_audio", bt.has_audio && bt.has_mic),
+                            ("HD Stereo", "audio_only", bt.has_audio),
+                            ("Mic Only", "mic_only", bt.has_mic),
+                        ];
+                        let mw = (card_w - 48) / 4;
+                        for (mi, (lbl, mode_key, avail)) in modes.into_iter().enumerate() {
+                            let active = if mode_key == "auto" {
+                                bt_pref == "auto"
+                            } else {
+                                bt.active_mode == mode_key
+                            };
+                            let check = if active { "✓\u{FE0E} " } else if !avail { "(n/a) " } else { "" };
+                            self.draw_chip_button(
+                                cx + 12 + mi as i32 * (mw + 8),
+                                cy + 40,
+                                mw,
+                                32,
+                                &format!("{check}{lbl}"),
+                                active,
+                                None,
+                                HitAction::ApplyBluetoothAudioMode {
+                                    mac: bt.mac.clone(),
+                                    name: bt.name.clone(),
+                                    mode: mode_key.to_string(),
+                                },
+                            );
+                        }
+                        cy += 94;
+                    }
+                }
+
+                self.draw_section_header(cx, &mut cy, "Output Devices, Volume & Comms/Playback Assignment");
+                self.draw_audio_device_cards(cx, &mut cy, card_w, false);
+
+                self.draw_section_header(cx, &mut cy, "Input Devices (Microphones), Gain & Comms/Playback Role");
+                self.draw_audio_device_cards(cx, &mut cy, card_w, true);
+                if self.snapshot.visible_sinks().next().is_some()
+                    || self.snapshot.visible_sources().next().is_some()
+                {
+                    self.draw_chip_button(
+                        cx,
+                        cy,
+                        236,
                         30,
-                        "Clear Role Overrides",
+                        "Clear Output & Mic Role Overrides",
                         false,
                         None,
                         HitAction::ClearRoles,
                     );
                     cy += 40;
                 }
-
-                self.draw_section_header(cx, &mut cy, "Input Devices (Microphones) & Gain");
-                self.draw_audio_device_cards(cx, &mut cy, card_w, true);
 
                 // Collect disabled output & input devices so users can re-enable them cleanly.
                 let mut disabled_items: Vec<(bool, String, String)> = Vec::new();
@@ -3296,6 +5846,7 @@ impl SettingsApp {
                         );
                     }
                     for stream in self.snapshot.source_outputs.clone() {
+                        let role = if stream.is_comms { "Comms Mic" } else { "Playback Mic" };
                         let dev_desc = self
                             .snapshot
                             .sources
@@ -3309,13 +5860,118 @@ impl SettingsApp {
                             card_w,
                             true,
                             stream.index,
-                            &format!("{} (Capture)", stream.app_name),
+                            &format!("{} ({role})", stream.app_name),
                             stream.volume_pct,
                             stream.muted,
                             &dev_desc,
                         );
                     }
                 }
+
+                self.draw_section_header(cx, &mut cy, "App Category Overrides (Comms vs Playback)");
+                let mut role_rows: Vec<(String, String, bool)> = Vec::new();
+                let mut push_role_app = |display: &str, key_src: &str, auto_comms: bool| {
+                    let key = Config::normalize_audio_app_key(key_src);
+                    if key.is_empty() || role_rows.iter().any(|(k, _, _)| k == &key) {
+                        return;
+                    }
+                    role_rows.push((key, display.to_string(), auto_comms));
+                };
+                for st in self.snapshot.sink_inputs.iter().chain(self.snapshot.source_outputs.iter()) {
+                    let key_src = if st.app_binary.is_empty() {
+                        st.app_name.as_str()
+                    } else {
+                        st.app_binary.as_str()
+                    };
+                    push_role_app(&st.app_name, key_src, st.auto_is_comms);
+                }
+                for (name, auto_c) in [
+                    ("Discord", true),
+                    ("Vesktop", true),
+                    ("TeamSpeak", true),
+                    ("Microsoft Teams", true),
+                    ("Zoom", true),
+                    ("Slack", true),
+                    ("Telegram Desktop", true),
+                    ("Signal", true),
+                    ("OBS Studio", false),
+                    ("Spotify", false),
+                    ("Chromium", false),
+                    ("Firefox", false),
+                    ("Zen Browser", false),
+                ] {
+                    push_role_app(name, name, auto_c);
+                }
+                for (k, _) in &self.config.audio_app_role_overrides {
+                    if !role_rows.iter().any(|(rk, _, _)| rk == k) {
+                        role_rows.push((k.clone(), k.clone(), false));
+                    }
+                }
+                for (app_key, label, auto_comms) in role_rows {
+                    if self.drawing_content && !self.is_y_visible(cy, 44) {
+                        cy += 48;
+                        continue;
+                    }
+                    let ov = self.config.audio_app_role_overrides.get(&app_key).cloned();
+                    fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, 42, 9, [19, 27, 46, 224]);
+                    let auto_lbl = if auto_comms { "Auto: Comms" } else { "Auto: Playback" };
+                    let text_line = format!("{label}  •  {auto_lbl}");
+                    let btn_w = 74;
+                    let right_zone = btn_w * 3 + 16;
+                    self.painter.draw_text(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        cx + 12,
+                        cy + 14,
+                        card_w - right_zone - 24,
+                        &text_line,
+                        12.0,
+                        [236, 242, 255, 255],
+                    );
+                    let bx = cx + card_w - right_zone - 8;
+                    self.draw_chip_button(
+                        bx,
+                        cy + 7,
+                        btn_w,
+                        28,
+                        "Auto",
+                        ov.is_none(),
+                        None,
+                        HitAction::SetAppAudioRoleOverride {
+                            app_key: app_key.clone(),
+                            role: None,
+                        },
+                    );
+                    self.draw_chip_button(
+                        bx + btn_w + 6,
+                        cy + 7,
+                        btn_w,
+                        28,
+                        "Comms",
+                        ov.as_deref() == Some("comms"),
+                        Some([52, 211, 153]),
+                        HitAction::SetAppAudioRoleOverride {
+                            app_key: app_key.clone(),
+                            role: Some("comms".to_string()),
+                        },
+                    );
+                    self.draw_chip_button(
+                        bx + (btn_w + 6) * 2,
+                        cy + 7,
+                        btn_w,
+                        28,
+                        "Playback",
+                        ov.as_deref() == Some("playback"),
+                        Some([66, 135, 245]),
+                        HitAction::SetAppAudioRoleOverride {
+                            app_key,
+                            role: Some("playback".to_string()),
+                        },
+                    );
+                    cy += 48;
+                }
+                } // end if show_routing
             }
             SettingsTab::NetworkPower => {
                 self.draw_section_header(cx, &mut cy, "Wireless & Bluetooth");
@@ -3328,22 +5984,325 @@ impl SettingsApp {
                     HitAction::ToggleWifi,
                 );
                 cy += 62;
+                let bt_sub = if !self.snapshot.bt_status_msg.is_empty() {
+                    self.snapshot.bt_status_msg.clone()
+                } else if self.snapshot.bluetooth_on
+                    && !self.snapshot.bluetooth_connected_device.is_empty()
+                {
+                    self.snapshot.bluetooth_connected_device.clone()
+                } else if self.snapshot.bluetooth_on {
+                    "Bluetooth controller powered ON".to_string()
+                } else {
+                    "Bluetooth controller powered OFF".to_string()
+                };
+                let bt_on = self.snapshot.bluetooth_on;
                 self.draw_toggle_pill(
                     cx,
                     cy,
                     "Bluetooth Radio",
-                    if self.snapshot.bluetooth_on {
-                        "Bluetooth controller powered ON"
-                    } else {
-                        "Bluetooth controller powered OFF"
-                    },
-                    self.snapshot.bluetooth_on,
+                    &bt_sub,
+                    bt_on,
                     HitAction::ToggleBluetooth,
                 );
-                cy += 64;
+                cy += 60;
+                self.draw_chip_button(
+                    cx,
+                    cy,
+                    168,
+                    30,
+                    if self.snapshot.bt_scanning {
+                        "Scanning Bluetooth..."
+                    } else {
+                        "Scan Bluetooth Devices"
+                    },
+                    self.snapshot.bt_scanning,
+                    Some([74, 178, 252]),
+                    HitAction::ScanBluetooth,
+                );
+                cy += 38;
+                if let Some(ref prompt) = self.snapshot.bt_pairing_prompt.clone() {
+                    match &prompt.kind {
+                        BtPairingPromptKind::ConfirmPasskey(passkey) => {
+                            if self.drawing_content && self.is_y_visible(cy, 76) {
+                                fill_rounded_rect(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    cx,
+                                    cy,
+                                    card_w,
+                                    72,
+                                    10,
+                                    [24, 36, 62, 238],
+                                );
+                                stroke_rounded_rect(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    cx,
+                                    cy,
+                                    card_w,
+                                    72,
+                                    10,
+                                    1,
+                                    [accent[0], accent[1], accent[2], 210],
+                                );
+                                self.painter.draw_text(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    cx + 14,
+                                    cy + 10,
+                                    card_w - 220,
+                                    &format!("Confirm Pairing · {}", prompt.device_name),
+                                    13.0,
+                                    [242, 247, 255, 255],
+                                );
+                                self.painter.draw_text(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    cx + 14,
+                                    cy + 34,
+                                    card_w - 220,
+                                    &format!("Passkey / PIN on device: {passkey}"),
+                                    14.0,
+                                    [114, 238, 184, 255],
+                                );
+                            }
+                            self.draw_chip_button(
+                                cx + card_w - 196,
+                                cy + 20,
+                                84,
+                                32,
+                                "Decline",
+                                false,
+                                None,
+                                HitAction::RespondBtPairing {
+                                    prompt_id: prompt.id,
+                                    accepted: false,
+                                    use_input: false,
+                                },
+                            );
+                            self.draw_chip_button(
+                                cx + card_w - 104,
+                                cy + 20,
+                                90,
+                                32,
+                                "Confirm",
+                                true,
+                                Some([72, 224, 152]),
+                                HitAction::RespondBtPairing {
+                                    prompt_id: prompt.id,
+                                    accepted: true,
+                                    use_input: false,
+                                },
+                            );
+                            cy += 80;
+                        }
+                        BtPairingPromptKind::EnterPin | BtPairingPromptKind::EnterPasskey => {
+                            let kind_lbl = match prompt.kind {
+                                BtPairingPromptKind::EnterPin => "Enter Bluetooth PIN",
+                                _ => "Enter Bluetooth Passkey",
+                            };
+                            if self.drawing_content && self.is_y_visible(cy, 118) {
+                                fill_rounded_rect(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    cx,
+                                    cy,
+                                    card_w,
+                                    114,
+                                    10,
+                                    [24, 36, 62, 238],
+                                );
+                                stroke_rounded_rect(
+                                    &mut self.rgba_buf,
+                                    w,
+                                    h,
+                                    cx,
+                                    cy,
+                                    card_w,
+                                    114,
+                                    10,
+                                    1,
+                                    [accent[0], accent[1], accent[2], 210],
+                                );
+                            }
+                            let draft_val = self.bt_pin_draft.clone();
+                            self.draw_text_input(
+                                cx + 14,
+                                cy + 10,
+                                card_w - 28,
+                                &format!("{kind_lbl} · {}", prompt.device_name),
+                                &draft_val,
+                                "Type PIN / passkey & press Enter...",
+                                AppTextField::BtPinInput,
+                            );
+                            for (qi, quick_pin) in ["0000", "1234"].into_iter().enumerate() {
+                                self.draw_chip_button(
+                                    cx + 14 + qi as i32 * 76,
+                                    cy + 70,
+                                    68,
+                                    30,
+                                    quick_pin,
+                                    false,
+                                    None,
+                                    HitAction::SubmitBtPinCode {
+                                        prompt_id: prompt.id,
+                                        pin: quick_pin.to_string(),
+                                    },
+                                );
+                            }
+                            self.draw_chip_button(
+                                cx + card_w - 196,
+                                cy + 70,
+                                84,
+                                30,
+                                "Cancel",
+                                false,
+                                None,
+                                HitAction::RespondBtPairing {
+                                    prompt_id: prompt.id,
+                                    accepted: false,
+                                    use_input: false,
+                                },
+                            );
+                            self.draw_chip_button(
+                                cx + card_w - 104,
+                                cy + 70,
+                                90,
+                                30,
+                                "Pair",
+                                true,
+                                Some([72, 224, 152]),
+                                HitAction::RespondBtPairing {
+                                    prompt_id: prompt.id,
+                                    accepted: true,
+                                    use_input: true,
+                                },
+                            );
+                            cy += 122;
+                        }
+                    }
+                }
+                for dev in self.snapshot.bt_devices.clone().into_iter().take(10) {
+                    if self.drawing_content && self.is_y_visible(cy, 48) {
+                        fill_rounded_rect(
+                            &mut self.rgba_buf,
+                            w,
+                            h,
+                            cx,
+                            cy,
+                            card_w,
+                            46,
+                            10,
+                            [20, 28, 48, 225],
+                        );
+                        if dev.connected {
+                            stroke_rounded_rect(
+                                &mut self.rgba_buf,
+                                w,
+                                h,
+                                cx,
+                                cy,
+                                card_w,
+                                46,
+                                10,
+                                1,
+                                [accent[0], accent[1], accent[2], 145],
+                            );
+                        }
+                        self.painter.draw_text(
+                            &mut self.rgba_buf,
+                            w,
+                            h,
+                            cx + 14,
+                            cy + 8,
+                            card_w - 190,
+                            &dev.name,
+                            12.5,
+                            [240, 245, 255, 255],
+                        );
+                        let rssi_tag = match dev.rssi {
+                            Some(r) if r >= -55 => Some(format!("Closest {r} dBm")),
+                            Some(r) if r >= -68 => Some(format!("Near {r} dBm")),
+                            Some(r) if r >= -80 => Some(format!("Fair {r} dBm")),
+                            Some(r) => Some(format!("Weak {r} dBm")),
+                            None => None,
+                        };
+                        let st_sub = if dev.connected {
+                            match rssi_tag {
+                                Some(t) => format!("Connected · {t} · {}", dev.mac),
+                                None => format!("Connected · {}", dev.mac),
+                            }
+                        } else if dev.paired {
+                            match rssi_tag {
+                                Some(t) => format!("Paired · {t} · {}", dev.mac),
+                                None => format!("Paired · {}", dev.mac),
+                            }
+                        } else {
+                            match rssi_tag {
+                                Some(t) => format!("Nearby · {t} · {}", dev.mac),
+                                None => format!("Available · {}", dev.mac),
+                            }
+                        };
+                        self.painter.draw_text(
+                            &mut self.rgba_buf,
+                            w,
+                            h,
+                            cx + 14,
+                            cy + 26,
+                            card_w - 190,
+                            &st_sub,
+                            10.5,
+                            if dev.connected {
+                                [112, 232, 178, 245]
+                            } else {
+                                [152, 168, 200, 225]
+                            },
+                        );
+                    }
+                    self.draw_chip_button(
+                        cx + card_w - if dev.paired && !dev.connected { 166 } else { 104 },
+                        cy + 9,
+                        92,
+                        28,
+                        if dev.connected { "Disconnect" } else { "Connect" },
+                        dev.connected,
+                        None,
+                        if dev.connected {
+                            HitAction::DisconnectBluetooth(dev.mac.clone())
+                        } else {
+                            HitAction::ConnectBluetooth(dev.mac.clone())
+                        },
+                    );
+                    if dev.paired && !dev.connected {
+                        self.draw_chip_button(
+                            cx + card_w - 68,
+                            cy + 9,
+                            54,
+                            28,
+                            "Forget",
+                            false,
+                            None,
+                            HitAction::ForgetBluetooth(dev.mac),
+                        );
+                    }
+                    cy += 52;
+                }
+                cy += 8;
 
-                self.draw_section_header(cx, &mut cy, "Display Brightness");
-                let b_lbl = if self.snapshot.brightness_supported {
+                self.draw_section_header(cx, &mut cy, "Display Brightness & OLED Power");
+                let b_lbl = if self.config.dynamic_brightness_mode.is_active() {
+                    format!(
+                        "{}% (Save ~{}% · APL {}%)",
+                        self.snapshot.brightness_pct,
+                        self.display_telemetry.dynamic_power_saved_pct,
+                        self.display_telemetry.dynamic_scene_apl_pct
+                    )
+                } else if self.snapshot.brightness_supported {
                     format!("{}%", self.snapshot.brightness_pct)
                 } else {
                     format!("{}% (auto/DDC)", self.snapshot.brightness_pct)
@@ -3357,6 +6316,27 @@ impl SettingsApp {
                     SliderTarget::Brightness,
                 );
                 cy += 68;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    &format!(
+                        "OLED Dynamic Brightness: {}",
+                        self.config.dynamic_brightness_mode.label()
+                    ),
+                    self.config.dynamic_brightness_mode.description(),
+                    self.config.dynamic_brightness_mode.is_active(),
+                    HitAction::SetDynamicBrightnessMode(self.config.dynamic_brightness_mode.cycle()),
+                );
+                cy += 62;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "VA Anti-Burnout Guard (3-Stage Dim + Pixel Shift)",
+                    "Multi-stage progressive dim, static white peak limiter, and slow +/-2px pixel orbit",
+                    self.config.va_burnin_guard,
+                    HitAction::ToggleVaBurnInGuard,
+                );
+                cy += 64;
 
                 self.draw_section_header(cx, &mut cy, "System Performance Profile");
                 let p3 = (card_w - 20) / 3;
@@ -3846,7 +6826,7 @@ impl SettingsApp {
                     cx,
                     cy,
                     card_w,
-                    88,
+                    108,
                     12,
                     [20, 30, 52, 232],
                 );
@@ -3857,7 +6837,7 @@ impl SettingsApp {
                     cx,
                     cy,
                     card_w,
-                    88,
+                    108,
                     12,
                     1,
                     [accent[0], accent[1], accent[2], 140],
@@ -3871,8 +6851,15 @@ impl SettingsApp {
                     m.cached_mb, m.reclaimable_mb, m.wm_rss_mb
                 );
                 let l3 = format!(
-                    "Auto-Clean Runs: {}  •  Last Reclaimed: {} MB  •  Hot Launch Binaries: {}",
-                    m.cleanups_done, m.last_reclaimed_mb, m.prewarmed_count
+                    "Swap/ZRAM: {} / {} MB  •  PSI Stall (10s): {:.1}%  •  Hot Launch: {}",
+                    m.swap_used_mb,
+                    m.swap_total_mb,
+                    m.psi_some_avg10_x100 as f32 / 100.0,
+                    m.prewarmed_count
+                );
+                let l4 = format!(
+                    "Auto-Clean Runs: {}  •  Last Reclaimed: {} MB",
+                    m.cleanups_done, m.last_reclaimed_mb
                 );
                 self.painter.draw_text(
                     &mut self.rgba_buf,
@@ -3907,7 +6894,18 @@ impl SettingsApp {
                     11.5,
                     [168, 192, 232, 240],
                 );
-                cy += 100;
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 14,
+                    cy + 80,
+                    card_w - 28,
+                    &l4,
+                    11.0,
+                    [150, 178, 218, 230],
+                );
+                cy += 120;
 
                 let b2 = (card_w - 12) / 2;
                 self.draw_chip_button(
@@ -3963,6 +6961,7 @@ impl SettingsApp {
                 cy += 64;
             }
         }
+        self.drawing_content = false;
 
         let total_content_bottom = cy + self.scroll_y;
         let visible_h = h - 18;
@@ -4285,7 +7284,9 @@ impl SettingsApp {
                 surf.set_buffer_scale(1);
                 surf.damage_buffer(0, 0, w, h);
                 surf.frame(qh, surf.clone());
-                let _ = buffer.attach_to(surf);
+                if buffer.attach_to(surf).is_ok() {
+                    self.frame_pending = true;
+                }
                 surf.commit();
             }
         }
@@ -4701,6 +7702,10 @@ impl SettingsApp {
     }
 
     fn draw_section_header(&mut self, x: i32, y: &mut i32, title: &str) {
+        if self.drawing_content && !self.is_y_visible(*y, 24) {
+            *y += 24;
+            return;
+        }
         let w = self.width as i32;
         let h = self.height as i32;
         self.painter.draw_text(
@@ -4722,19 +7727,9 @@ impl SettingsApp {
         let h = self.height as i32;
         let accent = self.config.accent_rgb();
         let devices: Vec<AudioDevice> = if is_input {
-            self.snapshot
-                .sources
-                .iter()
-                .filter(|d| !d.disabled)
-                .cloned()
-                .collect()
+            self.snapshot.visible_sources().cloned().collect()
         } else {
-            self.snapshot
-                .sinks
-                .iter()
-                .filter(|d| !d.disabled)
-                .cloned()
-                .collect()
+            self.snapshot.visible_sinks().cloned().collect()
         };
         if devices.is_empty() {
             let empty_msg = if is_input {
@@ -4757,8 +7752,20 @@ impl SettingsApp {
             return;
         }
         for dev in devices {
-            let is_comms = !is_input && self.config.comms_output_device.as_deref() == Some(&dev.name);
-            let is_media = !is_input && self.config.media_output_device.as_deref() == Some(&dev.name);
+            if self.drawing_content && !self.is_y_visible(*cy, 112) {
+                *cy += 118;
+                continue;
+            }
+            let is_comms = if is_input {
+                self.config.comms_input_device.as_deref() == Some(&dev.name)
+            } else {
+                self.config.comms_output_device.as_deref() == Some(&dev.name)
+            };
+            let is_media = if is_input {
+                self.config.media_input_device.as_deref() == Some(&dev.name)
+            } else {
+                self.config.media_output_device.as_deref() == Some(&dev.name)
+            };
             fill_rounded_rect(
                 &mut self.rgba_buf,
                 w,
@@ -4802,7 +7809,10 @@ impl SettingsApp {
                 tags.push("Comms".to_string());
             }
             if is_media {
-                tags.push("Media".to_string());
+                tags.push("Playback".to_string());
+            }
+            if dev.is_virtual_role {
+                tags.push("Virtual Role".to_string());
             }
             let status = tags.join(" • ");
             let status_w = self.painter.measure_text(&status, 12.0).min(220);
@@ -4837,18 +7847,27 @@ impl SettingsApp {
             } else {
                 SliderTarget::SinkVolume { index: dev.index }
             };
+            let max_vol = self.config.max_hardware_volume_pct().max(1) as f32;
             self.draw_inline_slider_track(
                 cx + 12,
                 *cy + 36,
                 card_w - 24,
-                dev.volume_pct as f32 / 100.0,
+                dev.volume_pct as f32 / max_vol,
                 slider_target,
             );
 
+            let is_default_hw = if is_input {
+                dev.is_default
+            } else {
+                self.snapshot
+                    .hardware_output_sink()
+                    .is_some_and(|hw| hw.name == dev.name)
+                    || dev.is_default
+            };
             let mut buttons: Vec<(&str, bool, HitAction)> = vec![
                 (
                     "Default",
-                    dev.is_default,
+                    is_default_hw,
                     if is_input {
                         HitAction::SetDefaultIn(dev.name.clone())
                     } else {
@@ -4865,9 +7884,14 @@ impl SettingsApp {
                     },
                 ),
             ];
-            if !is_input {
-                buttons.push(("Comms", is_comms, HitAction::SetCommsRole(dev.name.clone())));
-                buttons.push(("Playback", is_media, HitAction::SetMediaRole(dev.name.clone())));
+            if !dev.is_virtual_role {
+                if is_input {
+                    buttons.push(("Comms", is_comms, HitAction::SetCommsInRole(dev.name.clone())));
+                    buttons.push(("Playback", is_media, HitAction::SetMediaInRole(dev.name.clone())));
+                } else {
+                    buttons.push(("Comms", is_comms, HitAction::SetCommsRole(dev.name.clone())));
+                    buttons.push(("Playback", is_media, HitAction::SetMediaRole(dev.name.clone())));
+                }
             }
             buttons.push((
                 "Disable",
@@ -4920,7 +7944,8 @@ impl SettingsApp {
         } else {
             SliderTarget::StreamVolume { index }
         };
-        self.draw_slider_row(cx, *cy, title, &pct_lbl, volume_pct as f32 / 100.0, target);
+        let max_vol = self.config.max_hardware_volume_pct().max(1) as f32;
+        self.draw_slider_row(cx, *cy, title, &pct_lbl, volume_pct as f32 / max_vol, target);
         *cy += 62;
         let half = (card_w - 10) / 2;
         self.draw_chip_button(
@@ -4946,6 +7971,1296 @@ impl SettingsApp {
             HitAction::CycleStreamDevice { is_input, index },
         );
         *cy += 38;
+    }
+
+    fn draw_acoustic_device_profiler_tile(&mut self, cx: i32, cy: &mut i32, card_w: i32) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let accent = self.config.accent_rgb();
+        let active_prof = self.snapshot.effective_device_profile();
+        let hw_desc = self
+            .snapshot
+            .hardware_output_sink()
+            .map(|s| {
+                if s.description.is_empty() {
+                    s.name.as_str()
+                } else {
+                    s.description.as_str()
+                }
+            })
+            .unwrap_or("Default Output DAC");
+
+        let unsaved = self.config.has_unsaved_profile_edits(active_prof.id);
+        let has_saved = self.config.has_saved_profile_override(active_prof.id);
+        let show_catalog = matches!(
+            self.audio_subtab,
+            AudioStudioSubTab::AllOverview | AudioStudioSubTab::DeviceLibrary
+        );
+
+        let header_h = 148;
+        if !self.drawing_content || self.is_y_visible(*cy, header_h) {
+            fill_rounded_rect(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx,
+                *cy,
+                card_w,
+                header_h,
+                11,
+                [17, 25, 44, 240],
+            );
+            stroke_rounded_rect(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx,
+                *cy,
+                card_w,
+                header_h,
+                11,
+                1,
+                [accent[0], accent[1], accent[2], 125],
+            );
+            let state_badge = if unsaved {
+                " • Unsaved Edits"
+            } else if has_saved {
+                " • Saved Custom"
+            } else {
+                " • Factory"
+            };
+            let title_txt = format!(
+                "Acoustic Device & Membrane Profiler  •  {}{state_badge}",
+                active_prof.display_title()
+            );
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx + 12,
+                *cy + 10,
+                card_w - 24,
+                &title_txt,
+                12.5,
+                [238, 244, 255, 255],
+            );
+            let chassis_tag = if self.snapshot.is_laptop_chassis {
+                "Laptop Chassis Safe Guard"
+            } else {
+                "Desktop / Full Acoustic Mode"
+            };
+            let sub_txt = format!(
+                "Output DAC: {}  |  {}  |  HPF {:.0} Hz  |  Max Safe Power {:.0}%",
+                hw_desc,
+                chassis_tag,
+                active_prof.subsonic_hpf_hz,
+                active_prof.max_safe_power_pct
+            );
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx + 12,
+                *cy + 30,
+                card_w - 24,
+                &sub_txt,
+                10.5,
+                [162, 188, 224, 235],
+            );
+
+            // SPL Hearing & Membrane Protection Modes (Full Dynamic vs 85dB Travel vs 75dB Kids Safe)
+            let spl_modes = [
+                ("Full Dynamic Range", 0u8),
+                ("Travel Safe (85 dB SPL Cap)", 85u8),
+                ("Kids Safe (75 dB SPL Cap)", 75u8),
+            ];
+            let sw = (card_w - 40) / 3;
+            for (si, (lbl, cap_val)) in spl_modes.into_iter().enumerate() {
+                let active_spl = self.config.audio_dsp_spl_cap_db == cap_val;
+                self.draw_chip_button(
+                    cx + 12 + si as i32 * (sw + 8),
+                    *cy + 54,
+                    sw,
+                    32,
+                    lbl,
+                    active_spl,
+                    None,
+                    HitAction::SetDspSplCap(cap_val),
+                );
+            }
+
+            // Save Custom Profile Tuning + Double-Check Revert Confirmation Bar
+            let row4_y = *cy + 96;
+            let third_w = (card_w - 40) / 3;
+            let save_lbl = if unsaved {
+                "Save Tuning to Profile"
+            } else if has_saved {
+                "Update Saved Profile"
+            } else {
+                "Save Current to Profile"
+            };
+            self.draw_chip_button(
+                cx + 12,
+                row4_y,
+                third_w,
+                34,
+                save_lbl,
+                unsaved,
+                if unsaved { Some([44, 196, 138]) } else { None },
+                HitAction::SaveProfileTuning,
+            );
+            self.draw_chip_button(
+                cx + 20 + third_w,
+                row4_y,
+                third_w,
+                34,
+                "Max Mobo DAC (0dB / 96k)",
+                false,
+                Some([74, 178, 252]),
+                HitAction::MaximizeMoboDac,
+            );
+
+            let rx = cx + 28 + third_w * 2;
+            if self.confirm_revert_profile {
+                let cw = (third_w - 6) / 2;
+                let to_factory = !unsaved || !has_saved;
+                let conf_lbl = if to_factory {
+                    "Confirm Reset"
+                } else {
+                    "Restore Saved"
+                };
+                self.draw_chip_button(
+                    rx,
+                    row4_y,
+                    cw,
+                    34,
+                    conf_lbl,
+                    true,
+                    Some([236, 134, 52]),
+                    HitAction::ConfirmRevertProfileTuning { to_factory },
+                );
+                self.draw_chip_button(
+                    rx + cw + 6,
+                    row4_y,
+                    cw,
+                    34,
+                    "Cancel",
+                    false,
+                    None,
+                    HitAction::CancelRevertProfileTuning,
+                );
+            } else {
+                let rev_lbl = if unsaved && has_saved {
+                    "Revert Unsaved..."
+                } else {
+                    "Factory Revert..."
+                };
+                self.draw_chip_button(
+                    rx,
+                    row4_y,
+                    third_w,
+                    34,
+                    rev_lbl,
+                    unsaved || has_saved,
+                    None,
+                    HitAction::RequestRevertProfileTuning,
+                );
+            }
+        }
+        *cy += header_h + 10;
+
+        if !show_catalog {
+            return;
+        }
+
+        // Search input bar for ANY speaker / headphones / IEM / laptop device
+        let q_val = self.dsp_device_query.clone();
+        let has_q = !q_val.is_empty() || self.dsp_device_brand != "All";
+        let sw_box = if has_q { card_w - 92 } else { card_w };
+        self.draw_text_input(
+            cx,
+            *cy,
+            sw_box,
+            "Search Audio Device Library (All Brands, Headphones, 2.1 Speakers, Kids ANC, Laptops)",
+            &q_val,
+            "Search e.g. Logitech Z623, Philips TAK5500AL, Sony, Sennheiser, OnePlus, JBL, UGREEN, Xiaomi, Laptop...",
+            AppTextField::DspDeviceSearch,
+        );
+        if has_q {
+            self.draw_chip_button(
+                cx + sw_box + 8,
+                *cy + 16,
+                84,
+                32,
+                "Clear",
+                false,
+                None,
+                HitAction::ClearDspDeviceSearch,
+            );
+        }
+        *cy += 58;
+
+        // Brand filter strip
+        let brands = velox_dsp::BRAND_FILTER_TABS;
+        let cols = 6i32;
+        let bw = (card_w - (cols - 1) * 6) / cols;
+        let rows_brand = ((brands.len() as i32) + cols - 1) / cols;
+        for (bi, &brand) in brands.iter().enumerate() {
+            let r = (bi as i32) / cols;
+            let c = (bi as i32) % cols;
+            self.draw_chip_button(
+                cx + c * (bw + 6),
+                *cy + r * 30,
+                bw,
+                26,
+                brand,
+                self.dsp_device_brand.eq_ignore_ascii_case(brand),
+                None,
+                HitAction::SetDspDeviceBrand(brand.to_string()),
+            );
+        }
+        *cy += rows_brand * 30 + 6;
+
+        // Paged matching device cards
+        let matches = velox_dsp::search_device_profiles(&self.dsp_device_query, &self.dsp_device_brand);
+        const PER_PAGE: usize = 6;
+        let total_pages = matches.len().div_ceil(PER_PAGE).max(1);
+        let page = self.dsp_device_page.min(total_pages - 1);
+        let start = page * PER_PAGE;
+        let end = (start + PER_PAGE).min(matches.len());
+
+        for prof in &matches[start..end] {
+            let card_h = 74;
+            if !self.drawing_content || self.is_y_visible(*cy, card_h) {
+                let is_selected = self.config.audio_active_device_profile == prof.id
+                    || self.snapshot.resolved_device_profile == prof.id;
+                fill_rounded_rect(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    *cy,
+                    card_w,
+                    card_h,
+                    9,
+                    if is_selected { [24, 38, 66, 240] } else { [18, 26, 44, 230] },
+                );
+                stroke_rounded_rect(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx,
+                    *cy,
+                    card_w,
+                    card_h,
+                    9,
+                    1,
+                    if is_selected {
+                        [accent[0], accent[1], accent[2], 210]
+                    } else {
+                        [68, 86, 126, 95]
+                    },
+                );
+                let spl_txt = match prof.spl_cap_db {
+                    75 => " • 75dB Safe".to_string(),
+                    85 => " • 85dB Travel".to_string(),
+                    _ => String::new(),
+                };
+                let title = format!(
+                    "{}  [{}]{}",
+                    prof.display_title(),
+                    prof.category.short_badge(),
+                    spl_txt
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 12,
+                    *cy + 8,
+                    card_w - 146,
+                    &title,
+                    12.0,
+                    [240, 246, 255, 255],
+                );
+                let specs = format!(
+                    "HPF {:.0}Hz • Power {:.0}% (max {:.0}%) • {}",
+                    prof.subsonic_hpf_hz,
+                    prof.power_utilization_pct,
+                    prof.max_safe_power_pct,
+                    prof.notes
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 12,
+                    *cy + 28,
+                    card_w - 146,
+                    &specs,
+                    10.0,
+                    [164, 186, 222, 232],
+                );
+                self.draw_chip_button(
+                    cx + card_w - 126,
+                    *cy + 20,
+                    114,
+                    32,
+                    if is_selected { "Active Profile" } else { "Apply & Bind" },
+                    is_selected,
+                    None,
+                    HitAction::SelectAcousticDeviceProfile(prof.id.to_string()),
+                );
+            }
+            *cy += card_h + 6;
+        }
+
+        if total_pages > 1 {
+            let pw = 110;
+            self.draw_chip_button(
+                cx,
+                *cy,
+                pw,
+                28,
+                "< Prev Devices",
+                false,
+                None,
+                HitAction::SetDspDevicePage(page.saturating_sub(1)),
+            );
+            let pg_lbl = format!(
+                "Page {} / {}  ({} matching profiles)",
+                page + 1,
+                total_pages,
+                matches.len()
+            );
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx + pw + 14,
+                *cy + 6,
+                card_w - (pw + 14) * 2,
+                &pg_lbl,
+                11.0,
+                [172, 194, 228, 240],
+            );
+            self.draw_chip_button(
+                cx + card_w - pw,
+                *cy,
+                pw,
+                28,
+                "Next Devices >",
+                false,
+                None,
+                HitAction::SetDspDevicePage((page + 1).min(total_pages - 1)),
+            );
+            *cy += 36;
+        } else {
+            *cy += 6;
+        }
+    }
+
+    fn draw_audiophile_dsp_console(&mut self, cx: i32, cy: &mut i32, card_w: i32) {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let accent = self.config.accent_rgb();
+        let dsp = self.config.to_dsp_params();
+        let sample_rate = self.config.effective_dsp_sample_rate();
+        let quantum = self.config.effective_dsp_quantum();
+
+        let show_graph = !matches!(self.audio_subtab, AudioStudioSubTab::DeviceLibrary);
+        let show_presets = matches!(
+            self.audio_subtab,
+            AudioStudioSubTab::AllOverview
+                | AudioStudioSubTab::RebassStage
+                | AudioStudioSubTab::EqRouting
+        );
+        let show_engine_cfg = matches!(self.audio_subtab, AudioStudioSubTab::AllOverview);
+        let show_stage_rebass = matches!(
+            self.audio_subtab,
+            AudioStudioSubTab::AllOverview | AudioStudioSubTab::RebassStage
+        );
+        let show_eq = matches!(
+            self.audio_subtab,
+            AudioStudioSubTab::AllOverview
+                | AudioStudioSubTab::RebassStage
+                | AudioStudioSubTab::EqRouting
+        );
+
+        self.draw_section_header(cx, cy, "Audiophile DSP Studio & Acoustic Engine");
+
+        // 1. Live 60 FPS Frequency Response & Real-Time Spectral Telemetry Card
+        let telemetry_h = 228;
+        if show_graph && (!self.drawing_content || self.is_y_visible(*cy, telemetry_h)) {
+            fill_rounded_rect(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx,
+                *cy,
+                card_w,
+                telemetry_h,
+                12,
+                [15, 22, 39, 240],
+            );
+            stroke_rounded_rect(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx,
+                *cy,
+                card_w,
+                telemetry_h,
+                12,
+                1,
+                [accent[0], accent[1], accent[2], 125],
+            );
+
+            let backend_lbl = if !dsp.enabled {
+                "BYPASS (Raw PipeWire)"
+            } else if self.snapshot.dsp_active && self.snapshot.dsp_using_ladspa {
+                "LIVE 60 FPS • 64-bit LADSPA AudiophileEngine"
+            } else if self.snapshot.dsp_active {
+                "ACTIVE • PipeWire SPA Filter Chain"
+            } else {
+                "CONFIGURED • Waiting for Playback Sink"
+            };
+            let latency_ms = (quantum as f32 / sample_rate as f32) * 1000.0;
+            let hdr_txt = format!(
+                "{backend_lbl}  •  {} Hz / {} samp ({latency_ms:.1} ms)",
+                sample_rate, quantum
+            );
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx + 14,
+                *cy + 10,
+                card_w - 28,
+                &hdr_txt,
+                12.0,
+                if dsp.enabled { [186, 222, 255, 255] } else { [170, 180, 200, 220] },
+            );
+
+            // Analytical 20 Hz - 20 kHz Frequency Response Curve Plot + Live 4-Band Spectrum Overlay
+            let gx = cx + 14;
+            let gy = *cy + 34;
+            let gw = card_w - 28;
+            let gh = 112;
+            fill_rounded_rect(&mut self.rgba_buf, w, h, gx, gy, gw, gh, 8, [10, 15, 28, 245]);
+
+            // Zero dB horizontal line & +/- 12 dB guides
+            let mid_y = gy + gh / 2;
+            fill_rounded_rect(&mut self.rgba_buf, w, h, gx + 4, mid_y, gw - 8, 1, 0, [70, 88, 122, 160]);
+            fill_rounded_rect(
+                &mut self.rgba_buf,
+                w,
+                h,
+                gx + 4,
+                gy + gh / 4,
+                gw - 8,
+                1,
+                0,
+                [46, 58, 86, 95],
+            );
+            fill_rounded_rect(
+                &mut self.rgba_buf,
+                w,
+                h,
+                gx + 4,
+                gy + (gh * 3) / 4,
+                gw - 8,
+                1,
+                0,
+                [46, 58, 86, 95],
+            );
+
+            // Vertical log frequency markers (62 Hz, 250 Hz, 1 kHz, 4 kHz, 12 kHz)
+            for (freq, lbl) in [
+                (62.5f32, "62"),
+                (250.0, "250"),
+                (1000.0, "1k"),
+                (4000.0, "4k"),
+                (12000.0, "12k"),
+            ] {
+                let norm = (freq / 20.0).ln() / (1000.0f32).ln();
+                let fx = gx + ((gw - 8) as f32 * norm) as i32 + 4;
+                fill_rounded_rect(&mut self.rgba_buf, w, h, fx, gy + 4, 1, gh - 18, 0, [48, 62, 92, 90]);
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    fx - 10,
+                    gy + gh - 14,
+                    32,
+                    lbl,
+                    9.5,
+                    [132, 150, 186, 210],
+                );
+            }
+
+            // Live 4-band real-time audio spectrum columns behind EQ curve (drops cleanly to 0 when paused)
+            let band_bounds: [(f32, f32); 4] = [
+                (22.0, 136.0),
+                (144.0, 635.0),
+                (665.0, 3520.0),
+                (3680.0, 19200.0),
+            ];
+            let graph_bottom = gy + gh - 16;
+            let max_bar_h = (gh - 24).max(16);
+            let ln1000 = (1000.0f32).ln();
+            for (bi, (f_lo, f_hi)) in band_bounds.into_iter().enumerate() {
+                let lvl_norm = ((self.ui_band_level_db[bi] + 62.0) / 62.0).clamp(0.0, 1.0);
+                if dsp.enabled && lvl_norm > 0.015 {
+                    let x0 = gx + 6 + (((gw - 12) as f32) * (f_lo / 20.0).ln() / ln1000).round() as i32;
+                    let x1 = gx + 6 + (((gw - 12) as f32) * (f_hi / 20.0).ln() / ln1000).round() as i32;
+                    let bw_vis = (x1 - x0).max(12);
+                    let bh = (lvl_norm * max_bar_h as f32).round().max(2.0) as i32;
+                    let top_y = (graph_bottom - bh).max(gy + 6);
+                    let guarded = self.ui_band_gr_db[bi] < -0.25;
+                    let fill_col = if guarded {
+                        [246, 174, 68, 92]
+                    } else {
+                        [accent[0], accent[1], accent[2], 74]
+                    };
+                    fill_rounded_rect(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        x0,
+                        top_y,
+                        bw_vis,
+                        graph_bottom - top_y,
+                        4,
+                        fill_col,
+                    );
+                    let cap_col = if guarded {
+                        [248, 196, 86, 220]
+                    } else {
+                        [82, 226, 248, 210]
+                    };
+                    fill_rounded_rect(&mut self.rgba_buf, w, h, x0, top_y, bw_vis, 2, 1, cap_col);
+                }
+            }
+
+            let samples = 96usize;
+            for i in 0..samples {
+                let t = i as f32 / (samples - 1) as f32;
+                let freq = 20.0 * 1000.0_f32.powf(t);
+                let db = dsp.magnitude_response_db(freq, sample_rate as f32).clamp(-15.0, 15.0);
+                let px = gx + 4 + (((gw - 8) as f32) * t).round() as i32;
+                let py = mid_y - ((db / 16.0) * (gh as f32 * 0.44)).round() as i32;
+                let py_min = gy + 4;
+                let py_max = (gy + gh - 16).max(py_min);
+                let py_clamped = py.clamp(py_min, py_max);
+                let dot_col = if !dsp.enabled {
+                    [120, 132, 158, 190]
+                } else if db >= 0.0 {
+                    [accent[0], accent[1], accent[2], 245]
+                } else {
+                    [74, 178, 252, 235]
+                };
+                if py_clamped < mid_y {
+                    fill_rounded_rect(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        px,
+                        py_clamped,
+                        3,
+                        (mid_y - py_clamped).max(1),
+                        0,
+                        [dot_col[0], dot_col[1], dot_col[2], 32],
+                    );
+                }
+                fill_circle(&mut self.rgba_buf, w, h, px, py_clamped, 2, dot_col);
+            }
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                gx + 8,
+                gy + 4,
+                72,
+                "+15 dB",
+                9.5,
+                [145, 165, 198, 210],
+            );
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                gx + 8,
+                mid_y - 11,
+                48,
+                "0 dB",
+                9.5,
+                [145, 165, 198, 185],
+            );
+
+            // Real-time Output L/R Meters + Limiter Gain Reduction readout (60 FPS smooth decay to silent rest)
+            let my = gy + gh + 10;
+            let bar_w = (gw - 220).max(110);
+            let peak_l = self.ui_out_peak_l_db.clamp(-60.0, 0.0);
+            let peak_r = self.ui_out_peak_r_db.clamp(-60.0, 0.0);
+            for (ch_i, (ch_lbl, ch_db)) in [("OUT L", peak_l), ("OUT R", peak_r)].into_iter().enumerate() {
+                let row_y = my + ch_i as i32 * 14;
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    gx,
+                    row_y - 1,
+                    44,
+                    ch_lbl,
+                    9.5,
+                    [175, 194, 226, 230],
+                );
+                fill_rounded_rect(&mut self.rgba_buf, w, h, gx + 46, row_y + 1, bar_w, 7, 3, [26, 34, 54, 235]);
+                let fill_w = (((ch_db + 60.0) / 60.0).clamp(0.0, 1.0) * bar_w as f32).round() as i32;
+                if fill_w > 2 && dsp.enabled {
+                    let col = if ch_db > -2.5 {
+                        [242, 146, 56, 240]
+                    } else if ch_db > -12.0 {
+                        [accent[0], accent[1], accent[2], 240]
+                    } else {
+                        [44, 196, 138, 240]
+                    };
+                    fill_rounded_rect(&mut self.rgba_buf, w, h, gx + 46, row_y + 1, fill_w, 7, 3, col);
+                }
+            }
+            let active_prof = self.snapshot.effective_device_profile();
+            let stats_txt = format!(
+                "Lim: {:.1} dB  |  Pwr: {:.0}%  |  Mem: {:.0}%\nBass: +{:.1} | Saved: {} | {}",
+                self.ui_limiter_gr_db,
+                self.ui_power_pct.max(100.0),
+                self.ui_membrane_pct,
+                self.ui_dyn_bass_db,
+                self.live_telem.clipped_peaks_saved,
+                active_prof.short_name
+            );
+            for (li, line) in stats_txt.lines().enumerate() {
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    gx + bar_w + 58,
+                    my - 2 + li as i32 * 14,
+                    220,
+                    line,
+                    10.0,
+                    if self.ui_limiter_gr_db < -0.2
+                        || self.ui_band_gr_db.iter().any(|&b| b < -0.3)
+                    {
+                        [246, 196, 94, 255]
+                    } else {
+                        [188, 212, 244, 240]
+                    },
+                );
+            }
+
+            // Per-Hz 4-Band Selective Peak Guard Live Strip (<140, 140..650, 650..3.6k, >3.6k)
+            let by = my + 30;
+            let bw4 = (gw - 24) / 4;
+            let band_names = ["Sub <140Hz", "Body 140-650", "Voice 650-3.6k", "Air >3.6kHz"];
+            for (bi, bname) in band_names.into_iter().enumerate() {
+                let bx = gx + bi as i32 * (bw4 + 8);
+                let gr = self.ui_band_gr_db[bi];
+                fill_rounded_rect(&mut self.rgba_buf, w, h, bx, by, bw4, 22, 5, [19, 27, 46, 230]);
+                let lbl = if gr < -0.15 {
+                    format!("{bname} {gr:.1}dB")
+                } else {
+                    format!("{bname} Clean")
+                };
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    bx + 6,
+                    by + 5,
+                    bw4 - 10,
+                    &lbl,
+                    9.5,
+                    if gr < -0.5 { [248, 190, 92, 255] } else { [120, 220, 178, 235] },
+                );
+            }
+        }
+        if show_graph {
+            *cy += telemetry_h + 12;
+        }
+
+        // 1B. Searchable Universal Acoustic Device Profiler, Save/Revert & Membrane/SPL Guard
+        self.draw_acoustic_device_profiler_tile(cx, cy, card_w);
+
+        // 2. Preset Grid (2 rows x 4 cols covering all 8 presets incl. Hi-End, Clean Rebass, 3D Detail)
+        if show_presets {
+            let presets = velox_dsp::DspPreset::SELECTABLE;
+            let p_cols = 4i32;
+            let p_gap = 8;
+            let pw = (card_w - p_gap * (p_cols - 1)) / p_cols;
+            let p_rows = ((presets.len() as i32) + p_cols - 1) / p_cols;
+            for (pi, preset) in presets.iter().enumerate() {
+                let r = (pi as i32) / p_cols;
+                let c = (pi as i32) % p_cols;
+                self.draw_chip_button(
+                    cx + c * (pw + p_gap),
+                    *cy + r * 40,
+                    pw,
+                    34,
+                    preset.label(),
+                    dsp.preset == *preset,
+                    None,
+                    HitAction::SelectDspPreset(*preset),
+                );
+            }
+            *cy += p_rows * 40;
+            self.painter.draw_text(
+                &mut self.rgba_buf,
+                w,
+                h,
+                cx + 4,
+                *cy,
+                card_w - 8,
+                dsp.preset.description(),
+                11.0,
+                [162, 184, 222, 235],
+            );
+            *cy += 24;
+        }
+
+        // 3. Master Engine, Headroom, Sample Rate & Quantum
+        if show_engine_cfg {
+            self.draw_toggle_pill(
+                cx,
+                *cy,
+                "Audiophile DSP Engine Active",
+                "Process PipeWire playback with Dynamic Bass, Clear Treble, EQ & 5ms Lookahead True-Peak Limiter",
+                self.config.audio_dsp_enabled,
+                HitAction::ToggleDspEnabled,
+            );
+            *cy += 62;
+            let trim_db = dsp.computed_headroom_trim_db();
+            self.draw_toggle_pill(
+                cx,
+                *cy,
+                &format!("Auto EQ Headroom Protection ({trim_db:.1} dB active trim)"),
+                "Automatically offsets positive bass/treble/EQ boosts so internal stages never saturate",
+                self.config.audio_dsp_auto_headroom,
+                HitAction::ToggleDspAutoHeadroom,
+            );
+            *cy += 62;
+            self.draw_toggle_pill(
+                cx,
+                *cy,
+                "Apply DSP To Comms Output (When Sharing DAC)",
+                "Also route voice calls through De-Ess + Dynamic Volume + Limiter when Comms shares your Playback DAC",
+                self.config.audio_dsp_apply_to_comms,
+                HitAction::ToggleDspApplyComms,
+            );
+            *cy += 62;
+
+            // Buffer Quantum & Sample Rate selectors
+            let q_choices = [256u32, 512, 1024, 2048];
+            let qw = (card_w - 24) / 4;
+            for (qi, &q) in q_choices.iter().enumerate() {
+                self.draw_chip_button(
+                    cx + qi as i32 * (qw + 8),
+                    *cy,
+                    qw,
+                    32,
+                    &format!("Quantum {q}"),
+                    quantum == q,
+                    None,
+                    HitAction::SetDspQuantum(q),
+                );
+            }
+            *cy += 40;
+            let sr_choices = [
+                (44100u32, "44.1 kHz"),
+                (48000, "48 kHz"),
+                (96000, "96 kHz Hi-Res"),
+                (192000, "192 kHz (Heavy)"),
+            ];
+            let sw = (card_w - 24) / 4;
+            for (si, (sr_val, sr_lbl)) in sr_choices.into_iter().enumerate() {
+                self.draw_chip_button(
+                    cx + si as i32 * (sw + 8),
+                    *cy,
+                    sw,
+                    32,
+                    sr_lbl,
+                    sample_rate == sr_val,
+                    None,
+                    HitAction::SetDspSampleRate(sr_val),
+                );
+            }
+            *cy += 42;
+
+            self.draw_slider_row(
+                cx,
+                *cy,
+                "Master DSP Preamp Trim",
+                &format!("{:+.1} dB", dsp.preamp_db),
+                (dsp.preamp_db + 18.0) / 24.0,
+                SliderTarget::DspPreampDb,
+            );
+            *cy += 62;
+            let sub_lbl = if dsp.subsonic_hpf_hz <= 1.0 {
+                "Off".to_string()
+            } else {
+                format!("{:.0} Hz", dsp.subsonic_hpf_hz)
+            };
+            self.draw_slider_row(
+                cx,
+                *cy,
+                "Subsonic Rumble & Membrane Excursion HPF",
+                &sub_lbl,
+                dsp.subsonic_hpf_hz / 180.0,
+                SliderTarget::DspSubsonicHz,
+            );
+            *cy += 66;
+        }
+
+        if show_stage_rebass {
+        // 4. Dynamic Bass Engine
+        self.draw_section_header(cx, cy, "Dynamic Bass Engine (Warmth Without Muddiness)");
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Dynamic Bass Enhancement",
+            "Deep sub-bass warmth at low volumes; auto-ducks heavy kick transients to avoid speaker bottoming",
+            dsp.dynamic_bass_enabled,
+            HitAction::ToggleDspDynBass,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Dynamic Bass Boost Gain",
+            &format!("+{:.1} dB", dsp.dynamic_bass_db),
+            dsp.dynamic_bass_db / 14.0,
+            SliderTarget::DspDynBassDb,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Sub-Bass Shelf Corner Frequency",
+            &format!("{:.0} Hz", dsp.dynamic_bass_freq_hz),
+            (dsp.dynamic_bass_freq_hz - 28.0) / 112.0,
+            SliderTarget::DspDynBassFreq,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Program-Dependent Punch / Ducking Tightness",
+            &format!("{:.0}%", dsp.dynamic_bass_punch * 100.0),
+            dsp.dynamic_bass_punch,
+            SliderTarget::DspDynBassPunch,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Tactile Deep Sub-Bass & Servo Membrane Guard",
+            &format!("{:.0}% (Felt Weight + Xmax Safe)", dsp.sub_bass_depth * 100.0),
+            dsp.sub_bass_depth,
+            SliderTarget::DspSubBassDepth,
+        );
+        *cy += 66;
+
+        // 5. Clear Treble, Vocal Presence & De-Sibilance
+        self.draw_section_header(cx, cy, "Clear Treble, Air Shimmer & Clarity");
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Clarity, Clear Treble & Dynamic De-Sibilance",
+            "Sculpts boxiness, brings vocals forward, adds airy upper-harmonics, and tames harsh S-peaks",
+            dsp.clarity_enabled,
+            HitAction::ToggleDspClarity,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Clear Treble Brilliance Shelf",
+            &format!("{:+.1} dB", dsp.clear_treble_db),
+            (dsp.clear_treble_db + 6.0) / 18.0,
+            SliderTarget::DspClearTrebleDb,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Clear Treble Corner Frequency",
+            &format!("{:.1} kHz", dsp.treble_freq_hz / 1000.0),
+            (dsp.treble_freq_hz - 3800.0) / 10200.0,
+            SliderTarget::DspTrebleFreq,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Ultra-High Air Shimmer (13.5 kHz)",
+            &format!("{:+.1} dB", dsp.air_shimmer_db),
+            (dsp.air_shimmer_db + 4.0) / 14.0,
+            SliderTarget::DspAirShimmerDb,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Vocal Presence (2.65 kHz)",
+            &format!("{:+.1} dB", dsp.vocal_presence_db),
+            (dsp.vocal_presence_db + 6.0) / 14.0,
+            SliderTarget::DspVocalPresDb,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Low-Mid Mud Cut (260 Hz)",
+            &format!("{:+.1} dB", dsp.warmth_mud_cut_db),
+            (dsp.warmth_mud_cut_db + 8.0) / 12.0,
+            SliderTarget::DspMudCutDb,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Surgical De-Sibilance Guard (7.2 kHz)",
+            &format!("{:.0}%", dsp.de_ess_amount * 100.0),
+            dsp.de_ess_amount,
+            SliderTarget::DspDeEssAmount,
+        );
+        *cy += 66;
+
+        // 6. Full-Fidelity 4-Band Normalization, Per-Hz Peak Guard & 200% Power Utilization
+        self.draw_section_header(cx, cy, "Smart Normalization & 100–200% Power Utilization");
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Full-Harmony 4-Band Spectral Normalization",
+            "Lifts recessed vocals & quiet music balanced across all 4 bands without Spotify-style pumping",
+            dsp.normalize_enabled,
+            HitAction::ToggleDspNormalize,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Full-Harmony Normalize Balance Strength",
+            &format!("{:.0}%", dsp.normalize_strength * 100.0),
+            dsp.normalize_strength,
+            SliderTarget::DspNormalizeStrength,
+        );
+        *cy += 62;
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Per-Hz Selective Peak Guard (Keep Other Frequencies Full)",
+            "Only reduces gain on the peaking frequency band (<140, 140-650, 650-3.6k, >3.6k) while harmony stays full",
+            dsp.band_peak_guard,
+            HitAction::ToggleDspBandPeakGuard,
+        );
+        *cy += 62;
+        let max_safe_pwr = self.snapshot.effective_device_profile().max_safe_power_pct;
+        let pwr_lbl = if dsp.membrane_guard && dsp.power_utilization_pct >= max_safe_pwr - 0.5 {
+            format!("{:.0}% (Safe Cap)", dsp.power_utilization_pct)
+        } else {
+            format!("{:.0}% Reserve", dsp.power_utilization_pct)
+        };
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Smart Device Power Utilization (Keep Slider Normal -> Utilize up to 200%)",
+            &pwr_lbl,
+            (dsp.power_utilization_pct - 100.0) / 100.0,
+            SliderTarget::DspPowerUtilization,
+        );
+        *cy += 62;
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Speaker Membrane Excursion & Coil Protection",
+            "Engages steep subsonic excursion blocking & per-driver safe power ceilings (protects laptop/BT/2.1 cones)",
+            dsp.membrane_guard,
+            HitAction::ToggleDspMembraneGuard,
+        );
+        *cy += 62;
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Adaptive Program Volume Leveler (Noise-Gated)",
+            "Brings quiet scenes/speech up smoothly while ignoring background noise floor",
+            dsp.dynamic_volume_enabled,
+            HitAction::ToggleDspDynVol,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Dynamic Volume Intensity",
+            &format!("{:.0}%", dsp.dynamic_volume_amount * 100.0),
+            dsp.dynamic_volume_amount,
+            SliderTarget::DspDynVolAmount,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Target Loudness Anchor",
+            &format!("{:.1} dBFS", dsp.dynamic_volume_target_lufs),
+            (dsp.dynamic_volume_target_lufs + 24.0) / 15.0,
+            SliderTarget::DspDynVolTarget,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Maximum Quiet-Passage Gain Boost",
+            &format!("+{:.1} dB", dsp.dynamic_volume_max_boost_db),
+            dsp.dynamic_volume_max_boost_db / 14.0,
+            SliderTarget::DspDynVolMaxBoost,
+        );
+        *cy += 66;
+
+        // 7. True-Peak Brickwall Limiter & Soundstage
+        self.draw_section_header(cx, cy, "5ms Lookahead Brickwall Limiter & Soundstage");
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "5 ms Lookahead True-Peak Brickwall Limiter",
+            "4-point cubic inter-sample peak detection guarantees 0.00% hard DAC clipping on transients",
+            dsp.limiter_enabled,
+            HitAction::ToggleDspLimiter,
+        );
+        *cy += 62;
+        self.draw_toggle_pill(
+            cx,
+            *cy,
+            "Analog Soft-Knee Saturation Guard Before Limiter",
+            "Rounds extreme peaks smoothly inside the final 1.5 dB headroom margin",
+            dsp.soft_clip_enabled,
+            HitAction::ToggleDspSoftClip,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "True-Peak / SPL Safety Ceiling",
+            &format!("{:.1} dBFS{}", dsp.effective_ceiling_db(), match dsp.spl_cap_db {
+                75 => " (75dB Safe)",
+                85 => " (85dB Travel)",
+                _ => "",
+            }),
+            (dsp.limiter_ceiling_db + 16.0) / 15.9,
+            SliderTarget::DspLimiterCeiling,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Limiter Release Time",
+            &format!("{:.0} ms", dsp.limiter_release_ms),
+            (dsp.limiter_release_ms - 15.0) / 235.0,
+            SliderTarget::DspLimiterRelease,
+        );
+        *cy += 66;
+
+        // 7b. Spatial Surround & Binaural Audio Engine (2.0 / 5.1 / 7.1 • DTS:X • THX • Dolby Atmos)
+        self.draw_section_header(cx, cy, "Spatial Surround Audio (5.1 / 7.1 • DTS:X • THX • Dolby Atmos)");
+        let ch_cols = 3i32;
+        let ch_gap = 8;
+        let ch_w = (card_w - ch_gap * (ch_cols - 1)) / ch_cols;
+        for (ci, cm) in velox_dsp::SpatialChannelsMode::ALL.iter().enumerate() {
+            self.draw_chip_button(
+                cx + ci as i32 * (ch_w + ch_gap),
+                *cy,
+                ch_w,
+                34,
+                cm.label(),
+                dsp.spatial_channels == *cm,
+                None,
+                HitAction::SetSpatialChannels(cm.channel_count()),
+            );
+        }
+        *cy += 42;
+        let sp_cols = 4i32;
+        let sp_gap = 8;
+        let sp_w = (card_w - sp_gap * (sp_cols - 1)) / sp_cols;
+        for (si, sm) in velox_dsp::SpatialMode::ALL.iter().enumerate() {
+            self.draw_chip_button(
+                cx + si as i32 * (sp_w + sp_gap),
+                *cy,
+                sp_w,
+                34,
+                sm.label(),
+                dsp.spatial_mode == *sm,
+                None,
+                HitAction::SetSpatialMode(*sm),
+            );
+        }
+        *cy += 40;
+        let ch_note = match dsp.spatial_channels {
+            velox_dsp::SpatialChannelsMode::Surround51 => "Virtual 5.1 (6ch) PipeWire sink active -> binaural headphones | ",
+            velox_dsp::SpatialChannelsMode::Surround71 => "Virtual 7.1 (8ch) PipeWire sink active -> binaural headphones | ",
+            velox_dsp::SpatialChannelsMode::Stereo20 => "",
+        };
+        let sp_desc = format!("{ch_note}{}", dsp.spatial_mode.description());
+        self.painter.draw_text(
+            &mut self.rgba_buf,
+            w,
+            h,
+            cx + 4,
+            *cy,
+            card_w - 8,
+            &sp_desc,
+            11.0,
+            [162, 184, 222, 235],
+        );
+        *cy += 24;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Spatial Immersion / Binaural Cue Strength",
+            &format!("{:.0}% ({})", dsp.spatial_intensity * 100.0, dsp.spatial_mode.short_label()),
+            dsp.spatial_intensity,
+            SliderTarget::DspSpatialIntensity,
+        );
+        *cy += 62;
+        let half_qx_w = (card_w - 10) / 2;
+        self.draw_chip_button(
+            cx,
+            *cy,
+            half_qx_w,
+            34,
+            "Logitech PRO X Lightspeed: DTS:X 7.1 + Deep Sub",
+            self.config.audio_active_device_profile == "logitech_pro_x_dtsx",
+            None,
+            HitAction::SelectAcousticDeviceProfile("logitech_pro_x_dtsx".to_string()),
+        );
+        self.draw_chip_button(
+            cx + half_qx_w + 10,
+            *cy,
+            half_qx_w,
+            34,
+            "Logitech PRO X: Clean Rebass + Wide Stage",
+            self.config.audio_active_device_profile == "logitech_pro_x_rebass",
+            None,
+            HitAction::SelectAcousticDeviceProfile("logitech_pro_x_rebass".to_string()),
+        );
+        *cy += 44;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Holographic 3D Soundstage Width (Mono-Anchored Sub)",
+            &format!("{:.2}x", dsp.stereo_width),
+            (dsp.stereo_width - 0.5) / 1.7,
+            SliderTarget::DspStereoWidth,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Bauer Headphone Crossfeed (300 us HRTF)",
+            &format!("{:.0}%", dsp.crossfeed_amount * 100.0),
+            dsp.crossfeed_amount,
+            SliderTarget::DspCrossfeed,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "Tube Even-Harmonic Warmth (2nd-Order Analog)",
+            &format!("{:.0}%", dsp.tube_warmth * 100.0),
+            dsp.tube_warmth,
+            SliderTarget::DspTubeWarmth,
+        );
+        *cy += 62;
+        self.draw_slider_row(
+            cx,
+            *cy,
+            "L/R Channel Balance",
+            &format!("{:+.0}%", dsp.channel_balance * 100.0),
+            (dsp.channel_balance + 0.5) / 1.0,
+            SliderTarget::DspChannelBalance,
+        );
+        *cy += 66;
+        } // end if show_stage_rebass
+
+        if show_eq {
+        // 8. 10-Band Parametric Graphic EQ Matrix (2 columns x 5 rows)
+        self.draw_section_header(cx, cy, "10-Band Audiophile Parametric Equalizer");
+        let half_eq_w = (card_w - 12) / 2;
+        for row in 0..5usize {
+            for col in 0..2usize {
+                let band = row * 2 + col;
+                let bx = cx + col as i32 * (half_eq_w + 12);
+                let by = *cy;
+                if !self.drawing_content || self.is_y_visible(by, 54) {
+                    fill_rounded_rect(&mut self.rgba_buf, w, h, bx, by, half_eq_w, 50, 9, [20, 29, 49, 225]);
+                    stroke_rounded_rect(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        half_eq_w,
+                        50,
+                        9,
+                        1,
+                        [72, 92, 132, 95],
+                    );
+                    self.painter.draw_text(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        bx + 12,
+                        by + 8,
+                        120,
+                        velox_dsp::EQ_BAND_LABELS[band],
+                        12.5,
+                        [236, 242, 255, 255],
+                    );
+                    let db = dsp.eq_bands_db[band];
+                    let val_s = format!("{db:+.1} dB");
+                    let vw = self.painter.measure_text(&val_s, 12.0);
+                    self.painter.draw_text(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        bx + half_eq_w - vw - 12,
+                        by + 8,
+                        90,
+                        &val_s,
+                        12.0,
+                        [accent[0], accent[1], accent[2], 255],
+                    );
+                    self.draw_inline_slider_track(
+                        bx + 12,
+                        by + 32,
+                        half_eq_w - 24,
+                        (db + 12.0) / 24.0,
+                        SliderTarget::DspEqBand { band },
+                    );
+                }
+            }
+            *cy += 56;
+        }
+        self.draw_chip_button(
+            cx,
+            *cy,
+            190,
+            30,
+            "Reset 10-Band EQ Flat",
+            false,
+            None,
+            HitAction::ResetDspEqFlat,
+        );
+        *cy += 44;
+        }
     }
 
     fn draw_app_picker_row<F>(
@@ -5018,6 +9333,7 @@ impl CompositorHandler for SettingsApp {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        self.frame_pending = false;
         if self.needs_redraw {
             self.render_ui(qh);
         }
@@ -5196,6 +9512,13 @@ impl PointerHandler for SettingsApp {
                         .find(|r| r.rect.contains(px, py))
                         .cloned()
                     {
+                        if !matches!(hit.action, HitAction::StartCaptureShortcut(_))
+                            && self.capturing_shortcut_id.is_some()
+                        {
+                            self.capturing_shortcut_id = None;
+                            self.capturing_pending_super = false;
+                            self.needs_redraw = true;
+                        }
                         match hit.action {
                             HitAction::SliderTrack { target, rect } => {
                                 self.active_drag = Some((target, rect));
@@ -5203,6 +9526,9 @@ impl PointerHandler for SettingsApp {
                             }
                             other => self.execute_action(other),
                         }
+                    } else if self.capturing_shortcut_id.take().is_some() {
+                        self.capturing_pending_super = false;
+                        self.needs_redraw = true;
                     } else if self.app_ctx_menu.take().is_some() {
                         self.needs_redraw = true;
                     } else if px >= w - 18 && py >= h - 18 && !self.maximized {
@@ -5216,7 +9542,10 @@ impl PointerHandler for SettingsApp {
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                    if self.active_drag.take().is_some() && self.dirty_config {
+                    if let Some((target, rect)) = self.active_drag.take() {
+                        self.apply_slider_at(target, rect, px, true);
+                        self.last_slider_quantized = None;
+                    } else if self.dirty_config {
                         self.save_config("Slider adjusted");
                     }
                 }
@@ -5236,9 +9565,7 @@ impl PointerHandler for SettingsApp {
             }
         }
 
-        if self.needs_redraw {
-            self.render_ui(qh);
-        }
+        self.present_if_needed(qh);
     }
 }
 
@@ -5269,8 +9596,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SettingsApp {
             }
             wl_keyboard::Event::Leave { .. } => {
                 app.active_text_field = None;
+                app.capturing_shortcut_id = None;
+                app.capturing_pending_super = false;
                 app.needs_redraw = true;
-                app.render_ui(qh);
+                app.present_if_needed(qh);
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -5284,6 +9613,92 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SettingsApp {
                 }
             }
             wl_keyboard::Event::Key { key, state, .. } => {
+                if let Some(shortcut_id) = app.capturing_shortcut_id.clone() {
+                    let Some(ref xkb_st) = app.xkb_state else {
+                        return;
+                    };
+                    let keycode = xkb::Keycode::new(key + 8);
+                    let sym = xkb_st.key_get_one_sym(keycode);
+                    let key_name = xkb::keysym_get_name(sym);
+                    let is_super = matches!(key_name.as_str(), "Super_L" | "Super_R");
+                    if state == WEnum::Value(wl_keyboard::KeyState::Released) {
+                        if is_super && app.capturing_pending_super {
+                            app.capturing_pending_super = false;
+                            app.capturing_shortcut_id = None;
+                            let combo = format_shortcut_combo(false, false, false, false, "Super");
+                            app.config.set_custom_shortcut(&shortcut_id, Some(&combo));
+                            app.save_config(&format!("Shortcut -> {combo}"));
+                            app.present_if_needed(qh);
+                        }
+                        return;
+                    }
+                    if state != WEnum::Value(wl_keyboard::KeyState::Pressed) {
+                        return;
+                    }
+                    if sym == xkb::Keysym::Escape {
+                        app.capturing_pending_super = false;
+                        app.capturing_shortcut_id = None;
+                        app.status_note = "Shortcut capture cancelled".to_string();
+                        app.needs_redraw = true;
+                        app.present_if_needed(qh);
+                        return;
+                    }
+                    let is_modifier_only = matches!(
+                        key_name.as_str(),
+                        "Shift_L"
+                            | "Shift_R"
+                            | "Control_L"
+                            | "Control_R"
+                            | "Alt_L"
+                            | "Alt_R"
+                            | "Meta_L"
+                            | "Meta_R"
+                            | "Super_L"
+                            | "Super_R"
+                            | "Hyper_L"
+                            | "Hyper_R"
+                            | "ISO_Level3_Shift"
+                            | "ISO_Level5_Shift"
+                            | "Mode_switch"
+                            | "Caps_Lock"
+                            | "Shift_Lock"
+                            | "Num_Lock"
+                    );
+                    if is_modifier_only {
+                        let ctrl_held =
+                            xkb_st.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
+                        let alt_held =
+                            xkb_st.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE);
+                        let shift_held =
+                            xkb_st.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE);
+                        app.capturing_pending_super =
+                            is_super && !ctrl_held && !alt_held && !shift_held;
+                        return;
+                    }
+                    app.capturing_pending_super = false;
+                    let ctrl_active =
+                        xkb_st.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
+                    let alt_active =
+                        xkb_st.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE);
+                    let shift_active =
+                        xkb_st.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE);
+                    let super_active =
+                        xkb_st.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE);
+                    let combo = format_shortcut_combo(
+                        ctrl_active,
+                        alt_active,
+                        shift_active,
+                        super_active,
+                        &key_name,
+                    );
+                    if !combo.is_empty() {
+                        app.capturing_shortcut_id = None;
+                        app.config.set_custom_shortcut(&shortcut_id, Some(&combo));
+                        app.save_config(&format!("Shortcut -> {combo}"));
+                    }
+                    app.present_if_needed(qh);
+                    return;
+                }
                 if state != WEnum::Value(wl_keyboard::KeyState::Pressed) {
                     return;
                 }
@@ -5293,36 +9708,90 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for SettingsApp {
                 let Some(ref xkb_st) = app.xkb_state else {
                     return;
                 };
-                if xkb_st.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE)
-                    || xkb_st.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE)
-                    || xkb_st.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE)
-                {
+                if xkb_st.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE) {
                     return;
                 }
+                let ctrl_active =
+                    xkb_st.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE);
+                let alt_active =
+                    xkb_st.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE);
+                let shift_active =
+                    xkb_st.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE);
                 let keycode = xkb::Keycode::new(key + 8);
                 let sym = xkb_st.key_get_one_sym(keycode);
-                if sym == xkb::Keysym::Escape
-                    || sym == xkb::Keysym::Return
-                    || sym == xkb::Keysym::KP_Enter
-                {
+                if sym == xkb::Keysym::Escape {
+                    if field == AppTextField::BtPinInput {
+                        if let Some(prompt) = app.snapshot.bt_pairing_prompt.clone() {
+                            app.execute_action(HitAction::RespondBtPairing {
+                                prompt_id: prompt.id,
+                                accepted: false,
+                                use_input: false,
+                            });
+                            app.present_if_needed(qh);
+                            return;
+                        }
+                    }
                     app.active_text_field = None;
                     app.needs_redraw = true;
-                    app.render_ui(qh);
+                    app.present_if_needed(qh);
+                    return;
+                }
+                if sym == xkb::Keysym::Return || sym == xkb::Keysym::KP_Enter {
+                    if field == AppTextField::BtPinInput {
+                        if let Some(prompt) = app.snapshot.bt_pairing_prompt.clone() {
+                            app.execute_action(HitAction::RespondBtPairing {
+                                prompt_id: prompt.id,
+                                accepted: true,
+                                use_input: true,
+                            });
+                            app.present_if_needed(qh);
+                            return;
+                        }
+                    }
+                    app.active_text_field = None;
+                    app.needs_redraw = true;
+                    app.present_if_needed(qh);
                     return;
                 }
                 if sym == xkb::Keysym::BackSpace {
                     app.text_field_mut(field).pop();
+                    if field == AppTextField::KbLayoutSearch {
+                        app.kb_layout_page = 0;
+                    } else if field == AppTextField::DspDeviceSearch {
+                        app.dsp_device_page = 0;
+                    }
                     app.maybe_auto_switch_app_search(field);
                     app.needs_redraw = true;
-                    app.render_ui(qh);
+                    app.present_if_needed(qh);
                     return;
                 }
-                let utf8 = xkb_st.key_get_utf8(keycode);
+                let mut utf8 = xkb_st.key_get_utf8(keycode);
+                let has_non_ascii = utf8.chars().any(|c| !c.is_ascii() && !c.is_control());
+                if (ctrl_active || alt_active) && !has_non_ascii {
+                    if app.config.kb_layout.trim().eq_ignore_ascii_case("pl") && utf8.len() == 1 {
+                        if let Some(base_ch) = utf8.chars().next() {
+                            if let Some(pl_ch) =
+                                polish_programmer_altgr_char(base_ch, shift_active)
+                            {
+                                utf8 = pl_ch.to_string();
+                            } else {
+                                return;
+                            }
+                        }
+                    } else {
+                        return;
+                    }
+                }
                 if !utf8.is_empty() && !utf8.chars().any(char::is_control) {
                     app.text_field_mut(field).push_str(&utf8);
+                    if field == AppTextField::KbLayoutSearch {
+                        app.kb_layout_page = 0;
+                    } else if field == AppTextField::DspDeviceSearch {
+                        app.dsp_device_page = 0;
+                    }
                     app.maybe_auto_switch_app_search(field);
                     app.needs_redraw = true;
-                    app.render_ui(qh);
+                    app.present_if_needed(qh);
                 }
             }
             _ => {}
@@ -5346,6 +9815,7 @@ impl WindowHandler for SettingsApp {
         let new_w = configure.new_size.0.map(|v| v.get()).unwrap_or(self.width).max(760);
         let new_h = configure.new_size.1.map(|v| v.get()).unwrap_or(self.height).max(520);
         let size_changed = new_w != self.width || new_h != self.height;
+        let was_configured = self.configured;
         self.width = new_w;
         self.height = new_h;
         self.maximized = configure.is_maximized();
@@ -5353,7 +9823,12 @@ impl WindowHandler for SettingsApp {
         if size_changed {
             self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y);
         }
-        self.render_ui(qh);
+        if size_changed || !was_configured {
+            self.needs_redraw = true;
+            self.render_ui(qh);
+        } else {
+            self.present_if_needed(qh);
+        }
     }
 }
 
@@ -5407,11 +9882,7 @@ fn main() {
     let loop_signal = event_loop.get_signal();
 
     let config = Config::load_or_create();
-    let sys_ctrl = SystemController::start(
-        config.comms_output_device.clone(),
-        config.media_output_device.clone(),
-        config.auto_route_audio_roles,
-    );
+    let sys_ctrl = SystemController::start_observer_with_config(&config);
     sys_ctrl.send(SysCommand::SetShowSystemProcesses {
         enabled: config.show_system_processes,
     });
@@ -5424,6 +9895,10 @@ fn main() {
     let desktop_apps = scan_desktop_apps_including_hidden();
     let initial_app_id = desktop_apps.first().map(|a| a.id.clone());
     let (notif_history, notif_seen_apps) = load_notification_store();
+    let telemetry_mtime_nanos = DisplayTelemetry::modified_nanos();
+    let workspace_tel_mtime_nanos = WorkspaceTelemetry::modified_nanos();
+    let notif_store_mtime_nanos = notification_store_modified_nanos();
+    let config_mtime_nanos = Config::config_modified_nanos();
 
     let mut app = SettingsApp {
         registry_state: RegistryState::new(&globals),
@@ -5444,10 +9919,14 @@ fn main() {
         configured: false,
         maximized: false,
         needs_redraw: true,
+        frame_pending: false,
+        drawing_content: false,
         pointer_x: 0,
         pointer_y: 0,
         hovered_idx: None,
         active_drag: None,
+        last_slider_ipc: Instant::now() - Duration::from_secs(1),
+        last_slider_quantized: None,
         scroll_y: 0,
         max_scroll_y: 0,
         active_tab: SettingsTab::Personalize,
@@ -5455,6 +9934,30 @@ fn main() {
         desktop_apps,
         app_store,
         active_text_field: None,
+        kb_search_query: String::new(),
+        kb_layout_page: 0,
+        dsp_device_query: String::new(),
+        dsp_device_brand: "All".to_string(),
+        dsp_device_page: 0,
+        bt_pin_draft: String::new(),
+        last_bt_pairing_prompt_id: 0,
+        last_device_restore_seq: 0,
+        capturing_shortcut_id: None,
+        capturing_pending_super: false,
+        audio_subtab: AudioStudioSubTab::AllOverview,
+        confirm_revert_profile: false,
+        dsp_shm: velox_dsp::ShmMapping::open_or_create_default(),
+        live_telem: velox_dsp::DspLiveTelemetry::silent(snapshot.dsp_sample_rate),
+        last_shm_active_frames: 0,
+        last_shm_frame_at: Instant::now() - Duration::from_secs(5),
+        ui_out_peak_l_db: -96.0,
+        ui_out_peak_r_db: -96.0,
+        ui_band_level_db: [-96.0; 4],
+        ui_band_gr_db: [0.0; 4],
+        ui_limiter_gr_db: 0.0,
+        ui_dyn_bass_db: 0.0,
+        ui_power_pct: 100.0,
+        ui_membrane_pct: 0.0,
         app_filter_query: String::new(),
         app_filter_category: AppCategory::All,
         selected_app_id: None,
@@ -5484,6 +9987,7 @@ fn main() {
         notif_history,
         notif_seen_apps,
         display_telemetry: DisplayTelemetry::load(),
+        workspace_telemetry: WorkspaceTelemetry::load(),
         selected_monitor: None,
         display_modal: None,
         sys_ctrl,
@@ -5494,23 +9998,46 @@ fn main() {
         app_row_rects: Vec::new(),
         app_ctx_menu: None,
         last_saved_at: None,
+        telemetry_mtime_nanos,
+        workspace_tel_mtime_nanos,
+        notif_store_mtime_nanos,
+        config_mtime_nanos,
+        apps_dir_sig: desktop_dirs_signature(),
+        last_apps_dir_check: Instant::now(),
+        last_mem_trim_at: Instant::now(),
         status_note: "Live hot-reload active (~/.config/velox-wm/config.toml)".to_string(),
         dirty_config: false,
     };
     let mut cli_app_target: Option<String> = None;
+    let mut cli_tab_target: Option<SettingsTab> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--app" {
             cli_app_target = args.next();
+        } else if arg == "--tab" {
+            if let Some(t) = args.next().and_then(|v| SettingsTab::from_arg(&v)) {
+                cli_tab_target = Some(t);
+            }
         }
     }
     if let Some(target_id) = cli_app_target.or_else(|| {
-        take_settings_cmd().and_then(|c| c.strip_prefix("edit-app:").map(str::to_string))
+        take_settings_cmd().and_then(|c| {
+            if let Some(tab_s) = c.strip_prefix("tab:") {
+                cli_tab_target = SettingsTab::from_arg(tab_s);
+                None
+            } else {
+                c.strip_prefix("edit-app:").map(str::to_string)
+            }
+        })
     }) {
         app.active_tab = SettingsTab::AppsStartup;
         app.scroll_y = 520;
         app.select_app_for_edit(&target_id);
         app.status_note = format!("Editing {target_id}");
+    } else if let Some(tab) = cli_tab_target {
+        app.active_tab = tab;
+        app.scroll_y = 0;
+        app.status_note = format!("Opened {} Studio", tab.title());
     } else if let Some(ref first_id) = initial_app_id {
         app.select_app_for_edit(first_id);
     }
@@ -5526,7 +10053,16 @@ fn main() {
             move |_, _, state| {
                 let mut changed = false;
                 if let Some(cmd) = take_settings_cmd() {
-                    if let Some(app_id) = cmd.strip_prefix("edit-app:") {
+                    if let Some(tab_s) = cmd.strip_prefix("tab:") {
+                        if let Some(tab) = SettingsTab::from_arg(tab_s) {
+                            state.active_tab = tab;
+                            state.app_ctx_menu = None;
+                            state.scroll_y = 0;
+                            state.confirm_revert_profile = false;
+                            state.status_note = format!("Opened {} Studio", tab.title());
+                            changed = true;
+                        }
+                    } else if let Some(app_id) = cmd.strip_prefix("edit-app:") {
                         state.app_store = AppLibraryStore::load_or_default();
                         state.desktop_apps = scan_desktop_apps_including_hidden();
                         state.active_tab = SettingsTab::AppsStartup;
@@ -5538,28 +10074,133 @@ fn main() {
                     }
                 }
                 if let Some(next) = state.sys_ctrl.snapshot_if_changed(state.snapshot.version) {
+                    let prompt_id = next.bt_pairing_prompt.as_ref().map(|p| p.id).unwrap_or(0);
+                    if prompt_id != state.last_bt_pairing_prompt_id {
+                        state.last_bt_pairing_prompt_id = prompt_id;
+                        state.bt_pin_draft.clear();
+                        if let Some(ref p) = next.bt_pairing_prompt {
+                            if state.active_tab == SettingsTab::NetworkPower
+                                && matches!(
+                                    p.kind,
+                                    BtPairingPromptKind::EnterPin
+                                        | BtPairingPromptKind::EnterPasskey
+                                )
+                            {
+                                state.active_text_field = Some(AppTextField::BtPinInput);
+                            }
+                        } else if state.active_text_field == Some(AppTextField::BtPinInput) {
+                            state.active_text_field = None;
+                        }
+                    }
+                    if next.device_restore_event_seq != state.last_device_restore_seq {
+                        state.last_device_restore_seq = next.device_restore_event_seq;
+                        if let Some(ref sink) = next.restored_device_sink {
+                            state.config.record_recent_output_device(sink);
+                        }
+                        if let Some(ref st) = next.restored_device_state {
+                            state.config.apply_saved_device_audio_state(st);
+                            if let Some(v) = st.volume_pct {
+                                state.config.saved_volume_pct = Some(v);
+                            }
+                            if let Some(m) = st.muted {
+                                state.config.saved_muted = Some(m);
+                            }
+                        } else if let Some(ref sink) = next.restored_device_sink {
+                            if let Some(prof_id) = next.device_profiles.get(sink).cloned() {
+                                state.config.audio_active_device_profile = prof_id;
+                            }
+                        }
+                        for (k, v) in &next.device_states {
+                            state.config.audio_device_states.insert(k.clone(), v.clone());
+                        }
+                        if !next.recent_output_devices.is_empty() {
+                            state.config.audio_recent_output_devices =
+                                next.recent_output_devices.clone();
+                        }
+                        if !next.device_switch_banner.is_empty() {
+                            state.status_note = next.device_switch_banner.clone();
+                        }
+                    }
                     state.snapshot = next;
                     changed = true;
                 }
-                let next_tel = DisplayTelemetry::load();
-                if next_tel != state.display_telemetry {
-                    state.display_telemetry = next_tel;
+                if state.last_apps_dir_check.elapsed() >= Duration::from_secs(2) {
+                    state.last_apps_dir_check = Instant::now();
+                    let sig = desktop_dirs_signature();
+                    if sig != state.apps_dir_sig {
+                        state.apps_dir_sig = sig;
+                        state.app_store = AppLibraryStore::load_or_default();
+                        state.reload_app_library("Auto-refreshed newly installed applications");
+                        changed = true;
+                    }
+                }
+                let tel_mtime = DisplayTelemetry::modified_nanos();
+                if tel_mtime != state.telemetry_mtime_nanos {
+                    state.telemetry_mtime_nanos = tel_mtime;
+                    let next_tel = DisplayTelemetry::load();
+                    if next_tel != state.display_telemetry {
+                        state.display_telemetry = next_tel;
+                        changed = true;
+                    }
+                }
+                let ws_tel_mtime = WorkspaceTelemetry::modified_nanos();
+                if ws_tel_mtime != state.workspace_tel_mtime_nanos {
+                    state.workspace_tel_mtime_nanos = ws_tel_mtime;
+                    let next_ws_tel = WorkspaceTelemetry::load();
+                    if next_ws_tel != state.workspace_telemetry {
+                        state.workspace_telemetry = next_ws_tel;
+                        changed = true;
+                    }
+                }
+                let notif_mtime = notification_store_modified_nanos();
+                if notif_mtime != state.notif_store_mtime_nanos {
+                    state.notif_store_mtime_nanos = notif_mtime;
+                    let (next_hist, next_seen) = load_notification_store();
+                    if next_hist.len() != state.notif_history.len()
+                        || next_hist.first() != state.notif_history.first()
+                        || next_seen != state.notif_seen_apps
+                    {
+                        state.notif_history = next_hist;
+                        state.notif_seen_apps = next_seen;
+                        changed = true;
+                    }
+                }
+                let cfg_mtime = Config::config_modified_nanos();
+                if cfg_mtime != state.config_mtime_nanos
+                    && state.active_drag.is_none()
+                    && !state.dirty_config
+                    && state.capturing_shortcut_id.is_none()
+                {
+                    state.config_mtime_nanos = cfg_mtime;
+                    state.config = Config::load_or_create();
                     changed = true;
                 }
-                let (next_hist, next_seen) = load_notification_store();
-                if next_hist.len() != state.notif_history.len()
-                    || next_hist.first() != state.notif_history.first()
-                    || next_seen != state.notif_seen_apps
-                {
-                    state.notif_history = next_hist;
-                    state.notif_seen_apps = next_seen;
+                let (dsp_redraw, dsp_fast) = if state.active_tab == SettingsTab::Audio {
+                    state.poll_live_dsp_telemetry()
+                } else {
+                    (false, false)
+                };
+                if dsp_redraw {
                     changed = true;
+                }
+                if state.last_mem_trim_at.elapsed() >= Duration::from_secs(12) {
+                    state.last_mem_trim_at = Instant::now();
+                    state.painter.trim_glyph_cache(384);
+                    trim_icon_cache(48);
+                    trim_process_heaps();
                 }
                 if changed {
                     state.needs_redraw = true;
-                    state.render_ui(&qh_timer);
+                    state.present_if_needed(&qh_timer);
                 }
-                TimeoutAction::ToDuration(Duration::from_millis(500))
+                let next_poll = if state.active_tab == SettingsTab::Audio && dsp_fast {
+                    Duration::from_millis(16)
+                } else if state.active_tab == SettingsTab::Audio && state.snapshot.dsp_active {
+                    Duration::from_millis(110)
+                } else {
+                    Duration::from_millis(500)
+                };
+                TimeoutAction::ToDuration(next_poll)
             },
         )
         .expect("insert poll timer");
@@ -5616,5 +10257,83 @@ mod tests {
         mon.primary = true;
         assert_eq!(mon.scale, 1.0);
         assert_eq!(cfg.monitor_cfg("HDMI-A-1").map(|m| m.refresh_hz), Some(120));
+    }
+
+    #[test]
+    fn min_window_size_slider_bounds_match_safe_floor() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.effective_min_window_size(), (340, 240));
+        cfg.min_window_size = (80, 50);
+        assert_eq!(cfg.effective_min_window_size(), (120, 90));
+        cfg.min_window_size = (480, 360);
+        assert_eq!(cfg.effective_min_window_size(), (480, 360));
+    }
+
+    #[test]
+    fn audiophile_dsp_studio_tab_arg_presets_and_curve_work() {
+        assert_eq!(SettingsTab::from_arg("audio"), Some(SettingsTab::Audio));
+        assert_eq!(SettingsTab::from_arg("DSP"), Some(SettingsTab::Audio));
+        assert_eq!(SettingsTab::from_arg("unknown"), None);
+
+        let mut cfg = Config::default();
+        assert_eq!(cfg.max_hardware_volume_pct(), 100);
+        cfg.apply_dsp_preset(velox_dsp::DspPreset::CrystalCinema);
+        let p = cfg.to_dsp_params();
+        assert!(p.enabled);
+        assert!(p.limiter_enabled);
+        assert!(p.normalize_enabled);
+        assert!(p.band_peak_guard);
+        assert!(p.membrane_guard);
+        assert!(p.magnitude_response_db(10000.0, 48000.0).is_finite());
+
+        // Searchable device profiler covers Logitech Z623 + PRO X Rebass + Philips TAK5500AL + major brands
+        let z623 = velox_dsp::search_device_profiles("logitech z623", "All");
+        assert!(z623.iter().any(|d| d.id == "logitech_z623"));
+        let prox = velox_dsp::search_device_profiles("pro x", "Logitech");
+        assert!(prox.iter().any(|d| d.id == "logitech_pro_x_rebass"));
+        assert!(prox.iter().any(|d| d.id == "logitech_pro_x_dtsx"));
+        let tak = velox_dsp::search_device_profiles("philips tak5500al", "Philips");
+        assert!(tak.iter().any(|d| d.id == "philips_tak5500al_safe75"));
+        assert!(tak.iter().any(|d| d.id == "philips_tak5500al_travel85"));
+
+        // Spatial 5.1/7.1 + DTS:X/THX/Atmos + deep felt sub persistence across presets & device profiles
+        cfg.bind_and_apply_device_profile(Some("usb_prox"), "logitech_pro_x_dtsx");
+        assert_eq!(cfg.audio_dsp_spatial_mode, "dtsx");
+        assert_eq!(cfg.audio_dsp_spatial_channels, 8);
+        assert!(cfg.audio_dsp_sub_bass_depth >= 0.70);
+        cfg.audio_dsp_spatial_mode = "atmos".to_string();
+        cfg.audio_dsp_spatial_channels = 6;
+        cfg.apply_dsp_preset(velox_dsp::DspPreset::CleanRebass);
+        assert_eq!(cfg.audio_dsp_spatial_mode, "atmos");
+        assert_eq!(cfg.audio_dsp_spatial_channels, 6);
+
+        // 8 selectable DSP presets & wide 2.20x soundstage + profile save/revert persistence
+        assert_eq!(velox_dsp::DspPreset::SELECTABLE.len(), 8);
+        cfg.apply_dsp_preset(velox_dsp::DspPreset::CleanRebass);
+        assert!(cfg.audio_dsp_dynamic_bass_db >= 7.0);
+        cfg.bind_and_apply_device_profile(Some("usb_logi"), "logitech_pro_x_rebass");
+        cfg.audio_dsp_stereo_width = 2.10;
+        cfg.save_active_profile_tuning(Some("usb_logi"), "logitech_pro_x_rebass");
+        assert!(cfg.has_saved_profile_override("logitech_pro_x_rebass"));
+        cfg.revert_profile_tuning("logitech_pro_x_rebass", true);
+        assert!(!cfg.has_saved_profile_override("logitech_pro_x_rebass"));
+    }
+
+    #[test]
+    fn custom_shortcuts_and_lock_screen_mode_round_trip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.lock_screen_mode, LockScreenMode::LightDm);
+        assert!(!SHORTCUT_CATALOG.is_empty());
+        assert_eq!(cfg.effective_shortcut("lock_screen").as_deref(), Some("Win+L"));
+
+        let custom = format_shortcut_combo(true, true, false, false, "l");
+        assert_eq!(custom, "Ctrl+Alt+L");
+        cfg.set_custom_shortcut("lock_screen", Some(&custom));
+        assert!(cfg.is_shortcut_customized("lock_screen"));
+        assert_eq!(cfg.effective_shortcut("lock_screen").as_deref(), Some("Ctrl+Alt+L"));
+
+        cfg.set_custom_shortcut("lock_screen", None);
+        assert!(!cfg.is_shortcut_customized("lock_screen"));
+        assert_eq!(cfg.effective_shortcut("lock_screen").as_deref(), Some("Win+L"));
     }
 }

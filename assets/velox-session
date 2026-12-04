@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Ignore termination signals from top/btop/kill so the compositor session stays protected
+trap '' TERM HUP INT QUIT
+
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=velox
 export MOZ_ENABLE_WAYLAND=1
@@ -11,12 +14,33 @@ export VELOX_SUPERVISED=1
 LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/velox-wm"
 mkdir -p "$LOG_DIR"
 
+rapid_failures=0
 while true; do
+    start_ts=$(date +%s)
     status=0
     /usr/local/bin/velox-wm --drm >>"$LOG_DIR/velox.log" 2>&1 || status=$?
+    end_ts=$(date +%s)
+    uptime=$((end_ts - start_ts))
+
     if [ "$status" -eq 42 ]; then
+        rapid_failures=0
         echo "[velox-session] Seamless reload requested (exit 42); starting updated velox-wm..." >>"$LOG_DIR/velox.log"
         sleep 0.1
+        continue
+    fi
+    if [ "$status" -eq 0 ]; then
+        exit 0
+    fi
+    if [ "$uptime" -ge 4 ]; then
+        rapid_failures=0
+        echo "[velox-session] Compositor terminated unexpectedly (status $status after ${uptime}s); recovering..." >>"$LOG_DIR/velox.log"
+        sleep 0.15
+        continue
+    fi
+    rapid_failures=$((rapid_failures + 1))
+    if [ "$rapid_failures" -le 2 ] && [ "$status" -eq 137 ]; then
+        echo "[velox-session] SIGKILL recovery attempt $rapid_failures..." >>"$LOG_DIR/velox.log"
+        sleep 0.15
         continue
     fi
     exit "$status"

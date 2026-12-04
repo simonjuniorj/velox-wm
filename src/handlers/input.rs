@@ -173,6 +173,8 @@ enum KeyAction {
     StepWorkspace(i32),
     MoveToWorkspace(usize),
     MoveNextMonitor,
+    CycleKeyboardLayout,
+    CancelActiveDrag,
     Quit,
     VolumeUp,
     VolumeDown,
@@ -205,20 +207,44 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
             let start_menu_open = state.ui.active_popup == ActivePopup::StartMenu;
             let notif_reply_open = state.ui.active_popup == ActivePopup::Notifications
                 && state.ui.notif_reply_target.is_some();
+            let wifi_pw_open = state.ui.active_popup == ActivePopup::NetworkBt
+                && state.ui.wifi_password_target.is_some();
+            let bt_pin_open = state.ui.active_popup == ActivePopup::Bluetooth
+                && state.sys_snap.bt_pairing_prompt.is_some();
             let reload_confirm_open = matches!(state.ui.active_popup, ActivePopup::ReloadConfirm { .. });
             let alt_tab_open = state.ui.is_alt_tab_open();
             let taskbar_locked = state.is_taskbar_locked();
             let win_shortcuts = state.config.windows_shortcuts;
+            let kb_layout = state.config.kb_layout.clone();
+            let custom_shortcuts = state.config.custom_shortcuts.clone();
+            let multi_kb_layouts = state.config.active_kb_layout_list().len() > 1;
+            let drag_cancel_ready = state.is_pointer_grabbed() && state.active_move_backup.is_some();
 
-            let action = keyboard.input::<KeyAction, _>(
+            let (filter_result, mods_changed) = keyboard.input_intercept::<FilterResult<KeyAction>, _>(
                 state,
                 keycode,
                 key_state,
-                serial,
-                time,
                 |st, modifiers, handle| {
                     let sym = handle.modified_sym();
                     let raw = sym.raw();
+                    let utf8_str = xkbcommon::xkb::keysym_to_utf8(sym);
+                    let utf8 = if utf8_str.is_empty() {
+                        None
+                    } else {
+                        Some(utf8_str)
+                    };
+                    let is_level3_or_diacritic = modifiers.iso_level3_shift
+                        || crate::keyboard::is_non_ascii_or_diacritic_sym(
+                            sym.key_char(),
+                            utf8.as_deref(),
+                        )
+                        || matches!(
+                            raw,
+                            keysyms::KEY_ISO_Level3_Shift
+                                | keysyms::KEY_ISO_Level3_Latch
+                                | keysyms::KEY_ISO_Level3_Lock
+                                | keysyms::KEY_ISO_Level5_Shift
+                        );
                     if screen_locked {
                         if key_state == KeyState::Released {
                             return FilterResult::Intercept(KeyAction::LockIgnore);
@@ -232,14 +258,13 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                             }
                             keysyms::KEY_Escape => FilterResult::Intercept(KeyAction::LockEscape),
                             _ => {
-                                if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
-                                    if let Some(ch) = sym.key_char() {
-                                        if !ch.is_control() {
-                                            return FilterResult::Intercept(KeyAction::LockChar(
-                                                ch.to_string(),
-                                            ));
-                                        }
-                                    }
+                                if let Some(txt) = extract_typed_text_from_key(
+                                    &kb_layout,
+                                    modifiers,
+                                    sym.key_char(),
+                                    utf8.as_deref(),
+                                ) {
+                                    return FilterResult::Intercept(KeyAction::LockChar(txt));
                                 }
                                 FilterResult::Intercept(KeyAction::LockIgnore)
                             }
@@ -252,7 +277,6 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                             | keysyms::KEY_Alt_R
                             | keysyms::KEY_Meta_L
                             | keysyms::KEY_Meta_R
-                            | keysyms::KEY_ISO_Level3_Shift
                     );
 
                     if key_state == KeyState::Released {
@@ -297,6 +321,49 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                         _ => {}
                     }
 
+                    if !custom_shortcuts.is_empty() {
+                        let pressed = crate::config::ParsedShortcut {
+                            ctrl: modifiers.ctrl,
+                            alt: modifiers.alt,
+                            shift: modifiers.shift,
+                            super_key: modifiers.logo,
+                            key: crate::config::normalize_shortcut_key_name(
+                                &xkbcommon::xkb::keysym_get_name(sym),
+                            ),
+                        };
+                        for (id, combo) in &custom_shortcuts {
+                            if crate::config::parse_shortcut_combo(combo).as_ref() == Some(&pressed) {
+                                if let Some(act) = shortcut_id_to_action(id) {
+                                    return FilterResult::Intercept(act);
+                                }
+                            }
+                        }
+                        // A default combo whose action was rebound/disabled is released to the app.
+                        for spec in crate::config::SHORTCUT_CATALOG {
+                            if custom_shortcuts.contains_key(spec.id)
+                                && crate::config::parse_shortcut_combo(spec.default_combo).as_ref()
+                                    == Some(&pressed)
+                            {
+                                return FilterResult::Forward;
+                            }
+                        }
+                    }
+
+                    // Never intercept Level-3 / AltGr / diacritic characters (e.g. Polish ą,ć,ę,ł,ń,ó,ś,ź,ż) as WM shortcuts.
+                    if is_level3_or_diacritic && !modifiers.logo {
+                        if popup_open && (start_menu_open || notif_reply_open || wifi_pw_open) {
+                            if let Some(txt) = extract_typed_text_from_key(
+                                &kb_layout,
+                                modifiers,
+                                sym.key_char(),
+                                utf8.as_deref(),
+                            ) {
+                                return FilterResult::Intercept(KeyAction::PopupChar(txt));
+                            }
+                        }
+                        return FilterResult::Forward;
+                    }
+
                     // Standard Windows Ctrl+Shift+Esc (Process / Active Apps) & Alt+F4 (Close Window)
                     if win_shortcuts && modifiers.ctrl && modifiers.shift && raw == keysyms::KEY_Escape {
                         return FilterResult::Intercept(KeyAction::ToggleActiveApps);
@@ -306,9 +373,6 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                     }
                     if win_shortcuts && modifiers.alt && !modifiers.logo && raw == keysyms::KEY_F4 {
                         return FilterResult::Intercept(KeyAction::CloseFocused);
-                    }
-                    if modifiers.ctrl && modifiers.alt && !modifiers.logo && matches!(raw, keysyms::KEY_l | keysyms::KEY_L) {
-                        return FilterResult::Intercept(KeyAction::LockScreen);
                     }
                     // Windows Alt+Tab / Alt+Shift+Tab live switcher (always keep separate from Win+Tab TaskView)
                     let is_tab_key = matches!(raw, keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab)
@@ -323,6 +387,9 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                     if modifiers.logo && modifiers.ctrl && modifiers.shift && matches!(raw, keysyms::KEY_r | keysyms::KEY_R) {
                         return FilterResult::Intercept(KeyAction::SeamlessReload);
                     }
+                    if modifiers.logo && modifiers.ctrl && matches!(raw, keysyms::KEY_space) {
+                        return FilterResult::Intercept(KeyAction::CycleKeyboardLayout);
+                    }
                     if win_shortcuts && modifiers.logo && modifiers.ctrl && !modifiers.alt {
                         match raw {
                             keysyms::KEY_Left => return FilterResult::Intercept(KeyAction::StepWorkspace(-1)),
@@ -331,7 +398,14 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                         }
                     }
 
-                    if modifiers.logo || modifiers.alt {
+                    // When windows_shortcuts is enabled, only Super (Win) triggers WM chords so Alt/AltGr stays 100% clean for apps and diacritics.
+                    let wm_mod_active = if win_shortcuts {
+                        modifiers.logo
+                    } else {
+                        modifiers.logo || (modifiers.alt && !modifiers.ctrl)
+                    };
+
+                    if wm_mod_active {
                         if raw == keysyms::KEY_Tab && modifiers.logo {
                             if win_shortcuts {
                                 return FilterResult::Intercept(KeyAction::ToggleTaskView);
@@ -449,6 +523,9 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                                 return FilterResult::Intercept(KeyAction::SpawnTerminal)
                             }
                             keysyms::KEY_space => {
+                                if multi_kb_layouts {
+                                    return FilterResult::Intercept(KeyAction::CycleKeyboardLayout);
+                                }
                                 return FilterResult::Intercept(KeyAction::ToggleStartMenu)
                             }
                             keysyms::KEY_d | keysyms::KEY_D if !win_shortcuts => {
@@ -500,6 +577,10 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                         }
                     }
 
+                    if drag_cancel_ready && raw == keysyms::KEY_Escape {
+                        return FilterResult::Intercept(KeyAction::CancelActiveDrag);
+                    }
+
                     if popup_open {
                         match raw {
                             keysyms::KEY_Escape => {
@@ -508,7 +589,7 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                             keysyms::KEY_Return | keysyms::KEY_KP_Enter if reload_confirm_open => {
                                 return FilterResult::Intercept(KeyAction::PopupEnter)
                             }
-                            _ if start_menu_open || notif_reply_open => match raw {
+                            _ if start_menu_open || notif_reply_open || wifi_pw_open || bt_pin_open => match raw {
                                 keysyms::KEY_BackSpace => {
                                     return FilterResult::Intercept(KeyAction::PopupBackspace)
                                 }
@@ -522,14 +603,13 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                                     return FilterResult::Intercept(KeyAction::PopupDown)
                                 }
                                 _ => {
-                                    if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
-                                        if let Some(ch) = sym.key_char() {
-                                            if !ch.is_control() {
-                                                return FilterResult::Intercept(KeyAction::PopupChar(
-                                                    ch.to_string(),
-                                                ));
-                                            }
-                                        }
+                                    if let Some(txt) = extract_typed_text_from_key(
+                                        &kb_layout,
+                                        modifiers,
+                                        sym.key_char(),
+                                        utf8.as_deref(),
+                                    ) {
+                                        return FilterResult::Intercept(KeyAction::PopupChar(txt));
                                     }
                                     return FilterResult::Intercept(KeyAction::PopupChar(String::new()));
                                 }
@@ -542,8 +622,27 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                 },
             );
 
-            if let Some(action) = action {
-                execute_action(state, action);
+            match filter_result {
+                FilterResult::Forward => {
+                    update_forwarded_down_key(&mut state.forwarded_down_keys, keycode.raw(), key_state);
+                    keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+                    if key_state == KeyState::Pressed && !popup_open && !screen_locked {
+                        if let Some(win) = state.focused_window() {
+                            let now = std::time::Instant::now();
+                            let mut m = VeloxState::window_meta_mut(&win);
+                            m.last_input_at = Some(now);
+                        }
+                    }
+                }
+                FilterResult::Intercept(action) => {
+                    // Any key whose Press was forwarded to the client (e.g. Alt in Alt+Tab or Super tap)
+                    // must still flush its Release through `input_forward` before focus changes, so Smithay's
+                    // `forwarded_pressed_keys` never re-enters XWayland/Wine with a permanently stuck Alt key.
+                    if take_forwarded_release(&mut state.forwarded_down_keys, keycode.raw(), key_state) {
+                        keyboard.input_forward(state, keycode, key_state, serial, time, mods_changed);
+                    }
+                    execute_action(state, action);
+                }
             }
         }
         InputEvent::PointerMotion { event } => {
@@ -565,9 +664,8 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
             let delta = event.delta();
             let delta_unaccel = event.delta_unaccel();
             let utime = event.time();
-            let under = state.surface_under(state.pointer_location);
-            state.pointer.clone().relative_motion(
-                state,
+            let under = resolve_pointer_target_for_motion(state, state.pointer_location);
+            state.pointer_relative_motion(
                 under,
                 &RelativeMotionEvent {
                     delta: (delta.x, delta.y).into(),
@@ -584,10 +682,8 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
             handle_pointer_motion(state, pos, EventTime::from_micros(utime).millis());
         }
         InputEvent::PointerMotionAbsolute { event } => {
-            let output_geo = state
-                .outputs
-                .first()
-                .and_then(|o| state.active_space().output_geometry(o));
+            let lock_mode = state.pointer_lock_mode();
+            let output_geo = resolve_absolute_output_geo(state, &lock_mode);
 
             let mut pos = if let Some(geo) = output_geo {
                 event.position_transformed(geo.size) + geo.loc.to_f64()
@@ -595,7 +691,7 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                 let raw = event.position();
                 (raw.x, raw.y).into()
             };
-            pos = match state.pointer_lock_mode() {
+            pos = match lock_mode {
                 PointerLockMode::Locked => state.pointer_location,
                 PointerLockMode::Confined(rect) => clamp_to_rect(pos, rect),
                 PointerLockMode::Free => clamp_to_outputs(state, pos),
@@ -619,18 +715,66 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                 state.popups.cleanup();
             }
 
-            if button_state == ButtonState::Released && state.ui.is_dragging_slider() {
+            if button_state == ButtonState::Released
+                && button == BTN_LEFT
+                && state.ui.is_dragging_slider()
+            {
                 state.ui.end_slider_drag();
                 state.persist_hardware_if_dirty();
                 return;
             }
+            if button_state == ButtonState::Released
+                && button == BTN_LEFT
+                && state.ui.is_dragging_taskbar_tile()
+            {
+                if let Some((tile_id, target_visible_idx)) = state.ui.end_taskbar_tile_drag() {
+                    let visible = state.config.effective_taskbar_tiles();
+                    let full_order = state.config.all_taskbar_tiles_ordered();
+                    let target_full_idx = visible
+                        .get(target_visible_idx)
+                        .and_then(|target_id| full_order.iter().position(|(id, _)| id == target_id))
+                        .unwrap_or(target_visible_idx);
+                    if state.config.move_taskbar_tile_to_index(&tile_id, target_full_idx) {
+                        state.save_config_with_feedback();
+                    }
+                }
+                state.needs_redraw = true;
+                return;
+            }
+            if button_state == ButtonState::Released
+                && button == BTN_LEFT
+                && state.ui.is_handling_app_tile_press_or_drag()
+            {
+                if let Some(ws_idx) = state.ui.finish_app_tile_press_or_drag() {
+                    state.execute_ui_action(UiAction::FocusWindow(ws_idx));
+                }
+                state.needs_redraw = true;
+                return;
+            }
 
-            if !state.pointer.is_grabbed()
+            // Block accidental switching or cursor clicks outside active fullscreen/confined game until Alt+Tab or freeze.
+            let fs_game_locked = state.is_focused_fullscreen_game_active();
+            let pointer_confined =
+                fs_game_locked || !matches!(state.pointer_lock_mode(), PointerLockMode::Free);
+            if !pointer_confined
+                && !state.is_pointer_grabbed()
                 && (state.ui.captures_pointer(pos) || state.ui.is_popup_open())
             {
                 if button_state == ButtonState::Pressed {
+                    if state.ui.panel_hit_at_panel_geo(pos).is_some() {
+                        state.ui.last_popup_panel_geo = state
+                            .output_at_point(pos)
+                            .and_then(|o| state.active_space().output_geometry(&o));
+                    }
                     let right = button == BTN_RIGHT;
                     if let Some(action) = state.ui.click_at(pos, right) {
+                        if !right && !state.ui.is_popup_open() {
+                            if let UiAction::FocusWindow(ws_idx) = action {
+                                state.ui.begin_app_tile_press(ws_idx, pos);
+                                state.needs_redraw = true;
+                                return;
+                            }
+                        }
                         state.execute_ui_action(action);
                         return;
                     }
@@ -640,79 +784,118 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                 }
             }
 
-            let pointer = state.pointer.clone();
             let keyboard = state.keyboard.clone();
             let mod_held = keyboard.modifier_state().logo || keyboard.modifier_state().alt;
             let shift_held = keyboard.modifier_state().shift;
 
-            // Only route focus / WM drags when no pointer grab (like a terminal popup grab) is active!
-            if !state.pointer.is_grabbed() && button_state == ButtonState::Pressed {
-                if let Some((window, win_idx)) = state.window_under_point(pos) {
-                    state.focus_window(Some(window.clone()));
+            // Only route focus / WM drags when no pointer grab (like a terminal popup grab) or game lock is active;
+            // when a confined fullscreen game is active without Locked 3D aim, still allow clicking visible
+            // modal/webview/override-redirect dialogs stacked above the game to move keyboard focus into them.
+            if !state.is_pointer_grabbed() && button_state == ButtonState::Pressed {
+                if !pointer_confined {
+                    if let Some((window, win_idx)) = state.window_under_point(pos) {
+                        if VeloxState::window_meta(&window).override_redirect {
+                            if let Some(x11) = window.x11_surface() {
+                                state.focus_override_redirect_x11(x11);
+                            }
+                        } else {
+                            state.focus_window(Some(window.clone()));
+                        }
 
-                    if mod_held && button == BTN_LEFT {
-                        start_move_grab(state, window, serial, button);
-                        return;
-                    }
-                    if mod_held && button == BTN_RIGHT {
-                        start_resize_grab(state, window, serial, button);
-                        return;
-                    }
-                    if VeloxState::window_meta(&window).minimal_view
-                        && state.config.minimal_view_enabled
-                    {
-                        if button == BTN_RIGHT {
-                            if let Some(idx) = win_idx {
-                                let p = pos.to_i32_round();
-                                state.execute_ui_action(UiAction::OpenContextMenu {
-                                    target: ContextTarget::TaskbarWindow(idx),
-                                    pos: (p.x, p.y),
-                                });
+                        if mod_held && button == BTN_LEFT {
+                            start_move_grab(state, window, serial, button);
+                            return;
+                        }
+                        if mod_held && button == BTN_RIGHT {
+                            start_resize_grab(state, window, serial, button);
+                            return;
+                        }
+                        if VeloxState::window_meta(&window).minimal_view
+                            && state.config.minimal_view_enabled
+                        {
+                            if button == BTN_RIGHT {
+                                if let Some(idx) = win_idx {
+                                    let p = pos.to_i32_round();
+                                    state.execute_ui_action(UiAction::OpenContextMenu {
+                                        target: ContextTarget::TaskbarWindow(idx),
+                                        pos: (p.x, p.y),
+                                    });
+                                }
+                                return;
+                            }
+                            if button == BTN_LEFT
+                                && state.register_minimal_click_should_expand(&window)
+                            {
+                                state.expand_from_minimal_view(&window);
                             }
                             return;
                         }
-                        if button == BTN_LEFT && state.register_minimal_click_should_expand(&window)
+                        if !mod_held
+                            && !shift_held
+                            && button == BTN_RIGHT
+                            && state.is_builtin_menu_terminal(&window)
                         {
-                            state.expand_from_minimal_view(&window);
+                            state.last_terminal_right_click = Some((window, pos));
+                            let p = pos.to_i32_round();
+                            state.execute_ui_action(UiAction::OpenContextMenu {
+                                target: ContextTarget::Terminal,
+                                pos: (p.x, p.y),
+                            });
+                            return;
                         }
-                        return;
+                    } else {
+                        state.focus_window(None);
+                        if button == BTN_RIGHT {
+                            let p = pos.to_i32_round();
+                            state.execute_ui_action(UiAction::OpenContextMenu {
+                                target: ContextTarget::Desktop,
+                                pos: (p.x, p.y),
+                            });
+                            return;
+                        }
                     }
-                    if !mod_held
-                        && !shift_held
-                        && button == BTN_RIGHT
-                        && state.is_builtin_menu_terminal(&window)
-                    {
-                        state.last_terminal_right_click = Some((window, pos));
-                        let p = pos.to_i32_round();
-                        state.execute_ui_action(UiAction::OpenContextMenu {
-                            target: ContextTarget::Terminal,
-                            pos: (p.x, p.y),
-                        });
-                        return;
-                    }
-                } else {
-                    state.focus_window(None);
-                    if button == BTN_RIGHT {
-                        let p = pos.to_i32_round();
-                        state.execute_ui_action(UiAction::OpenContextMenu {
-                            target: ContextTarget::Desktop,
-                            pos: (p.x, p.y),
-                        });
-                        return;
+                } else if !matches!(state.pointer_lock_mode(), PointerLockMode::Locked) {
+                    if let Some((window, _)) = state.window_under_point(pos) {
+                        if VeloxState::window_meta(&window).override_redirect {
+                            if let Some(x11) = window.x11_surface() {
+                                state.focus_override_redirect_x11(x11);
+                            }
+                        } else if state.focused_window().as_ref() != Some(&window) {
+                            state.focus_window(Some(window));
+                        }
                     }
                 }
             }
 
-            pointer.button(
-                state,
-                &ButtonEvent {
-                    button,
-                    state: button_state,
-                    serial,
-                    time,
-                },
-            );
-            pointer.frame(state);
+            if button_state == ButtonState::Pressed {
+                if !state.is_pointer_grabbed() && !state.ui.is_popup_open() {
+                    let desired_under = resolve_pointer_target_for_motion(state, pos);
+                    let needs_enter = state.pointer_mutex_depth == 0
+                        && desired_under
+                            .as_ref()
+                            .is_some_and(|(t, _)| state.pointer.current_focus().as_ref() != Some(t));
+                    if needs_enter {
+                        state.pointer_motion(
+                            desired_under,
+                            &MotionEvent {
+                                location: pos,
+                                serial,
+                                time,
+                            },
+                        );
+                    }
+                }
+                if let Some(win) = state.focused_window() {
+                    VeloxState::window_meta_mut(&win).last_input_at =
+                        Some(std::time::Instant::now());
+                }
+            }
+            state.pointer_button(&ButtonEvent {
+                button,
+                state: button_state,
+                serial,
+                time,
+            });
         }
         InputEvent::PointerAxis { event } => {
             state.wake_from_user_input();
@@ -722,9 +905,11 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
             }
             let vertical = event.amount(Axis::Vertical).unwrap_or(0.0);
             let total = state.ui.filtered_app_indices(&state.apps).len();
-            if let Some(action) = state.ui.scroll_at(state.pointer_location, vertical, total) {
-                state.execute_ui_action(action);
-                return;
+            if !state.is_focused_fullscreen_game_active() {
+                if let Some(action) = state.ui.scroll_at(state.pointer_location, vertical, total) {
+                    state.execute_ui_action(action);
+                    return;
+                }
             }
 
             let source = event.source();
@@ -755,9 +940,7 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                 }
             }
 
-            let pointer = state.pointer.clone();
-            pointer.axis(state, frame);
-            pointer.frame(state);
+            state.pointer_axis(frame);
         }
         _ => {}
     }
@@ -780,25 +963,54 @@ fn handle_pointer_motion(state: &mut VeloxState, pos: Point<f64, Logical>, time:
         state.apply_slider_value(&target, val);
         return;
     }
+    if state.ui.update_taskbar_tile_drag(pos) {
+        state.needs_redraw = true;
+        return;
+    }
+    if let Some((from_ws_idx, to_ws_idx)) = state.ui.update_app_tile_drag(pos) {
+        if let Some(new_idx) = state.move_window_taskbar_slot(from_ws_idx, to_ws_idx) {
+            state.ui.set_dragging_app_ws_idx(new_idx);
+        }
+        state.needs_redraw = true;
+        return;
+    }
 
-    if state.ui.update_hover(pos) {
+    let fs_game_locked = state.is_focused_fullscreen_game_active();
+    let pointer_confined =
+        fs_game_locked || !matches!(state.pointer_lock_mode(), PointerLockMode::Free);
+
+    if !fs_game_locked && state.ui.update_hover(pos) {
         state.needs_redraw = true;
     }
-    if state.ui.captures_pointer(pos) && !state.pointer.is_grabbed() {
+    if !pointer_confined && state.ui.captures_pointer(pos) && !state.is_pointer_grabbed() {
+        if state.last_pointer_focus_wl.is_some()
+            || (state.pointer_mutex_depth == 0 && state.pointer.current_focus().is_some())
+        {
+            let serial = SERIAL_COUNTER.next_serial();
+            state.pointer_motion(
+                None,
+                &MotionEvent {
+                    location: pos,
+                    serial,
+                    time,
+                },
+            );
+        }
         state.cursor_status = CursorImageStatus::default_named();
         return;
     }
 
-    if state.pointer.is_grabbed() {
+    if state.is_pointer_grabbed() {
         state.needs_redraw = true;
     }
 
     let serial = SERIAL_COUNTER.next_serial();
-    let under = state.surface_under(pos);
+    let under = resolve_pointer_target_for_motion(state, pos);
 
-    if state.config.focus_follows_mouse
+    if !fs_game_locked
+        && state.config.focus_follows_mouse
         && matches!(state.pointer_lock_mode(), PointerLockMode::Free)
-        && !state.pointer.is_grabbed()
+        && !state.is_pointer_grabbed()
         && !state.ui.is_popup_open()
         && !state.ui.captures_pointer(pos)
         && !state.pointer_button_down
@@ -819,9 +1031,7 @@ fn handle_pointer_motion(state: &mut VeloxState, pos: Point<f64, Logical>, time:
         }
     }
 
-    let pointer = state.pointer.clone();
-    pointer.motion(
-        state,
+    state.pointer_motion(
         under,
         &MotionEvent {
             location: pos,
@@ -829,7 +1039,66 @@ fn handle_pointer_motion(state: &mut VeloxState, pos: Point<f64, Logical>, time:
             time,
         },
     );
-    pointer.frame(state);
+}
+
+/// Chooses the reference output geometry for absolute pointer events (confined game output when active).
+fn resolve_absolute_output_geo(
+    state: &VeloxState,
+    lock_mode: &PointerLockMode,
+) -> Option<Rectangle<i32, Logical>> {
+    match lock_mode {
+        PointerLockMode::Confined(rect) => state
+            .focused_window()
+            .and_then(|w| state.output_for_window(&w))
+            .and_then(|o| state.active_space().output_geometry(&o))
+            .or(Some(*rect)),
+        PointerLockMode::Locked => state
+            .focused_window()
+            .and_then(|w| state.output_for_window(&w))
+            .and_then(|o| state.active_space().output_geometry(&o))
+            .or_else(|| {
+                state
+                    .outputs
+                    .first()
+                    .and_then(|o| state.active_space().output_geometry(o))
+            }),
+        PointerLockMode::Free => state
+            .outputs
+            .first()
+            .and_then(|o| state.active_space().output_geometry(o)),
+    }
+}
+
+/// Ensures pointer motion never leaves the focused fullscreen game onto background layers or edges.
+fn resolve_pointer_target_for_motion(
+    state: &VeloxState,
+    pos: Point<f64, Logical>,
+) -> Option<(crate::state::FocusTarget, Point<f64, Logical>)> {
+    let hit = state.surface_under(pos);
+    let pointer_confined = state.is_focused_fullscreen_game_active()
+        || !matches!(state.pointer_lock_mode(), PointerLockMode::Free);
+    if !pointer_confined || state.is_pointer_grabbed() {
+        return hit;
+    }
+    let Some(game_win) = state.focused_window() else {
+        return hit;
+    };
+    let Some(game_target) = VeloxState::window_focus_target(&game_win) else {
+        return hit;
+    };
+    if hit
+        .as_ref()
+        .is_some_and(|(target, _)| state.target_is_game_or_overlay(&game_win, target))
+    {
+        hit
+    } else {
+        let win_loc = state
+            .active_space()
+            .element_location(&game_win)
+            .unwrap_or_default();
+        let origin = (win_loc - game_win.geometry().loc).to_f64();
+        Some((game_target, origin))
+    }
 }
 
 fn clamp_to_rect(pos: Point<f64, Logical>, rect: Rectangle<i32, Logical>) -> Point<f64, Logical> {
@@ -885,19 +1154,21 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
             }
         }
         KeyAction::LaunchSettings => {
-            if !state.is_taskbar_locked() {
+            if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
                 state.launch_system_settings();
             }
         }
         KeyAction::ToggleStartMenu => {
-            if !state.is_taskbar_locked() {
+            if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.ui.toggle_start_menu();
             }
         }
         KeyAction::ToggleAudioMixer => {
-            if !state.is_taskbar_locked() {
+            if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.sys.send(SysCommand::RefreshNow);
                 state.ui.toggle_audio_mixer();
             }
@@ -905,19 +1176,22 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
         KeyAction::ToggleActiveApps => {
             if !state.is_taskbar_locked() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.sys.send(SysCommand::RefreshNow);
                 state.ui.toggle_active_apps();
             }
         }
         KeyAction::ToggleCalendar => {
-            if !state.is_taskbar_locked() {
+            if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.ui.toggle_calendar();
             }
         }
         KeyAction::ToggleQuickSettings => {
-            if !state.is_taskbar_locked() {
+            if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.sys.send(SysCommand::RefreshNow);
                 state.ui.toggle_quick_settings();
             }
@@ -925,24 +1199,27 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
         KeyAction::ToggleTaskView => {
             if !state.is_taskbar_locked() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.ui.toggle_task_view();
             }
         }
         KeyAction::TogglePowerMenu => {
             if !state.is_taskbar_locked() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.ui.toggle_power_menu();
             }
         }
         KeyAction::LockScreen => {
+            state.cursor_status = CursorImageStatus::default_named();
             state.lock_screen();
         }
         KeyAction::LockBackspace => {
-            state.lock_password_input.pop();
+            state.pop_lock_password_char();
             state.lock_error_msg.clear();
         }
         KeyAction::LockEscape => {
-            state.lock_password_input.clear();
+            state.clear_lock_password_input();
             state.lock_error_msg.clear();
         }
         KeyAction::LockEnter => {
@@ -956,8 +1233,9 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
         }
         KeyAction::LockIgnore => {}
         KeyAction::ToggleNotifications => {
-            if !state.is_taskbar_locked() {
+            if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
                 state.deactivate_focused_pointer_constraint();
+                state.cursor_status = CursorImageStatus::default_named();
                 state.ui.toggle_notifications();
                 if state.ui.active_popup == ActivePopup::Notifications {
                     state.notif_svc.mark_all_read();
@@ -966,12 +1244,11 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
             }
         }
         KeyAction::SeamlessReload => {
-            state.deactivate_focused_pointer_constraint();
-            state
-                .ui
-                .prompt_reload_confirm("Manual compositor reload requested (Win+Ctrl+Shift+R)");
+            state.prompt_reload_with_preflight("Manual compositor reload requested");
         }
         KeyAction::ShowDesktop => {
+            state.deactivate_focused_pointer_constraint();
+            state.cursor_status = CursorImageStatus::default_named();
             state.ui.close_popup();
             state.toggle_show_desktop();
         }
@@ -998,47 +1275,95 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
             }
         }
         KeyAction::SnapHalf(zone) => {
-            if let Some(win) = state.focused_window() {
-                state.snap_direction_for(&win, zone);
+            if !state.is_focused_fullscreen_game_active() {
+                if let Some(win) = state.focused_window() {
+                    state.snap_direction_for(&win, zone);
+                }
             }
         }
         KeyAction::StepAltTab { forward } => {
             state.deactivate_focused_pointer_constraint();
-            let total = state.global_windows_list().len();
+            state.cursor_status = CursorImageStatus::default_named();
+            if state.ui.active_popup != crate::shell_ui::ActivePopup::AltTab {
+                state.ui.active_alt_tab_output_name = state
+                    .focused_output()
+                    .map(|o| o.name())
+                    .unwrap_or_default();
+            }
+            let total = state.alt_tab_windows_list().len();
             state.ui.step_alt_tab(total, forward);
         }
         KeyAction::CommitAltTab => state.commit_alt_tab(),
-        KeyAction::FocusDir(dir) => state.focus_direction(dir),
-        KeyAction::SwapDir(dir) => state.swap_window_direction(dir),
+        KeyAction::FocusDir(dir) => {
+            if !state.is_focused_fullscreen_game_active() {
+                state.focus_direction(dir);
+            }
+        }
+        KeyAction::SwapDir(dir) => {
+            if !state.is_focused_fullscreen_game_active() {
+                state.swap_window_direction(dir);
+            }
+        }
         KeyAction::SwitchWorkspace(idx) => {
+            state.deactivate_focused_pointer_constraint();
+            state.cursor_status = CursorImageStatus::default_named();
             state.ui.close_popup();
             self::switch_ws_and_redraw(state, idx);
         }
         KeyAction::StepWorkspace(delta) => {
+            state.deactivate_focused_pointer_constraint();
+            state.cursor_status = CursorImageStatus::default_named();
             state.ui.close_popup();
             let next = ((state.active_workspace as i32 + delta).rem_euclid(NUM_WORKSPACES as i32))
                 as usize;
             self::switch_ws_and_redraw(state, next);
         }
-        KeyAction::MoveToWorkspace(idx) => state.move_focused_to_workspace(idx),
-        KeyAction::MoveNextMonitor => state.move_focused_to_next_monitor(),
+        KeyAction::MoveToWorkspace(idx) => {
+            if !state.is_focused_fullscreen_game_active() {
+                state.move_focused_to_workspace(idx);
+            }
+        }
+        KeyAction::MoveNextMonitor => {
+            if !state.is_focused_fullscreen_game_active() {
+                state.move_focused_to_next_monitor();
+            }
+        }
+        KeyAction::CycleKeyboardLayout => {
+            let next_layout = state.config.cycle_kb_layout();
+            if state.config.save() {
+                state.ignore_reload_mtime = crate::config::Config::config_modified_nanos();
+            }
+            state.apply_keyboard_config();
+            tracing::info!(layout = %next_layout, "Cycled active XKB keyboard layout");
+        }
+        KeyAction::CancelActiveDrag => {
+            state.cancel_active_move_grab();
+        }
         KeyAction::Quit => {
             tracing::info!("Quit requested by user");
             state.should_quit = true;
         }
         KeyAction::VolumeUp => {
             let (cur, _) = state.sys_snap.default_output_vol();
+            let max_vol = state.config.max_hardware_volume_pct() as i32;
+            let next = (cur as i32 + 5).clamp(0, max_vol) as u8;
+            state.config.saved_volume_pct = Some(next);
+            state.hardware_dirty = true;
             state.sys.send(SysCommand::SetSinkVolume {
                 name: "@DEFAULT_SINK@".to_string(),
-                pct: (cur as i32 + 5).clamp(0, 150) as u8,
+                pct: next,
             });
             state.refresh_system_snapshot();
         }
         KeyAction::VolumeDown => {
             let (cur, _) = state.sys_snap.default_output_vol();
+            let max_vol = state.config.max_hardware_volume_pct() as i32;
+            let next = (cur as i32 - 5).clamp(0, max_vol) as u8;
+            state.config.saved_volume_pct = Some(next);
+            state.hardware_dirty = true;
             state.sys.send(SysCommand::SetSinkVolume {
                 name: "@DEFAULT_SINK@".to_string(),
-                pct: (cur as i32 - 5).clamp(0, 150) as u8,
+                pct: next,
             });
             state.refresh_system_snapshot();
         }
@@ -1054,6 +1379,24 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
             {
                 state.ui.notif_reply_target = None;
                 state.ui.notif_reply_draft.clear();
+            } else if state.ui.active_popup == ActivePopup::NetworkBt
+                && state.ui.wifi_password_target.is_some()
+            {
+                state.ui.wifi_password_target = None;
+                state.ui.wifi_password_draft.clear();
+            } else if state.ui.active_popup == ActivePopup::Bluetooth
+                && state.sys_snap.bt_pairing_prompt.is_some()
+            {
+                if let Some(prompt) = state.sys_snap.bt_pairing_prompt.clone() {
+                    state.ui.bt_pin_draft.clear();
+                    state.execute_ui_action(UiAction::RespondBluetoothPairing {
+                        prompt_id: prompt.id,
+                        accepted: false,
+                        input: None,
+                    });
+                }
+            } else if state.ui.active_popup == ActivePopup::UnresponsiveApp {
+                state.wait_unresponsive_app();
             } else {
                 state.ui.close_popup();
                 state.sync_focused_pointer_constraint();
@@ -1064,6 +1407,14 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
                 && state.ui.notif_reply_target.is_some()
             {
                 state.ui.notif_reply_draft.pop();
+            } else if state.ui.active_popup == ActivePopup::NetworkBt
+                && state.ui.wifi_password_target.is_some()
+            {
+                state.ui.wifi_password_draft.pop();
+            } else if state.ui.active_popup == ActivePopup::Bluetooth
+                && state.sys_snap.bt_pairing_prompt.is_some()
+            {
+                state.ui.bt_pin_draft.pop();
             } else {
                 state.ui.search_query.pop();
                 state.ui.app_scroll = 0;
@@ -1088,12 +1439,38 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
         }
         KeyAction::PopupEnter => {
             if matches!(state.ui.active_popup, ActivePopup::ReloadConfirm { .. }) {
-                state.trigger_seamless_reload();
+                if state
+                    .ui
+                    .reload_report
+                    .as_ref()
+                    .is_none_or(|r| r.all_checks_ok)
+                {
+                    state.trigger_seamless_reload();
+                }
+            } else if matches!(
+                state.ui.active_popup,
+                ActivePopup::UpdateAvailable | ActivePopup::UnresponsiveApp
+            ) {
+                // Require explicit action button click for downloads/installs/kills.
             } else if state.ui.active_popup == ActivePopup::Notifications {
                 if let Some(id) = state.ui.notif_reply_target.take() {
                     let reply = std::mem::take(&mut state.ui.notif_reply_draft);
                     state.notif_svc.send_reply(id, &reply);
                     state.refresh_notifications_and_ui_flags();
+                }
+            } else if state.ui.active_popup == ActivePopup::NetworkBt
+                && state.ui.wifi_password_target.is_some()
+            {
+                state.execute_ui_action(UiAction::SubmitWifiPassword);
+            } else if state.ui.active_popup == ActivePopup::Bluetooth {
+                if let Some(prompt) = state.sys_snap.bt_pairing_prompt.clone() {
+                    let typed = (!state.ui.bt_pin_draft.trim().is_empty())
+                        .then(|| state.ui.bt_pin_draft.trim().to_string());
+                    state.execute_ui_action(UiAction::RespondBluetoothPairing {
+                        prompt_id: prompt.id,
+                        accepted: true,
+                        input: typed,
+                    });
                 }
             } else {
                 let filtered = state.ui.filtered_app_indices(&state.apps);
@@ -1108,6 +1485,16 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
                     && state.ui.notif_reply_target.is_some()
                 {
                     state.ui.notif_reply_draft.push_str(&txt);
+                } else if state.ui.active_popup == ActivePopup::NetworkBt
+                    && state.ui.wifi_password_target.is_some()
+                {
+                    state.ui.wifi_password_draft.push_str(&txt);
+                } else if state.ui.active_popup == ActivePopup::Bluetooth
+                    && state.sys_snap.bt_pairing_prompt.is_some()
+                {
+                    if state.ui.bt_pin_draft.len() < 32 {
+                        state.ui.bt_pin_draft.push_str(&txt);
+                    }
                 } else {
                     state.ui.search_query.push_str(&txt);
                     state.ui.app_scroll = 0;
@@ -1120,8 +1507,98 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
     state.needs_redraw = true;
 }
 
+fn shortcut_id_to_action(id: &str) -> Option<KeyAction> {
+    Some(match id {
+        "start_menu" => KeyAction::ToggleStartMenu,
+        "lock_screen" => KeyAction::LockScreen,
+        "power_menu" => KeyAction::TogglePowerMenu,
+        "launch_terminal" => KeyAction::SpawnTerminal,
+        "launch_files" => KeyAction::LaunchFiles,
+        "launch_settings" => KeyAction::LaunchSettings,
+        "audio_mixer" => KeyAction::ToggleAudioMixer,
+        "quick_settings" => KeyAction::ToggleQuickSettings,
+        "notifications" => KeyAction::ToggleNotifications,
+        "calendar" => KeyAction::ToggleCalendar,
+        "active_apps" => KeyAction::ToggleActiveApps,
+        "task_view" => KeyAction::ToggleTaskView,
+        "alt_tab_next" => KeyAction::StepAltTab { forward: true },
+        "close_window" => KeyAction::CloseFocused,
+        "show_desktop" => KeyAction::ShowDesktop,
+        "snap_left" => KeyAction::SnapHalf(SnapZone::LeftHalf),
+        "snap_right" => KeyAction::SnapHalf(SnapZone::RightHalf),
+        "expand_maximize" => KeyAction::ExpandMaximize,
+        "shrink_minimize" => KeyAction::ShrinkOrMinimize,
+        "toggle_floating" => KeyAction::ToggleFloating,
+        "toggle_fullscreen" => KeyAction::ToggleFullscreen,
+        "toggle_always_on_top" => KeyAction::ToggleAlwaysOnTop,
+        "move_next_monitor" => KeyAction::MoveNextMonitor,
+        "workspace_prev" => KeyAction::StepWorkspace(-1),
+        "workspace_next" => KeyAction::StepWorkspace(1),
+        "cycle_kb_layout" => KeyAction::CycleKeyboardLayout,
+        "seamless_reload" => KeyAction::SeamlessReload,
+        "quit_session" => KeyAction::Quit,
+        other => {
+            if let Some(n) = other.strip_prefix("move_ws_").and_then(|s| s.parse::<usize>().ok()) {
+                if (1..=9).contains(&n) {
+                    return Some(KeyAction::MoveToWorkspace(n - 1));
+                }
+            }
+            if let Some(n) = other.strip_prefix("ws_").and_then(|s| s.parse::<usize>().ok()) {
+                if (1..=9).contains(&n) {
+                    return Some(KeyAction::SwitchWorkspace(n - 1));
+                }
+            }
+            return None;
+        }
+    })
+}
+
 fn switch_ws_and_redraw(state: &mut VeloxState, idx: usize) {
     state.switch_workspace(idx);
+}
+
+fn extract_typed_text_from_key(
+    kb_layout: &str,
+    modifiers: &smithay::input::keyboard::ModifiersState,
+    sym_char: Option<char>,
+    utf8: Option<&str>,
+) -> Option<String> {
+    if modifiers.logo {
+        return None;
+    }
+    let has_non_ascii_utf8 = utf8
+        .is_some_and(|s| s.chars().any(|c| !c.is_ascii() && !c.is_control()));
+    let has_non_ascii_sym = sym_char.is_some_and(|c| !c.is_ascii() && !c.is_control());
+
+    // 1. Direct XKB UTF-8 output (handles Level3 AltGr diacritics & dead-key composition)
+    if (!modifiers.ctrl && !modifiers.alt) || modifiers.iso_level3_shift || has_non_ascii_utf8 {
+        if let Some(s) = utf8 {
+            let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    // 2. Direct keysym char
+    if (!modifiers.ctrl && !modifiers.alt) || modifiers.iso_level3_shift || has_non_ascii_sym {
+        if let Some(ch) = sym_char {
+            if !ch.is_control() {
+                return Some(ch.to_string());
+            }
+        }
+    }
+    // 3. Fallback for Polish programmer layout when physical keyboard maps Right Alt to Alt_R or Ctrl+Alt
+    if kb_layout.trim().eq_ignore_ascii_case("pl")
+        && (modifiers.iso_level3_shift || modifiers.alt)
+    {
+        if let Some(ch) = sym_char {
+            if let Some(mapped) = crate::keyboard::polish_programmer_altgr_char(ch, modifiers.shift)
+            {
+                return Some(mapped.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn spawn_detached(cmd: &str) {
@@ -1153,5 +1630,68 @@ impl EventTime {
 
     fn millis(&self) -> u32 {
         (self.0 / 1000) as u32
+    }
+}
+
+fn update_forwarded_down_key(
+    down: &mut std::collections::HashSet<u32>,
+    keycode: u32,
+    state: KeyState,
+) {
+    match state {
+        KeyState::Pressed => {
+            down.insert(keycode);
+        }
+        KeyState::Released => {
+            down.remove(&keycode);
+        }
+    }
+}
+
+fn take_forwarded_release(
+    down: &mut std::collections::HashSet<u32>,
+    keycode: u32,
+    state: KeyState,
+) -> bool {
+    state == KeyState::Released && down.remove(&keycode)
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::input::KeyState;
+    use smithay::utils::{Logical, Point, Rectangle};
+    use std::collections::HashSet;
+
+    use super::{clamp_to_rect, take_forwarded_release, update_forwarded_down_key};
+
+    #[test]
+    fn clamp_to_rect_prevents_game_pointer_escape_on_primary_and_secondary_monitors() {
+        let primary = Rectangle::<i32, Logical>::new((0, 0).into(), (1920, 1080).into());
+        let escaped_right = clamp_to_rect(Point::from((2450.0, 500.0)), primary);
+        assert_eq!(escaped_right, Point::from((1919.0, 500.0)));
+        let escaped_neg = clamp_to_rect(Point::from((-40.0, -12.0)), primary);
+        assert_eq!(escaped_neg, Point::from((0.0, 0.0)));
+
+        let secondary = Rectangle::<i32, Logical>::new((1920, 0).into(), (2560, 1440).into());
+        let left_leak = clamp_to_rect(Point::from((1200.0, 720.0)), secondary);
+        assert_eq!(left_leak, Point::from((1920.0, 720.0)));
+        let bottom_leak = clamp_to_rect(Point::from((3100.0, 1600.0)), secondary);
+        assert_eq!(bottom_leak, Point::from((3100.0, 1439.0)));
+    }
+
+    #[test]
+    fn intercepted_alt_tab_release_flushes_forwarded_modifier_key() {
+        let mut down = HashSet::new();
+        let alt_l = 64u32;
+        let tab = 23u32;
+
+        // Alt_L press forwarded, Tab press intercepted, Alt_L release intercepted on CommitAltTab.
+        update_forwarded_down_key(&mut down, alt_l, KeyState::Pressed);
+        assert!(down.contains(&alt_l));
+        assert!(!take_forwarded_release(&mut down, tab, KeyState::Pressed));
+        assert!(!take_forwarded_release(&mut down, tab, KeyState::Released));
+        assert!(take_forwarded_release(&mut down, alt_l, KeyState::Released));
+        assert!(!down.contains(&alt_l));
+        assert!(!take_forwarded_release(&mut down, alt_l, KeyState::Released));
     }
 }

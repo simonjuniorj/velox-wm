@@ -105,6 +105,8 @@ pub struct DesktopApp {
     pub is_custom: bool,
     pub hidden: bool,
     pub is_game_override: Option<bool>,
+    #[serde(default)]
+    pub icon_name: String,
 }
 
 pub fn is_terminal_emulator_id(raw: &str) -> bool {
@@ -412,6 +414,24 @@ fn app_search_dirs(extra: &[String]) -> Vec<PathBuf> {
     dirs
 }
 
+pub fn desktop_dirs_signature() -> String {
+    let store = AppLibraryStore::load_or_default();
+    let dirs = app_search_dirs(&store.extra_search_dirs);
+    dir_signature(&dirs)
+}
+
+pub fn diff_new_app_ids(prev: &[DesktopApp], next: &[DesktopApp]) -> Vec<String> {
+    let prev_ids: HashSet<&str> = prev
+        .iter()
+        .filter(|a| !a.hidden)
+        .map(|a| a.id.as_str())
+        .collect();
+    next.iter()
+        .filter(|a| !a.hidden && !prev_ids.contains(a.id.as_str()))
+        .map(|a| a.id.clone())
+        .collect()
+}
+
 pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     let store = AppLibraryStore::load_or_default();
     let dirs = app_search_dirs(&store.extra_search_dirs);
@@ -539,6 +559,7 @@ pub fn merge_with_store(mut base_apps: Vec<DesktopApp>, store: &AppLibraryStore)
             is_custom: true,
             hidden: false,
             is_game_override: c.is_game_override,
+            icon_name: String::new(),
         });
     }
 
@@ -659,6 +680,7 @@ pub fn parse_desktop_entry(id: &str, content: &str) -> Option<DesktopApp> {
     let (category, custom_category) =
         categorize_smart(id, &name, &comment, &exec_args, &xdg_categories, &keywords, &[]);
     let badge_color = badge_color_for_name(&name, category);
+    let icon_name = fields.get("Icon").copied().unwrap_or("").trim().to_string();
 
     Some(DesktopApp {
         id: id.to_string(),
@@ -674,6 +696,7 @@ pub fn parse_desktop_entry(id: &str, content: &str) -> Option<DesktopApp> {
         is_custom: false,
         hidden: false,
         is_game_override: None,
+        icon_name,
     })
 }
 
@@ -1040,6 +1063,176 @@ pub fn generate_custom_id(name: &str) -> String {
     format!("custom-{slug}-{secs}.desktop")
 }
 
+const MAX_ICON_CACHE_ENTRIES: usize = 96;
+
+#[derive(Default)]
+struct BoundedIconCache {
+    next_seq: u64,
+    entries: HashMap<(String, u32), (u64, Option<std::sync::Arc<Vec<u8>>>)>,
+}
+
+impl BoundedIconCache {
+    fn get(&mut self, key: &(String, u32)) -> Option<Option<std::sync::Arc<Vec<u8>>>> {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if let Some((last_used, value)) = self.entries.get_mut(key) {
+            *last_used = seq;
+            return Some(value.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: (String, u32), value: Option<std::sync::Arc<Vec<u8>>>) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key, (seq, value));
+        self.trim_to(MAX_ICON_CACHE_ENTRIES);
+    }
+
+    fn trim_to(&mut self, max_entries: usize) {
+        if max_entries == 0 {
+            self.entries.clear();
+            self.entries.shrink_to(0);
+            return;
+        }
+        if self.entries.len() <= max_entries {
+            return;
+        }
+        let mut by_age: Vec<((String, u32), u64)> = self
+            .entries
+            .iter()
+            .map(|(k, (seq, _))| (k.clone(), *seq))
+            .collect();
+        by_age.sort_by_key(|(_, seq)| *seq);
+        let drop_count = self.entries.len().saturating_sub(max_entries);
+        for (key, _) in by_age.into_iter().take(drop_count) {
+            self.entries.remove(&key);
+        }
+        if self.entries.capacity() > max_entries * 2 {
+            self.entries.shrink_to(max_entries);
+        }
+    }
+}
+
+static ICON_RGBA_CACHE: std::sync::OnceLock<std::sync::Mutex<BoundedIconCache>> =
+    std::sync::OnceLock::new();
+
+/// Evicts oldest entries from the shared application icon RGBA cache down to `max_entries`.
+pub fn trim_icon_cache(max_entries: usize) {
+    if let Some(cache) = ICON_RGBA_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.trim_to(max_entries);
+        }
+    }
+}
+
+/// Resolves an application icon file (`.png`, `.webp`, `.jpg`) from XDG icon directories
+/// (`/usr/share/icons`, `/usr/share/pixmaps`, `~/.local/share/icons`, Flatpak exports).
+pub fn resolve_app_icon_path(icon_name: &str, app_id: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let trimmed_icon = icon_name.trim();
+    if !trimmed_icon.is_empty() {
+        let p = Path::new(trimmed_icon);
+        if p.is_absolute() && p.exists() {
+            return Some(p.to_path_buf());
+        }
+        candidates.push(trimmed_icon.to_string());
+    }
+    let trimmed_id = app_id.trim().strip_suffix(".desktop").unwrap_or(app_id.trim());
+    if !trimmed_id.is_empty() && !candidates.iter().any(|c| c == trimmed_id) {
+        candidates.push(trimmed_id.to_string());
+        let lower = trimmed_id.to_ascii_lowercase();
+        if !candidates.iter().any(|c| c == &lower) {
+            candidates.push(lower.clone());
+        }
+        if let Some(last_seg) = lower.rsplit('.').next() {
+            if !last_seg.is_empty() && !candidates.iter().any(|c| c == last_seg) {
+                candidates.push(last_seg.to_string());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut search_dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = Path::new(&home);
+        for sz in ["48x48", "32x32", "64x64", "24x24", "128x128", "256x256"] {
+            search_dirs.push(h.join(format!(".local/share/icons/hicolor/{sz}/apps")));
+        }
+        search_dirs.push(h.join(".local/share/icons"));
+    }
+    for theme in ["hicolor", "Papirus", "breeze", "Adwaita"] {
+        for sz in ["48x48", "32x32", "64x64", "24x24", "128x128", "256x256"] {
+            search_dirs.push(PathBuf::from(format!("/usr/share/icons/{theme}/{sz}/apps")));
+        }
+    }
+    search_dirs.push(PathBuf::from("/usr/share/pixmaps"));
+    for sz in ["48x48", "64x64", "128x128"] {
+        search_dirs.push(PathBuf::from(format!(
+            "/var/lib/flatpak/exports/share/icons/hicolor/{sz}/apps"
+        )));
+    }
+
+    for name in &candidates {
+        let stem = name
+            .strip_suffix(".png")
+            .or_else(|| name.strip_suffix(".svg"))
+            .or_else(|| name.strip_suffix(".xpm"))
+            .unwrap_or(name);
+        for dir in &search_dirs {
+            for ext in ["png", "webp", "jpg"] {
+                let candidate = dir.join(format!("{stem}.{ext}"));
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Loads, resizes, and caches an application's RGBA8 icon buffer (`target_size x target_size * 4` bytes).
+/// Returns `None` gracefully if no raster icon is found on the system.
+pub fn load_app_icon_rgba(
+    icon_name: &str,
+    app_id: &str,
+    target_size: u32,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    let key_name = if !icon_name.trim().is_empty() {
+        icon_name.trim().to_string()
+    } else {
+        app_id.trim().to_string()
+    };
+    if key_name.is_empty() || target_size == 0 {
+        return None;
+    }
+    let cache = ICON_RGBA_CACHE.get_or_init(|| std::sync::Mutex::new(BoundedIconCache::default()));
+    let cache_key = (key_name, target_size);
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(cached) = guard.get(&cache_key) {
+            return cached;
+        }
+    }
+
+    let loaded = resolve_app_icon_path(icon_name, app_id)
+        .and_then(|path| image::open(path).ok())
+        .map(|img| {
+            let resized = img.resize_exact(
+                target_size,
+                target_size,
+                image::imageops::FilterType::Triangle,
+            );
+            std::sync::Arc::new(resized.to_rgba8().into_raw())
+        });
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, loaded.clone());
+    }
+    loaded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,5 +1338,56 @@ mod tests {
         let custom = merged.iter().find(|a| a.id == "custom-demo.desktop").unwrap();
         assert!(custom.is_custom);
         assert_eq!(custom.is_game_override, Some(true));
+    }
+
+    #[test]
+    fn dir_signature_and_new_app_diff_detect_additions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_app_sig_test_{nanos}"));
+        let _ = fs::create_dir_all(&dir);
+        let sig1 = dir_signature(&[dir.clone()]);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let desktop_file = dir.join("fresh.desktop");
+        let _ = fs::write(&desktop_file, "[Desktop Entry]\nName=Fresh\nExec=/bin/true\n");
+        let sig2 = dir_signature(&[dir.clone()]);
+        assert_ne!(sig1, sig2, "adding a .desktop file must change directory signature");
+        let _ = fs::remove_dir_all(&dir);
+
+        let before = vec![DesktopApp {
+            id: "old.desktop".into(),
+            name: "Old".into(),
+            ..DesktopApp::default()
+        }];
+        let after = vec![
+            before[0].clone(),
+            DesktopApp {
+                id: "new.desktop".into(),
+                name: "New App".into(),
+                ..DesktopApp::default()
+            },
+            DesktopApp {
+                id: "hidden.desktop".into(),
+                name: "Hidden".into(),
+                hidden: true,
+                ..DesktopApp::default()
+            },
+        ];
+        assert_eq!(diff_new_app_ids(&before, &after), vec!["new.desktop"]);
+    }
+
+    #[test]
+    fn bounded_icon_cache_evicts_oldest_entries() {
+        let mut cache = BoundedIconCache::default();
+        for i in 0..120 {
+            cache.insert((format!("app-{i}"), 32), Some(std::sync::Arc::new(vec![1; 16])));
+        }
+        assert!(cache.entries.len() <= MAX_ICON_CACHE_ENTRIES);
+        assert!(cache.entries.contains_key(&("app-119".to_string(), 32)));
+        assert!(!cache.entries.contains_key(&("app-0".to_string(), 32)));
+        cache.trim_to(0);
+        assert_eq!(cache.entries.len(), 0);
     }
 }

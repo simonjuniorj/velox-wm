@@ -1,7 +1,10 @@
 pub mod apps;
 pub mod config;
+pub mod dynamic_display;
 pub mod font;
+pub mod keyboard;
 pub mod mem_cache;
 pub mod notifications;
 pub mod system_ctrl;
 pub mod updates;
+pub use velox_dsp;

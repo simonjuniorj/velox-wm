@@ -76,8 +76,8 @@ impl WindowAnimator {
             entry.cur_w += (target.size.w as f32 - entry.cur_w) * factor;
             entry.cur_h += (target.size.h as f32 - entry.cur_h) * factor;
 
-            if (target.loc.x as f32 - entry.cur_x).abs() < 0.75
-                && (target.loc.y as f32 - entry.cur_y).abs() < 0.75
+            if (target.loc.x as f32 - entry.cur_x).abs() < 0.35
+                && (target.loc.y as f32 - entry.cur_y).abs() < 0.35
             {
                 entry.cur_x = target.loc.x as f32;
                 entry.cur_y = target.loc.y as f32;

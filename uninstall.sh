@@ -40,6 +40,7 @@ echo "==> Removing Velox WM installed binaries and desktop entries..."
 $SUDO rm -f \
     /usr/local/bin/velox-wm \
     /usr/local/bin/velox-settings \
+    /usr/local/lib/ladspa/libvelox_dsp.so \
     /usr/local/bin/velox-session \
     /usr/share/wayland-sessions/velox-wm.desktop \
     /usr/share/applications/velox-settings.desktop

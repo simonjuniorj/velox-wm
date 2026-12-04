@@ -1,3 +1,4 @@
+pub mod post_process;
 pub mod udev;
 pub mod winit;
 
@@ -35,6 +36,7 @@ render_elements! {
     Wayland=WaylandSurfaceRenderElement<GlesRenderer>,
     Border=SolidColorRenderElement,
     Wallpaper=TextureRenderElement<GlesTexture>,
+    Shader=post_process::OledPostProcessElement,
 }
 
 /// Renders a single output frame: cursor, Shell UI, layer-shell, animated windows + borders, wallpaper.
@@ -60,6 +62,9 @@ pub fn compose_output_elements(
         .active_space()
         .output_geometry(output)
         .unwrap_or_else(|| Rectangle::new((0, 0).into(), logical_size));
+    state.step_idle_dim_animations(dt_secs);
+    let output_has_video = state.output_has_playing_video(output);
+    let global_video_theater = state.theater_dim_alpha > 0.004;
 
     // Black Screen Sleep Mode: cover entire output in solid black with zero desktop leakage.
     if state.idle_asleep && state.config.idle_sleep_mode == DisplaySleepMode::BlackScreen {
@@ -89,9 +94,21 @@ pub fn compose_output_elements(
         }
     }
 
-    // Whole-screen idle dim curtain (above everything below cursor so entire desktop dims uniformly)
-    if state.idle_dimmed {
-        state.idle_dim_buf.update(logical_size, [0.0, 0.0, 0.0, 0.54]);
+    // Smooth OLED true-black inactivity / non-video-monitor dim curtain (below cursor & popups).
+    // When OLED post-processing runs on this output, active idle dim + highlight peak compression
+    // are rendered natively in the shader to avoid double-darkening.
+    let post_handles_idle = state.should_post_process_output(output);
+    let full_screen_dim_alpha = if !post_handles_idle && state.idle_dim_alpha > 0.004 {
+        state.idle_dim_alpha.clamp(0.0, 0.95)
+    } else if state.idle_dim_alpha <= 0.004 && global_video_theater && !output_has_video {
+        state.theater_dim_alpha.clamp(0.0, 0.78)
+    } else {
+        0.0
+    };
+    if full_screen_dim_alpha > 0.004 {
+        state
+            .idle_dim_buf
+            .update(logical_size, [0.0, 0.0, 0.0, full_screen_dim_alpha]);
         elements.push(VeloxRenderElement::Border(
             SolidColorRenderElement::from_buffer(
                 &state.idle_dim_buf,
@@ -117,7 +134,7 @@ pub fn compose_output_elements(
         ) {
             elements.push(VeloxRenderElement::Ui(elem));
         }
-        state.idle_sleep_buf.update(logical_size, [0.02, 0.03, 0.08, 1.0]);
+        state.idle_sleep_buf.update(logical_size, [0.0, 0.0, 0.0, 1.0]);
         elements.push(VeloxRenderElement::Border(
             SolidColorRenderElement::from_buffer(
                 &state.idle_sleep_buf,
@@ -132,7 +149,12 @@ pub fn compose_output_elements(
 
     // 2. Built-in Panel, Start Menu, Notification Toasts, HUD & Active Popups/Context Menus (multi-monitor aware)
     let has_popup = state.ui.active_popup != crate::shell_ui::ActivePopup::None;
-    if is_primary_ui || has_popup {
+    let panel_role_opt = state.panel_role_for_output(output);
+    let panel_role = panel_role_opt.unwrap_or(crate::shell_ui::PanelSpanRole::Full);
+    if !is_primary_ui && panel_role_opt.is_none() {
+        state.ui.hide_extra_panel_for_geo(out_geo);
+    }
+    if is_primary_ui || panel_role_opt.is_some() || has_popup {
         let primary_geo = state
             .outputs
             .first()
@@ -146,38 +168,95 @@ pub fn compose_output_elements(
                 .find(|g| g.contains(pt))
                 .unwrap_or(primary_geo)
         };
+        let panel_output_geo = if has_popup {
+            state.ui.last_popup_panel_geo.unwrap_or(primary_geo)
+        } else {
+            primary_geo
+        };
         let popup_geo = match &state.ui.active_popup {
             crate::shell_ui::ActivePopup::ContextMenu { target, pos } => {
-                if matches!(target, crate::shell_ui::ContextTarget::TaskbarWindow(_)) {
-                    primary_geo
+                if matches!(
+                    target,
+                    crate::shell_ui::ContextTarget::TaskbarWindow(_)
+                        | crate::shell_ui::ContextTarget::TaskbarPanel { .. }
+                ) {
+                    panel_output_geo
                 } else {
                     output_containing((*pos).into())
                 }
             }
-            crate::shell_ui::ActivePopup::AltTab
-            | crate::shell_ui::ActivePopup::TaskView
+            crate::shell_ui::ActivePopup::AltTab => state
+                .active_alt_tab_output_name()
+                .and_then(|name| {
+                    state
+                        .outputs
+                        .iter()
+                        .find(|o| o.name() == name)
+                        .and_then(|o| state.active_space().output_geometry(o))
+                })
+                .unwrap_or_else(|| output_containing(state.pointer_location.to_i32_round())),
+            crate::shell_ui::ActivePopup::TaskView
             | crate::shell_ui::ActivePopup::DisplayConfirm
-            | crate::shell_ui::ActivePopup::ReloadConfirm { .. } => {
+            | crate::shell_ui::ActivePopup::ReloadConfirm { .. }
+            | crate::shell_ui::ActivePopup::UpdateAvailable => {
                 output_containing(state.pointer_location.to_i32_round())
             }
-            _ => primary_geo,
+            crate::shell_ui::ActivePopup::UnresponsiveApp => state
+                .ui
+                .unresponsive_app
+                .as_ref()
+                .and_then(|u| {
+                    state
+                        .outputs
+                        .iter()
+                        .find(|o| o.name() == u.output_name)
+                        .and_then(|o| state.active_space().output_geometry(o))
+                })
+                .unwrap_or_else(|| output_containing(state.pointer_location.to_i32_round())),
+            _ => panel_output_geo,
         };
 
         let ws_counts = state.workspace_counts();
         let tasks = state.taskbar_windows();
-        let global_windows = state.global_windows_list();
+        let panel_filter = state.panel_output_filter_for_output(output);
+        let global_windows = if matches!(state.ui.active_popup, crate::shell_ui::ActivePopup::AltTab)
+        {
+            state.alt_tab_windows_list()
+        } else {
+            state.global_windows_list()
+        };
         let has_fs = state.has_fullscreen_on_output(output);
         let taskbar_locked = state.is_taskbar_locked_for_output(output);
-        let show_shelf = is_primary_ui
+        let expanded_non_game = state.has_expanded_non_game_on_output(output);
+        state.ui.dynamic_classic_active =
+            state.config.dynamic_classic_on_expand && expanded_non_game;
+        let show_shelf = panel_role_opt.is_some()
             && !taskbar_locked
             && (!has_fs || state.ui.active_popup != crate::shell_ui::ActivePopup::None);
         let allow_toasts = is_primary_ui && !has_fs && !taskbar_locked;
-        let ui_elems = state.ui.render_elements(
+        state.ui.step_fullscreen_scrim(
+            &output.name(),
+            has_fs,
+            dt_secs,
+            &state.config,
+        );
+        state.ui.panel_idle_dim_alpha = if show_shelf && !has_popup {
+            state.taskbar_dim_alpha.max(if global_video_theater && output_has_video {
+                (state.theater_dim_alpha * 0.78).clamp(0.0, 0.62)
+            } else {
+                0.0
+            })
+        } else {
+            0.0
+        };
+        let ui_elems = state.ui.render_elements_with_role(
             renderer,
             out_geo,
-            primary_geo,
+            panel_output_geo,
             popup_geo,
             is_primary_ui,
+            panel_role,
+            panel_filter.as_deref(),
             scale,
             dt_secs,
             &state.config,
@@ -229,32 +308,98 @@ pub fn compose_output_elements(
     let anim_enabled = state.config.animations_enabled;
     let anim_speed = state.config.animation_speed;
 
-    // Translucent drag-to-snap preview above windows (below UI & cursor)
-    if let Some(snap_rect) = state.snap_preview {
-        if snap_rect.size.w > 0 && snap_rect.size.h > 0 {
-            let rel_snap = snap_rect.loc - out_loc;
-            let snap_pos: Point<i32, Physical> = rel_snap.to_physical_precise_round(scale);
-            let snap_color = Color32F::from([
-                accent[0] as f32 / 255.0,
-                accent[1] as f32 / 255.0,
-                accent[2] as f32 / 255.0,
-                0.24,
-            ]);
-            state.snap_preview_buf.update(snap_rect.size, snap_color);
+    // Translucent multitasking snap/split preview overlays with crisp accent outline borders
+    if !state.snap_previews.is_empty() {
+        let mut fill_idx = 0usize;
+        let mut edge_idx = 0usize;
+        for item in &state.snap_previews {
+            if item.rect.size.w <= 0
+                || item.rect.size.h <= 0
+                || crate::state::rect_overlap_area(item.rect, out_geo) <= 0
+            {
+                continue;
+            }
+            let (fill_col, edge_col) = match item.role {
+                crate::state::SnapPreviewRole::Primary => (
+                    Color32F::from([
+                        accent[0] as f32 / 255.0,
+                        accent[1] as f32 / 255.0,
+                        accent[2] as f32 / 255.0,
+                        0.22,
+                    ]),
+                    Color32F::from([
+                        accent[0] as f32 / 255.0,
+                        accent[1] as f32 / 255.0,
+                        accent[2] as f32 / 255.0,
+                        0.92,
+                    ]),
+                ),
+                crate::state::SnapPreviewRole::Companion => (
+                    Color32F::from([0.36, 0.78, 0.96, 0.16]),
+                    Color32F::from([0.45, 0.86, 1.0, 0.85]),
+                ),
+            };
+            while state.snap_preview_fill_bufs.len() <= fill_idx {
+                state
+                    .snap_preview_fill_bufs
+                    .push(smithay::backend::renderer::element::solid::SolidColorBuffer::default());
+            }
+            state.snap_preview_fill_bufs[fill_idx].update(item.rect.size, fill_col);
+            let rel_rect = item.rect.loc - out_loc;
+            let fill_pos: Point<i32, Physical> = rel_rect.to_physical_precise_round(scale);
             elements.push(VeloxRenderElement::Border(
                 SolidColorRenderElement::from_buffer(
-                    &state.snap_preview_buf,
-                    snap_pos,
+                    &state.snap_preview_fill_bufs[fill_idx],
+                    fill_pos,
                     scale,
                     1.0,
                     Kind::Unspecified,
                 ),
             ));
+            fill_idx += 1;
+
+            let eb = 2;
+            let strips = [
+                (rel_rect, (item.rect.size.w, eb)),
+                (
+                    (rel_rect.x, rel_rect.y + item.rect.size.h - eb).into(),
+                    (item.rect.size.w, eb),
+                ),
+                (rel_rect, (eb, item.rect.size.h)),
+                (
+                    (rel_rect.x + item.rect.size.w - eb, rel_rect.y).into(),
+                    (eb, item.rect.size.h),
+                ),
+            ];
+            for (s_loc, s_sz) in strips {
+                if s_sz.0 <= 0 || s_sz.1 <= 0 {
+                    continue;
+                }
+                while state.snap_preview_edge_bufs.len() <= edge_idx {
+                    state
+                        .snap_preview_edge_bufs
+                        .push(smithay::backend::renderer::element::solid::SolidColorBuffer::default());
+                }
+                state.snap_preview_edge_bufs[edge_idx].update(Size::from(s_sz), edge_col);
+                let edge_pos: Point<i32, Physical> = s_loc.to_physical_precise_round(scale);
+                elements.push(VeloxRenderElement::Border(
+                    SolidColorRenderElement::from_buffer(
+                        &state.snap_preview_edge_bufs[edge_idx],
+                        edge_pos,
+                        scale,
+                        1.0,
+                        Kind::Unspecified,
+                    ),
+                ));
+                edge_idx += 1;
+            }
         }
     }
 
     let windows: Vec<_> = state.active_space().elements().rev().cloned().collect();
     let mut live_ids = Vec::with_capacity(windows.len());
+    let mut pushed_fs_scrim = false;
+    let fs_scrim_alpha = state.ui.fullscreen_scrim_alpha(&output.name());
 
     for window in &windows {
         let win_id = (window.user_data() as *const _) as usize as u64;
@@ -302,7 +447,7 @@ pub fn compose_output_elements(
             Rectangle::new(target_loc, eff_size)
         };
 
-        let vis_loc = if is_or {
+        let base_vis_loc = if is_or {
             target_loc
         } else if holding_pre_unfs {
             state.animator.snap(win_id, anim_target);
@@ -313,9 +458,32 @@ pub fn compose_output_elements(
                 .animator
                 .step(win_id, anim_target, anim_enabled, anim_speed, dt_secs)
         };
+        let vis_loc = if !post_handles_idle
+            && state.config.va_burnin_guard
+            && (state.idle_shift_px.0.abs() > 0.1 || state.idle_shift_px.1.abs() > 0.1)
+        {
+            base_vis_loc
+                + Point::from((
+                    state.idle_shift_px.0.round() as i32,
+                    state.idle_shift_px.1.round() as i32,
+                ))
+        } else {
+            base_vis_loc
+        };
 
         let is_focused = focused_win.as_ref() == Some(window);
-        let allow_dim = !is_focused && !is_or && !(is_fullscreen && state.config.dim_exclude_fullscreen);
+        let window_playing_video = state.is_window_playing_video(window);
+        let is_win_video = global_video_theater && output_has_video && window_playing_video;
+        let theater_win_dim = if global_video_theater && output_has_video && !is_win_video && !is_or {
+            state.theater_dim_alpha.clamp(0.0, 0.90)
+        } else {
+            0.0
+        };
+        let allow_dim = focused_win.is_some()
+            && !is_focused
+            && !is_or
+            && !window_playing_video
+            && !(is_fullscreen && state.config.dim_exclude_fullscreen);
         let win_alpha = if allow_dim {
             state.config.unfocused_window_opacity.clamp(0.60, 1.0)
         } else {
@@ -326,16 +494,19 @@ pub fn compose_output_elements(
         let render_loc = vis_loc - geom.loc - out_loc;
         let phys_pos: Point<i32, Physical> = render_loc.to_physical_precise_round(scale);
 
-        // GPU-composited dim tint placed directly in front of unfocused windows (front-to-back order).
-        if allow_dim
+        // Pure OLED true-black dim tint directly in front of unfocused or theater-inactive windows.
+        let focus_black_dim = if allow_dim
             && state.config.dim_unfocused_windows
             && state.config.unfocused_dim_opacity > 0.01
-            && eff_size.w > 0
-            && eff_size.h > 0
         {
-            let dim_alpha = state.config.unfocused_dim_opacity.clamp(0.0, 0.70);
+            state.config.unfocused_dim_opacity.clamp(0.0, 0.72)
+        } else {
+            0.0
+        };
+        let combined_dim_alpha = focus_black_dim.max(theater_win_dim);
+        if combined_dim_alpha > 0.005 && eff_size.w > 0 && eff_size.h > 0 {
             let dim_buf =
-                VeloxState::update_dim_buffer(window, eff_size, [0.02, 0.03, 0.07, dim_alpha]);
+                VeloxState::update_dim_buffer(window, eff_size, [0.0, 0.0, 0.0, combined_dim_alpha]);
             let dim_pos: Point<i32, Physical> = (vis_loc - out_loc).to_physical_precise_round(scale);
             elements.push(VeloxRenderElement::Border(
                 SolidColorRenderElement::from_buffer(&dim_buf, dim_pos, scale, 1.0, Kind::Unspecified),
@@ -369,15 +540,24 @@ pub fn compose_output_elements(
             }
         }
 
-        // Cached 4 thin opaque edge strips around the window so the interior stays zero-overdraw!
+        // Cached 4 thin opaque edge strips around the window (suppressed during theater/OLED idle dim to avoid burn-in).
         if bw > 0 && !is_or && eff_size.w > 0 && eff_size.h > 0 && !is_fullscreen {
-            let border_color = if is_focused {
+            let border_color = if theater_win_dim > 0.25
+                || (global_video_theater && state.theater_dim_alpha > 0.35 && is_win_video)
+                || (state.config.va_burnin_guard && state.idle_dim_alpha > 0.22)
+            {
+                [0.0, 0.0, 0.0, 0.0]
+            } else if is_win_video {
+                [0.06, 0.06, 0.07, 0.28]
+            } else if is_focused {
                 [
                     accent[0] as f32 / 255.0,
                     accent[1] as f32 / 255.0,
                     accent[2] as f32 / 255.0,
                     1.0,
                 ]
+            } else if focus_black_dim > 0.01 {
+                [0.10, 0.11, 0.13, 0.45]
             } else {
                 [0.20, 0.25, 0.36, 0.85]
             };
@@ -397,8 +577,51 @@ pub fn compose_output_elements(
                 ));
             }
         }
+        if is_fullscreen && !pushed_fs_scrim && fs_scrim_alpha > 0.005 {
+            pushed_fs_scrim = true;
+            let scrim_buf = state.fs_scrim_bufs.entry(output.name()).or_default();
+            scrim_buf.update(logical_size, [0.0, 0.0, 0.0, (fs_scrim_alpha * 0.92).clamp(0.0, 0.95)]);
+            elements.push(VeloxRenderElement::Border(
+                SolidColorRenderElement::from_buffer(
+                    scrim_buf,
+                    (0, 0),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                ),
+            ));
+        }
+    }
+    if !pushed_fs_scrim && fs_scrim_alpha > 0.005 {
+        let scrim_buf = state.fs_scrim_bufs.entry(output.name()).or_default();
+        scrim_buf.update(logical_size, [0.0, 0.0, 0.0, (fs_scrim_alpha * 0.92).clamp(0.0, 0.95)]);
+        elements.push(VeloxRenderElement::Border(
+            SolidColorRenderElement::from_buffer(
+                scrim_buf,
+                (0, 0),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ),
+        ));
     }
     state.animator.retain_ids(&live_ids);
+
+    // Theater-mode OLED backdrop dim behind windows so wallpapers & idle desktops stay near-black while video plays.
+    if global_video_theater && output_has_video {
+        state
+            .theater_bg_dim_buf
+            .update(logical_size, [0.0, 0.0, 0.0, state.theater_dim_alpha.clamp(0.0, 0.90)]);
+        elements.push(VeloxRenderElement::Border(
+            SolidColorRenderElement::from_buffer(
+                &state.theater_bg_dim_buf,
+                (0, 0),
+                scale,
+                1.0,
+                Kind::Unspecified,
+            ),
+        ));
+    }
 
     // 5. Layer-shell Bottom & Background
     for layer_kind in [Layer::Bottom, Layer::Background] {

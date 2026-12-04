@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "velox-dsp"]
+
 [package]
 name = "velox-wm"
 version = "0.6.0"
@@ -47,3 +50,4 @@ drm-fourcc = "2.2"
 xcursor = "0.3"
 fontdue = "0.9"
 libc = "0.2"
+velox-dsp = { path = "velox-dsp" }

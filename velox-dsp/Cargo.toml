@@ -1,0 +1,12 @@
+[package]
+name = "velox-dsp"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-allocation real-time audiophile LADSPA & PipeWire DSP engine for velox-wm"
+
+[lib]
+name = "velox_dsp"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"

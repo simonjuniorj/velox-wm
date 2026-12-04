@@ -13,10 +13,12 @@ use smithay::{
 };
 
 use crate::{
-    apps::{AppCategory, DesktopApp},
+    apps::{load_app_icon_rgba, AppCategory, DesktopApp},
     config::{
-        Config, DisplayTelemetry, PanelPosition, ShelfStyle, VrrMode, ACCENT_PRESETS,
-        WALLPAPER_PRESETS,
+        quick_tile_label, recommend_layout_mode, Config, DisplayTelemetry, LayoutAdvice,
+        LayoutMode, MultiMonitorTaskbarMode, PanelPosition, ShelfStyle, TaskbarAppAlignment,
+        TaskbarAppTileStyle, TaskbarExpansionMode, VrrMode, WindowTelemetrySummary,
+        ACCENT_PRESETS, WALLPAPER_PRESETS,
     },
     font::{fill_circle, fill_rounded_rect, stroke_rounded_rect, UiPainter},
     grabs::SnapZone,
@@ -43,6 +45,7 @@ pub enum ContextSubmenu {
 pub enum ContextTarget {
     Desktop,
     TaskbarWindow(usize),
+    TaskbarPanel { tile_id: Option<String> },
     Terminal,
     LibraryApp(usize),
 }
@@ -54,6 +57,8 @@ pub enum ActivePopup {
     AudioMixer,
     Brightness,
     NetworkBt,
+    Bluetooth,
+    MediaPlayer,
     QuickSettings,
     ActiveApps,
     CalendarClock,
@@ -66,10 +71,23 @@ pub enum ActivePopup {
     ReloadConfirm {
         reason: String,
     },
+    UpdateAvailable,
+    UnresponsiveApp,
     ContextMenu {
         target: ContextTarget,
         pos: (i32, i32),
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresponsiveAppInfo {
+    pub win_id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub pid: Option<u32>,
+    pub frozen_secs: u64,
+    pub is_fullscreen_game: bool,
+    pub output_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +177,22 @@ pub enum UiAction {
     ToggleAudioMixer,
     ToggleBrightnessPopup,
     ToggleNetworkPopup,
+    ToggleBluetoothPopup,
+    ToggleMediaPopup,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    MediaCyclePlayer,
+    ToggleTaskbarEditMode,
+    CycleTaskbarAppAlignment,
+    ToggleTaskbarExpansionMode,
+    ToggleTaskbarAppTileStyle,
+    CycleMultiMonitorTaskbarMode,
+    ToggleTaskbarPerMonitorWindows,
+    ToggleTaskbarSingleTray,
+    ToggleTaskbarDynamicWidth,
+    ToggleAltTabMonitorScope,
+    BeginTaskbarTileDrag(String),
     ToggleQuickSettings,
     ToggleCalendar,
     CalendarStepMonth(i32),
@@ -175,6 +209,8 @@ pub enum UiAction {
     ToggleContextSubmenu(ContextSubmenu),
     ClosePopup,
     SwitchWorkspace(usize),
+    ExpandWorkspaceSlot,
+    CloseWorkspace(usize),
     FocusWindow(usize),
     MinimizeWindow(usize),
     ToggleMaximizeWindow(usize),
@@ -198,6 +234,7 @@ pub enum UiAction {
     MoveNextWsGlobal { ws: usize, idx_in_ws: usize },
     SelectAltTab(usize),
     CycleLayoutMode,
+    SetLayoutMode(LayoutMode),
     SelectCategory(AppCategory),
     SelectCustomCategory(String),
     SearchInAllCategories,
@@ -228,6 +265,9 @@ pub enum UiAction {
     CycleIdleRefreshHz,
     ToggleBatterySaverModeset,
     ToggleDimUnfocused,
+    CycleDynamicBrightnessMode,
+    ToggleVaBurnInGuard,
+    ToggleDynamicBacklightSync,
     ToggleFreezeHidden,
     CleanRamCacheNow { deep_kernel: bool },
     MoveWindowNextMonitor,
@@ -248,7 +288,18 @@ pub enum UiAction {
     ToggleAppNotifSilent(String),
     ClearNotifications,
     InvokeNotificationAction { id: u32, key: String },
+    ToggleNotifExpanded(u32),
+    SelectNotifOption { notif_id: u32, key: String },
+    ApplyBluetoothAudioMode { mac: String, name: String, mode: String },
+    RespondBluetoothPairing { prompt_id: u64, accepted: bool, input: Option<String> },
     CheckUpdatesNow,
+    UpdateDownloadInstall,
+    UpdateDownloadOnly,
+    UpdateNotNow,
+    AcceptMultitaskSuggestion,
+    DismissMultitaskSuggestion,
+    KillUnresponsiveApp,
+    WaitUnresponsiveApp,
     PromptReloadConfirm(String),
     CancelReloadConfirm,
     SeamlessReloadWm,
@@ -258,6 +309,7 @@ pub enum UiAction {
     ToggleAnimations,
     CycleAnimationSpeed,
     ToggleAutoRouteAudioRoles,
+    LaunchAudioStudioSettings,
     ToggleAutoLaunchTerminal,
     CycleTerminalApp,
     CycleBrowserApp,
@@ -277,11 +329,22 @@ pub enum UiAction {
     ToggleStreamMute { is_input: bool, index: u32 },
     CycleStreamDevice { is_input: bool, index: u32 },
     CycleRoleRouting { is_comms: bool },
+    CycleInputRoleRouting { is_comms: bool },
     AdjustBrightness(i32),
     AdjustDefaultVol(i32),
     SetPowerProfile(String),
     ToggleWifi,
+    ScanWifi,
+    SelectWifiNetwork(String),
+    SubmitWifiPassword,
+    CancelWifiPassword,
+    DisconnectWifi(String),
+    ForgetWifi(String),
     ToggleBluetooth,
+    ScanBluetooth,
+    ConnectBluetooth(String),
+    DisconnectBluetooth(String),
+    ForgetBluetooth(String),
     OpenBluetoothManager,
     OpenNetworkEditor,
     KillBgProcess { pids: Vec<u32>, force: bool },
@@ -315,7 +378,7 @@ pub struct HitRegion {
     pub id: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskWindowInfo {
     pub title: String,
     pub focused: bool,
@@ -325,9 +388,13 @@ pub struct TaskWindowInfo {
     pub maximized: bool,
     pub is_terminal: bool,
     pub minimal_view: bool,
+    pub app_id: String,
+    pub icon_name: String,
+    pub ws_index: usize,
+    pub output_name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalWindowInfo {
     pub workspace: usize,
     pub index_in_ws: usize,
@@ -339,6 +406,79 @@ pub struct GlobalWindowInfo {
     pub maximized: bool,
     pub is_terminal: bool,
     pub minimal_view: bool,
+    pub output_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultitaskSuggestion {
+    pub primary_id: u64,
+    pub companion_id: u64,
+    pub primary_title: String,
+    pub companion_title: String,
+    pub primary_zone: SnapZone,
+    pub companion_zone: SnapZone,
+    pub primary_rect: Rectangle<i32, Logical>,
+    pub companion_rect: Rectangle<i32, Logical>,
+    pub primary_is_video: bool,
+    pub companion_is_video: bool,
+    pub output_name: String,
+    pub output_geo: Rectangle<i32, Logical>,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelSpanRole {
+    Full,
+    AppsOnlyLeft,
+    SpanLeft,
+    SpanMiddle,
+    SpanRight,
+}
+
+impl Default for PanelSpanRole {
+    fn default() -> Self {
+        Self::Full
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PanelAnchors {
+    start: i32,
+    taskview: i32,
+    media: i32,
+    vol: i32,
+    bri: i32,
+    net: i32,
+    bt: i32,
+    control: i32,
+    active: i32,
+    notif: i32,
+    clock: i32,
+    power: i32,
+}
+
+#[derive(Default)]
+struct PanelSurfaceCache {
+    pixels: Vec<u8>,
+    buffer: Option<MemoryRenderBuffer>,
+    buf_size: (i32, i32),
+    rect: Rectangle<i32, Logical>,
+    hits: Vec<HitRegion>,
+    tile_slots: Vec<(String, Rectangle<i32, Logical>)>,
+    app_tile_slots: Vec<(usize, Rectangle<i32, Logical>)>,
+    signature: String,
+    visible: bool,
+    anchors: PanelAnchors,
+    tile_hover_anim: std::collections::BTreeMap<String, f32>,
+    app_tile_anim: std::collections::BTreeMap<usize, f32>,
+    app_focus_mask: Vec<(usize, bool)>,
+    panel_width_cur: f32,
+    panel_width_target: f32,
+    visual_panel_pos: Option<PanelPosition>,
+    shelf_pos_target: Option<PanelPosition>,
+    shelf_pos_anim: Option<f32>,
+    shelf_fs_anim: Option<f32>,
+    shelf_fs_target: bool,
 }
 
 struct ActiveSliderDrag {
@@ -362,6 +502,10 @@ pub struct ShellUi {
     pub save_feedback_until_epoch: u64,
     pub context_submenu: ContextSubmenu,
     pub customize_quick_tiles: bool,
+    pub taskbar_edit_mode: bool,
+    pub dragging_taskbar_tile: Option<String>,
+    pub dragging_taskbar_hover_idx: Option<usize>,
+    pub taskbar_tile_slots: Vec<(String, Rectangle<i32, Logical>)>,
     pub calendar_month_offset: i32,
     pub focus_timer_running: bool,
     pub focus_timer_remaining_secs: u64,
@@ -369,15 +513,32 @@ pub struct ShellUi {
     pub display_telemetry: DisplayTelemetry,
     pub display_confirm: Option<DisplayConfirmState>,
     hovered_hit_id: Option<usize>,
+    hovered_panel_key: Option<String>,
+    hovered_anim_key: Option<String>,
+    tile_hover_anim: std::collections::BTreeMap<String, f32>,
+    hovered_app_ws_idx: Option<usize>,
+    app_tile_anim: std::collections::BTreeMap<usize, f32>,
+    app_focus_mask: Vec<(usize, bool)>,
+    pending_app_drag: Option<(usize, Point<f64, Logical>)>,
+    pub dragging_app_ws_idx: Option<usize>,
+    dragging_panel_key: Option<String>,
+    pub dragging_app_hover_idx: Option<usize>,
+    pub app_tile_slots: Vec<(usize, Rectangle<i32, Logical>)>,
+    pub dynamic_classic_active: bool,
+    pub visible_workspace_count: usize,
+    pub has_new_apps_dot: bool,
+    pub newly_installed_app_ids: std::collections::HashSet<String>,
 
     popup_anim: f32,
     active_drag: Option<ActiveSliderDrag>,
 
     anchor_start: i32,
     anchor_taskview: i32,
+    anchor_media: i32,
     anchor_vol: i32,
     anchor_bri: i32,
     anchor_net: i32,
+    anchor_bt: i32,
     anchor_control: i32,
     anchor_active: i32,
     anchor_notif: i32,
@@ -388,6 +549,14 @@ pub struct ShellUi {
     pub notif_organizer_expanded: bool,
     pub notif_reply_target: Option<u32>,
     pub notif_reply_draft: String,
+    pub expanded_notifs: std::collections::HashSet<u32>,
+    pub wifi_scroll: usize,
+    pub bt_scroll: usize,
+    pub bt_pin_draft: String,
+    pub reload_report: Option<crate::updates::ReloadPreflightReport>,
+    pub unresponsive_app: Option<UnresponsiveAppInfo>,
+    pub wifi_password_target: Option<String>,
+    pub wifi_password_draft: String,
 
     panel_pixels: Vec<u8>,
     panel_buffer: Option<MemoryRenderBuffer>,
@@ -395,7 +564,20 @@ pub struct ShellUi {
     panel_rect: Rectangle<i32, Logical>,
     panel_hits: Vec<HitRegion>,
     panel_signature: String,
+    panel_width_cur: f32,
+    panel_width_target: f32,
+    visual_panel_pos: Option<PanelPosition>,
+    shelf_pos_target: Option<PanelPosition>,
+    shelf_pos_anim: Option<f32>,
+    shelf_fs_anim: Option<f32>,
+    shelf_fs_target: bool,
+    fs_scrim_anim: std::collections::BTreeMap<String, f32>,
+    fs_scrim_target: std::collections::BTreeMap<String, bool>,
     pub shelf_visible: bool,
+    pub panel_idle_dim_alpha: f32,
+    extra_panels: std::collections::BTreeMap<String, PanelSurfaceCache>,
+    pub active_alt_tab_output_name: String,
+    pub last_popup_panel_geo: Option<Rectangle<i32, Logical>>,
 
     popup_pixels: Vec<u8>,
     popup_buffer: Option<MemoryRenderBuffer>,
@@ -410,6 +592,15 @@ pub struct ShellUi {
     toast_rect: Rectangle<i32, Logical>,
     toast_hits: Vec<HitRegion>,
     toast_signature: String,
+
+    pub multitask_suggestion: Option<MultitaskSuggestion>,
+    pub multitask_card_hovered: bool,
+    multitask_pixels: Vec<u8>,
+    multitask_buffer: Option<MemoryRenderBuffer>,
+    multitask_buf_size: (i32, i32),
+    multitask_rect: Rectangle<i32, Logical>,
+    multitask_hits: Vec<HitRegion>,
+    multitask_signature: String,
 
     saver_overlay_pixels: Vec<u8>,
     saver_overlay_buffer: Option<MemoryRenderBuffer>,
@@ -443,6 +634,10 @@ impl ShellUi {
             save_feedback_until_epoch: 0,
             context_submenu: ContextSubmenu::None,
             customize_quick_tiles: false,
+            taskbar_edit_mode: false,
+            dragging_taskbar_tile: None,
+            dragging_taskbar_hover_idx: None,
+            taskbar_tile_slots: Vec::new(),
             calendar_month_offset: 0,
             focus_timer_running: false,
             focus_timer_remaining_secs: 25 * 60,
@@ -450,13 +645,30 @@ impl ShellUi {
             display_telemetry: DisplayTelemetry::default(),
             display_confirm: None,
             hovered_hit_id: None,
+            hovered_panel_key: None,
+            hovered_anim_key: None,
+            tile_hover_anim: std::collections::BTreeMap::new(),
+            hovered_app_ws_idx: None,
+            app_tile_anim: std::collections::BTreeMap::new(),
+            app_focus_mask: Vec::new(),
+            pending_app_drag: None,
+            dragging_app_ws_idx: None,
+            dragging_panel_key: None,
+            dragging_app_hover_idx: None,
+            app_tile_slots: Vec::new(),
+            dynamic_classic_active: false,
+            visible_workspace_count: 5,
+            has_new_apps_dot: false,
+            newly_installed_app_ids: std::collections::HashSet::new(),
             popup_anim: 0.0,
             active_drag: None,
             anchor_start: 54,
             anchor_taskview: 132,
+            anchor_media: 910,
             anchor_vol: 980,
             anchor_bri: 1050,
             anchor_net: 1120,
+            anchor_bt: 1150,
             anchor_control: 1180,
             anchor_active: 1240,
             anchor_notif: 1295,
@@ -467,13 +679,34 @@ impl ShellUi {
             notif_organizer_expanded: false,
             notif_reply_target: None,
             notif_reply_draft: String::new(),
+            expanded_notifs: std::collections::HashSet::new(),
+            wifi_scroll: 0,
+            bt_scroll: 0,
+            bt_pin_draft: String::new(),
+            reload_report: None,
+            unresponsive_app: None,
+            wifi_password_target: None,
+            wifi_password_draft: String::new(),
             panel_pixels: Vec::new(),
             panel_buffer: None,
             panel_buf_size: (0, 0),
             panel_rect: Rectangle::default(),
             panel_hits: Vec::new(),
             panel_signature: String::new(),
+            panel_width_cur: 0.0,
+            panel_width_target: 0.0,
+            visual_panel_pos: None,
+            shelf_pos_target: None,
+            shelf_pos_anim: None,
+            shelf_fs_anim: None,
+            shelf_fs_target: true,
+            fs_scrim_anim: std::collections::BTreeMap::new(),
+            fs_scrim_target: std::collections::BTreeMap::new(),
             shelf_visible: true,
+            panel_idle_dim_alpha: 0.0,
+            extra_panels: std::collections::BTreeMap::new(),
+            active_alt_tab_output_name: String::new(),
+            last_popup_panel_geo: None,
             popup_pixels: Vec::new(),
             popup_buffer: None,
             popup_buf_size: (0, 0),
@@ -486,6 +719,14 @@ impl ShellUi {
             toast_rect: Rectangle::default(),
             toast_hits: Vec::new(),
             toast_signature: String::new(),
+            multitask_suggestion: None,
+            multitask_card_hovered: false,
+            multitask_pixels: Vec::new(),
+            multitask_buffer: None,
+            multitask_buf_size: (0, 0),
+            multitask_rect: Rectangle::default(),
+            multitask_hits: Vec::new(),
+            multitask_signature: String::new(),
             saver_overlay_pixels: Vec::new(),
             saver_overlay_buffer: None,
             saver_overlay_buf_size: (0, 0),
@@ -505,6 +746,15 @@ impl ShellUi {
         self.save_feedback_until_epoch = unix_secs_now() + 3;
     }
 
+    pub fn mark_apps_updated(&mut self, new_ids: &[String]) {
+        for id in new_ids {
+            self.newly_installed_app_ids.insert(id.clone());
+        }
+        if !new_ids.is_empty() && self.active_popup != ActivePopup::StartMenu {
+            self.has_new_apps_dot = true;
+        }
+    }
+
     pub fn is_popup_open(&self) -> bool {
         self.active_popup != ActivePopup::None
     }
@@ -514,7 +764,442 @@ impl ShellUi {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.active_popup != ActivePopup::None && self.popup_anim < 0.999
+        let shelf_transitioning = |vis_pos: Option<PanelPosition>,
+                                   pos_tgt: Option<PanelPosition>,
+                                   pos_anim: Option<f32>,
+                                   fs_anim: Option<f32>,
+                                   fs_tgt: bool| {
+            let pos_busy = pos_anim.is_some_and(|a| a < 0.998)
+                || matches!((vis_pos, pos_tgt), (Some(v), Some(t)) if v != t);
+            let fs_busy = fs_anim.is_some_and(|a| {
+                (a - if fs_tgt { 1.0 } else { 0.0 }).abs() > 0.002
+            });
+            pos_busy || fs_busy
+        };
+        let extra_animating = self.extra_panels.values().any(|ep| {
+            let panel_busy = shelf_transitioning(
+                ep.visual_panel_pos,
+                ep.shelf_pos_target,
+                ep.shelf_pos_anim,
+                ep.shelf_fs_anim,
+                ep.shelf_fs_target,
+            );
+            panel_busy
+                || (ep.visible
+                    && (ep.tile_hover_anim.values().any(|&v| v > 0.002 && v < 0.998)
+                        || ep.app_tile_anim.values().any(|&v| v > 0.002 && v < 0.998)
+                        || (ep.panel_width_target > 1.0
+                            && (ep.panel_width_cur - ep.panel_width_target).abs() > 0.6)))
+        });
+        let primary_shelf_busy = shelf_transitioning(
+            self.visual_panel_pos,
+            self.shelf_pos_target,
+            self.shelf_pos_anim,
+            self.shelf_fs_anim,
+            self.shelf_fs_target,
+        );
+        let scrim_busy = self.fs_scrim_anim.iter().any(|(k, &v)| {
+            let tgt = if self.fs_scrim_target.get(k).copied().unwrap_or(false) {
+                1.0
+            } else {
+                0.0
+            };
+            (v - tgt).abs() > 0.002
+        });
+        (self.active_popup != ActivePopup::None && self.popup_anim < 0.999)
+            || self
+                .tile_hover_anim
+                .values()
+                .any(|&v| v > 0.002 && v < 0.998)
+            || self
+                .app_tile_anim
+                .values()
+                .any(|&v| v > 0.002 && v < 0.998)
+            || (self.panel_width_target > 1.0
+                && (self.panel_width_cur - self.panel_width_target).abs() > 0.6)
+            || primary_shelf_busy
+            || scrim_busy
+            || extra_animating
+    }
+
+    fn ws_anim_key(ws: usize) -> Option<&'static str> {
+        match ws {
+            0 => Some("ws_0"),
+            1 => Some("ws_1"),
+            2 => Some("ws_2"),
+            3 => Some("ws_3"),
+            4 => Some("ws_4"),
+            5 => Some("ws_5"),
+            6 => Some("ws_6"),
+            7 => Some("ws_7"),
+            8 => Some("ws_8"),
+            _ => None,
+        }
+    }
+
+    fn action_anim_key(action: &UiAction) -> Option<&'static str> {
+        match action {
+            UiAction::SwitchWorkspace(ws) | UiAction::CloseWorkspace(ws) => Self::ws_anim_key(*ws),
+            UiAction::ToggleAudioMixer => Some("vol"),
+            UiAction::ToggleBrightnessPopup => Some("bright"),
+            UiAction::ToggleNetworkPopup => Some("wifi"),
+            UiAction::ToggleBluetoothPopup => Some("bluetooth"),
+            UiAction::ToggleQuickSettings => Some("control"),
+            UiAction::ToggleMediaPopup => Some("media"),
+            UiAction::ToggleActiveApps => Some("bg_processes"),
+            UiAction::ToggleNotifications => Some("notif"),
+            UiAction::CycleLayoutMode => Some("float"),
+            UiAction::TogglePowerMenu => Some("power"),
+            UiAction::BeginTaskbarTileDrag(id) => match id.as_str() {
+                "vol" => Some("vol"),
+                "bright" => Some("bright"),
+                "wifi" => Some("wifi"),
+                "bluetooth" => Some("bluetooth"),
+                "control" => Some("control"),
+                "media" => Some("media"),
+                "bg_processes" => Some("bg_processes"),
+                "notif" => Some("notif"),
+                "float" => Some("float"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn step_panel_tile_animations(
+        panel_hovered_anim_key: Option<&str>,
+        panel_hovered_app_ws_idx: Option<usize>,
+        panel_dragging_app_ws_idx: Option<usize>,
+        active_on_this_panel: bool,
+        active_popup: &ActivePopup,
+        app_focus_mask: &[(usize, bool)],
+        tile_hover_anim: &mut std::collections::BTreeMap<String, f32>,
+        app_tile_anim: &mut std::collections::BTreeMap<usize, f32>,
+        panel_width_cur: &mut f32,
+        panel_width_target: f32,
+        dt_secs: f32,
+        config: &Config,
+    ) {
+        const KEYS: &[&str] = &[
+            "notif",
+            "bg_processes",
+            "control",
+            "bluetooth",
+            "wifi",
+            "bright",
+            "vol",
+            "media",
+            "float",
+            "power",
+        ];
+        let dyn_expand = config.taskbar_expansion_mode == TaskbarExpansionMode::DynamicInline;
+        let active_key: Option<&'static str> = if !active_on_this_panel {
+            None
+        } else {
+            match active_popup {
+                ActivePopup::Notifications if dyn_expand => Some("notif"),
+                ActivePopup::ActiveApps if dyn_expand => Some("bg_processes"),
+                ActivePopup::QuickSettings | ActivePopup::ControlCenter if dyn_expand => Some("control"),
+                ActivePopup::Bluetooth if dyn_expand => Some("bluetooth"),
+                ActivePopup::NetworkBt if dyn_expand => Some("wifi"),
+                ActivePopup::Brightness if dyn_expand => Some("bright"),
+                ActivePopup::AudioMixer if dyn_expand => Some("vol"),
+                ActivePopup::MediaPlayer if dyn_expand => Some("media"),
+                _ => None,
+            }
+        };
+        let speed_factor = (0.28 / config.animation_speed.clamp(0.10, 0.65)).clamp(0.45, 2.2);
+        let step = if config.animations_enabled {
+            (dt_secs * 15.0 * speed_factor).clamp(0.05, 0.50)
+        } else {
+            1.0
+        };
+        const WS_KEYS: &[&str] = &[
+            "ws_0", "ws_1", "ws_2", "ws_3", "ws_4", "ws_5", "ws_6", "ws_7", "ws_8",
+        ];
+        let initial_ws = config.effective_initial_visible_workspaces();
+        for &k in KEYS {
+            let target = if panel_hovered_anim_key == Some(k) || active_key == Some(k) {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let entry = tile_hover_anim.entry(k.to_string()).or_insert(0.0);
+            if (*entry - target).abs() <= 0.015 || !config.animations_enabled {
+                *entry = target;
+            } else {
+                *entry = (*entry + (target - *entry) * step).clamp(0.0, 1.0);
+            }
+        }
+        for (ws_idx, &k) in WS_KEYS.iter().enumerate() {
+            let target = if ws_idx >= initial_ws && panel_hovered_anim_key == Some(k) {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let entry = tile_hover_anim.entry(k.to_string()).or_insert(0.0);
+            if (*entry - target).abs() <= 0.015 || !config.animations_enabled {
+                *entry = target;
+            } else {
+                *entry = (*entry + (target - *entry) * step).clamp(0.0, 1.0);
+            }
+        }
+
+        let compact_apps = config.taskbar_app_tile_style == TaskbarAppTileStyle::CompactSmart;
+        let mut app_keys: Vec<usize> = app_focus_mask.iter().map(|(i, _)| *i).collect();
+        for &k in app_tile_anim.keys() {
+            if !app_keys.contains(&k) {
+                app_keys.push(k);
+            }
+        }
+        if let Some(h) = panel_hovered_app_ws_idx {
+            if !app_keys.contains(&h) {
+                app_keys.push(h);
+            }
+        }
+        if let Some(d) = panel_dragging_app_ws_idx {
+            if !app_keys.contains(&d) {
+                app_keys.push(d);
+            }
+        }
+        for k in app_keys {
+            let is_focused = app_focus_mask
+                .iter()
+                .find(|(idx, _)| *idx == k)
+                .is_some_and(|(_, f)| *f);
+            let target = if !compact_apps
+                || is_focused
+                || panel_hovered_app_ws_idx == Some(k)
+                || panel_dragging_app_ws_idx == Some(k)
+            {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let entry = app_tile_anim
+                .entry(k)
+                .or_insert(if is_focused { 1.0 } else { 0.0 });
+            if (*entry - target).abs() <= 0.015 || !config.animations_enabled {
+                *entry = target;
+            } else {
+                *entry = (*entry + (target - *entry) * step).clamp(0.0, 1.0);
+            }
+        }
+        app_tile_anim
+            .retain(|k, v| *v > 0.002 || app_focus_mask.iter().any(|(idx, _)| idx == k));
+        if panel_width_target > 1.0 {
+            if *panel_width_cur <= 1.0
+                || (*panel_width_cur - panel_width_target).abs() <= 0.6
+                || !config.animations_enabled
+            {
+                *panel_width_cur = panel_width_target;
+            } else {
+                *panel_width_cur += (panel_width_target - *panel_width_cur) * step;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn popup_owner_panel_key(&self) -> Option<&str> {
+        if self.active_popup == ActivePopup::None {
+            return None;
+        }
+        if let Some(panel_geo) = self.last_popup_panel_geo {
+            if let Some((k, _)) = self
+                .extra_panels
+                .iter()
+                .find(|(_, ep)| ep.visible && panel_geo.contains(ep.rect.loc))
+            {
+                return Some(k.as_str());
+            }
+        }
+        Some("")
+    }
+
+    fn step_panel_tile_animations_for_key(
+        &mut self,
+        panel_key: &str,
+        active_on_this_panel: bool,
+        dt_secs: f32,
+        config: &Config,
+    ) {
+        let this_hovered = self.hovered_panel_key.as_deref() == Some(panel_key);
+        let h_anim = if this_hovered {
+            self.hovered_anim_key.as_deref()
+        } else {
+            None
+        };
+        let h_app = if this_hovered {
+            self.hovered_app_ws_idx
+        } else {
+            None
+        };
+        let d_app = if self.dragging_panel_key.as_deref() == Some(panel_key) {
+            self.dragging_app_ws_idx
+        } else {
+            None
+        };
+        Self::step_panel_tile_animations(
+            h_anim,
+            h_app,
+            d_app,
+            active_on_this_panel,
+            &self.active_popup,
+            &self.app_focus_mask,
+            &mut self.tile_hover_anim,
+            &mut self.app_tile_anim,
+            &mut self.panel_width_cur,
+            self.panel_width_target,
+            dt_secs,
+            config,
+        );
+    }
+
+    #[cfg(test)]
+    fn step_tile_animations(&mut self, dt_secs: f32, config: &Config) {
+        let owner = self.popup_owner_panel_key().map(str::to_string);
+        self.step_panel_tile_animations_for_key(
+            "",
+            owner.as_deref() == Some(""),
+            dt_secs,
+            config,
+        );
+        let extra_keys: Vec<String> = self
+            .extra_panels
+            .iter()
+            .filter(|(_, ep)| ep.visible)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in extra_keys {
+            if let Some(mut cache) = self.extra_panels.remove(&key) {
+                self.swap_extra_panel_fields(&mut cache);
+                self.step_panel_tile_animations_for_key(
+                    &key,
+                    owner.as_deref() == Some(key.as_str()),
+                    dt_secs,
+                    config,
+                );
+                self.swap_extra_panel_fields(&mut cache);
+                self.extra_panels.insert(key, cache);
+            }
+        }
+    }
+
+    fn compact_animated_tile_width(
+        painter: &mut UiPainter,
+        tile_hover_anim: &std::collections::BTreeMap<String, f32>,
+        tile_id: &str,
+        icon: &str,
+        detail: &str,
+    ) -> (i32, i32, f32) {
+        let icon_w = (painter.measure_text(icon, 13.5) + 16).clamp(32, 38);
+        let anim_t = tile_hover_anim.get(tile_id).copied().unwrap_or(0.0);
+        let u = 1.0 - anim_t.clamp(0.0, 1.0);
+        let eased = 1.0 - u * u * u;
+        let detail_w = if detail.is_empty() {
+            0
+        } else {
+            painter.measure_text(detail, 11.5).clamp(18, 128)
+        };
+        let target_w = if detail_w > 0 {
+            icon_w + detail_w + 8
+        } else {
+            icon_w
+        };
+        let tile_w = icon_w + (((target_w - icon_w) as f32) * eased).round() as i32;
+        (icon_w, tile_w, eased)
+    }
+
+    fn draw_compact_animated_tile(
+        painter: &mut UiPainter,
+        tile_hover_anim: &std::collections::BTreeMap<String, f32>,
+        buf: &mut [u8],
+        pw: i32,
+        ph: i32,
+        right_x: &mut i32,
+        cursor_x: i32,
+        btn_y: i32,
+        btn_h: i32,
+        tile_id: &str,
+        icon: &str,
+        detail: &str,
+        bg: [u8; 4],
+        fg_icon: [u8; 4],
+        fg_detail: [u8; 4],
+        underline_ratio: Option<(f32, [u8; 4])>,
+        badge_dot: Option<[u8; 4]>,
+    ) -> Option<(i32, i32)> {
+        let (icon_w, tile_w, eased) =
+            Self::compact_animated_tile_width(painter, tile_hover_anim, tile_id, icon, detail);
+        if *right_x - tile_w <= cursor_x + 38 {
+            return None;
+        }
+        *right_x -= tile_w;
+        let tx = *right_x;
+        fill_rounded_rect(buf, pw, ph, tx, btn_y, tile_w, btn_h, 10, bg);
+
+        if let Some((ratio, bar_col)) = underline_ratio {
+            let track_w = (tile_w - 14).max(8);
+            fill_rounded_rect(
+                buf,
+                pw,
+                ph,
+                tx + 7,
+                btn_y + btn_h - 4,
+                track_w,
+                2,
+                1,
+                [40, 50, 74, 180],
+            );
+            let fill_w = ((track_w as f32) * ratio.clamp(0.0, 1.0)).round() as i32;
+            if fill_w > 0 {
+                fill_rounded_rect(buf, pw, ph, tx + 7, btn_y + btn_h - 4, fill_w, 2, 1, bar_col);
+            }
+        }
+
+        let icon_glyph_w = painter.measure_text(icon, 13.5).max(12);
+        let rest_icon_x = tx + ((icon_w - icon_glyph_w) / 2).max(4);
+        let icon_x = if eased < 0.05 {
+            tx + ((tile_w - icon_glyph_w) / 2).max(4)
+        } else {
+            rest_icon_x
+        };
+        painter.draw_text_monochrome(
+            buf,
+            pw,
+            ph,
+            icon_x,
+            btn_y + (btn_h - 14) / 2,
+            icon_glyph_w + 6,
+            icon,
+            13.5,
+            fg_icon,
+        );
+
+        if eased > 0.14 && !detail.is_empty() {
+            let fade = ((eased - 0.14) / 0.86).clamp(0.0, 1.0);
+            let alpha = ((fg_detail[3] as f32) * fade).round().clamp(0.0, 255.0) as u8;
+            let text_x = tx + icon_w - 2;
+            let max_tw = (tx + tile_w - 7 - text_x).max(0);
+            if max_tw > 6 && alpha > 12 {
+                painter.draw_text_monochrome(
+                    buf,
+                    pw,
+                    ph,
+                    text_x,
+                    btn_y + (btn_h - 12) / 2,
+                    max_tw,
+                    detail,
+                    11.5,
+                    [fg_detail[0], fg_detail[1], fg_detail[2], alpha],
+                );
+            }
+        }
+
+        if let Some(dot) = badge_dot {
+            fill_circle(buf, pw, ph, tx + tile_w - 7, btn_y + 7, 3, dot);
+        }
+        Some((tx, tile_w))
     }
 
     pub fn is_dragging_slider(&self) -> bool {
@@ -522,18 +1207,54 @@ impl ShellUi {
     }
 
     pub fn close_popup(&mut self) {
+        let was_start = self.active_popup == ActivePopup::StartMenu;
         self.active_popup = ActivePopup::None;
         self.context_submenu = ContextSubmenu::None;
         self.customize_quick_tiles = false;
         self.active_drag = None;
         self.hovered_hit_id = None;
+        self.hovered_panel_key = None;
         self.popup_anim = 0.0;
+        if was_start {
+            self.newly_installed_app_ids.clear();
+        }
+        self.wifi_password_target = None;
+        self.wifi_password_draft.clear();
+        self.bt_pin_draft.clear();
+        self.release_popup_buffers();
+    }
+
+    pub fn release_popup_buffers(&mut self) {
+        self.popup_pixels.clear();
+        self.popup_pixels.shrink_to(0);
+        self.popup_buffer = None;
+        self.popup_buf_size = (0, 0);
+        self.popup_signature.clear();
+        self.popup_hits.clear();
+    }
+
+    pub fn release_lock_buffers(&mut self) {
+        self.lock_pixels.clear();
+        self.lock_pixels.shrink_to(0);
+        self.lock_buffer = None;
+        self.lock_buf_size = (0, 0);
+        self.lock_signature.clear();
+    }
+
+    pub fn retain_extra_panel_outputs(&mut self, active_output_names: &[String]) {
+        self.extra_panels
+            .retain(|name, _| active_output_names.iter().any(|n| n == name));
+        self.fs_scrim_anim
+            .retain(|name, _| active_output_names.iter().any(|n| n == name));
+        self.fs_scrim_target
+            .retain(|name, _| active_output_names.iter().any(|n| n == name));
     }
 
     pub fn open_popup(&mut self, popup: ActivePopup) {
         if self.active_popup == popup && !matches!(popup, ActivePopup::ContextMenu { .. }) {
             self.close_popup();
         } else {
+            let was_start = self.active_popup == ActivePopup::StartMenu;
             self.active_popup = popup.clone();
             self.context_submenu = ContextSubmenu::None;
             if !matches!(popup, ActivePopup::QuickSettings) {
@@ -541,18 +1262,35 @@ impl ShellUi {
             }
             self.active_drag = None;
             self.hovered_hit_id = None;
+            self.hovered_panel_key = None;
             self.popup_anim = if matches!(popup, ActivePopup::AltTab | ActivePopup::TaskView) {
                 0.70
             } else {
                 0.10
             };
             if matches!(popup, ActivePopup::StartMenu) {
+                self.has_new_apps_dot = false;
                 self.search_query.clear();
                 self.app_scroll = 0;
                 self.selected_app_row = 0;
+            } else if was_start {
+                self.newly_installed_app_ids.clear();
             }
             if matches!(popup, ActivePopup::CalendarClock) {
                 self.calendar_month_offset = 0;
+            }
+            if matches!(popup, ActivePopup::NetworkBt) {
+                self.wifi_scroll = 0;
+                self.wifi_password_target = None;
+                self.wifi_password_draft.clear();
+            } else {
+                self.wifi_password_target = None;
+                self.wifi_password_draft.clear();
+            }
+            if matches!(popup, ActivePopup::Bluetooth) {
+                self.bt_scroll = 0;
+            } else {
+                self.bt_pin_draft.clear();
             }
         }
     }
@@ -599,21 +1337,22 @@ impl ShellUi {
     }
 
     pub fn trim_caches(&mut self) {
-        self.painter.trim_glyph_cache(1536);
+        self.painter.trim_glyph_cache(512);
         if self.active_popup == ActivePopup::None {
-            self.popup_pixels.clear();
-            self.popup_pixels.shrink_to(0);
-            self.popup_buffer = None;
-            self.popup_signature.clear();
+            self.release_popup_buffers();
         }
         if self.toast_buffer.is_none() {
             self.toast_pixels.clear();
             self.toast_pixels.shrink_to(0);
+            self.toast_signature.clear();
         }
         if self.saver_overlay_buffer.is_none() {
             self.saver_overlay_pixels.clear();
             self.saver_overlay_pixels.shrink_to(0);
+            self.saver_overlay_signature.clear();
         }
+        self.tile_hover_anim.retain(|_, v| *v > 0.001);
+        self.app_tile_anim.retain(|_, v| *v > 0.001);
     }
 
     pub fn keep_display_confirm(&mut self) {
@@ -674,6 +1413,223 @@ impl ShellUi {
 
     pub fn toggle_network_popup(&mut self) {
         self.open_popup(ActivePopup::NetworkBt);
+    }
+
+    pub fn toggle_bluetooth_popup(&mut self) {
+        self.open_popup(ActivePopup::Bluetooth);
+    }
+
+    pub fn toggle_media_popup(&mut self) {
+        self.open_popup(ActivePopup::MediaPlayer);
+    }
+
+    pub fn begin_taskbar_tile_drag(&mut self, tile_id: String) {
+        let idx = self
+            .taskbar_tile_slots
+            .iter()
+            .position(|(id, _)| id == &tile_id);
+        self.dragging_taskbar_tile = Some(tile_id);
+        self.dragging_taskbar_hover_idx = idx;
+    }
+
+    pub fn is_dragging_taskbar_tile(&self) -> bool {
+        self.dragging_taskbar_tile.is_some()
+    }
+
+    pub fn update_taskbar_tile_drag(&mut self, pos: Point<f64, Logical>) -> bool {
+        let Some(_) = self.dragging_taskbar_tile else {
+            return false;
+        };
+        if self.taskbar_tile_slots.is_empty() {
+            return false;
+        }
+        let px = pos.x.round() as i32;
+        let mut best_idx = 0usize;
+        let mut best_dist = i32::MAX;
+        for (idx, (_, rect)) in self.taskbar_tile_slots.iter().enumerate() {
+            let center_x = rect.loc.x + rect.size.w / 2;
+            let dist = (px - center_x).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx;
+            }
+        }
+        if self.dragging_taskbar_hover_idx != Some(best_idx) {
+            self.dragging_taskbar_hover_idx = Some(best_idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn end_taskbar_tile_drag(&mut self) -> Option<(String, usize)> {
+        let tile = self.dragging_taskbar_tile.take()?;
+        let target_idx = self.dragging_taskbar_hover_idx.take()?;
+        let target_tile_id = self
+            .taskbar_tile_slots
+            .get(target_idx)
+            .map(|(id, _)| id.clone());
+        let _ = target_tile_id;
+        Some((tile, target_idx))
+    }
+
+    pub fn begin_app_tile_press(&mut self, ws_idx: usize, pos: Point<f64, Logical>) {
+        self.pending_app_drag = Some((ws_idx, pos));
+        self.dragging_app_ws_idx = None;
+        self.dragging_app_hover_idx = None;
+        let p = pos.to_i32_round();
+        let owner_key = if self.shelf_visible && self.panel_rect.contains(p) {
+            Some(String::new())
+        } else {
+            self.extra_panels
+                .iter()
+                .find(|(_, ep)| ep.visible && ep.rect.contains(p))
+                .map(|(k, _)| k.clone())
+        };
+        self.dragging_panel_key = owner_key.or_else(|| self.hovered_panel_key.clone());
+    }
+
+    pub fn is_handling_app_tile_press_or_drag(&self) -> bool {
+        self.pending_app_drag.is_some() || self.dragging_app_ws_idx.is_some()
+    }
+
+    pub fn set_dragging_app_ws_idx(&mut self, ws_idx: usize) {
+        self.dragging_app_ws_idx = Some(ws_idx);
+        self.dragging_app_hover_idx = Some(ws_idx);
+    }
+
+    pub fn update_app_tile_drag(&mut self, pos: Point<f64, Logical>) -> Option<(usize, usize)> {
+        if let Some((ws_idx, start_pos)) = self.pending_app_drag {
+            let dx = pos.x - start_pos.x;
+            let dy = pos.y - start_pos.y;
+            if dx * dx + dy * dy < 36.0 {
+                return None;
+            }
+            self.pending_app_drag = None;
+            self.dragging_app_ws_idx = Some(ws_idx);
+            self.dragging_app_hover_idx = Some(ws_idx);
+        }
+        let drag_ws_idx = self.dragging_app_ws_idx?;
+        let px = pos.x.round() as i32;
+        let matching_extra = self
+            .extra_panels
+            .values()
+            .find(|ep| {
+                ep.visible && px >= ep.rect.loc.x && px < ep.rect.loc.x + ep.rect.size.w
+            })
+            .map(|ep| ep.app_tile_slots.as_slice());
+        let slots: &[(usize, Rectangle<i32, Logical>)] = if self.shelf_visible
+            && px >= self.panel_rect.loc.x
+            && px < self.panel_rect.loc.x + self.panel_rect.size.w
+        {
+            &self.app_tile_slots
+        } else if let Some(extra) = matching_extra {
+            extra
+        } else {
+            &self.app_tile_slots
+        };
+        if slots.is_empty() {
+            return None;
+        }
+        for &(slot_ws, rect) in slots {
+            if slot_ws == drag_ws_idx {
+                continue;
+            }
+            if px >= rect.loc.x && px < rect.loc.x + rect.size.w {
+                let center_x = rect.loc.x + rect.size.w / 2;
+                let can_swap = (slot_ws > drag_ws_idx && px > center_x)
+                    || (slot_ws < drag_ws_idx && px < center_x);
+                if can_swap {
+                    self.dragging_app_hover_idx = Some(slot_ws);
+                    return Some((drag_ws_idx, slot_ws));
+                }
+            }
+        }
+        if let Some(&(first_ws, first_rect)) = slots.first() {
+            if first_ws < drag_ws_idx && px < first_rect.loc.x {
+                self.dragging_app_hover_idx = Some(first_ws);
+                return Some((drag_ws_idx, first_ws));
+            }
+        }
+        if let Some(&(last_ws, last_rect)) = slots.last() {
+            if last_ws > drag_ws_idx && px >= last_rect.loc.x + last_rect.size.w {
+                self.dragging_app_hover_idx = Some(last_ws);
+                return Some((drag_ws_idx, last_ws));
+            }
+        }
+        None
+    }
+
+    pub fn finish_app_tile_press_or_drag(&mut self) -> Option<usize> {
+        if let Some((ws_idx, _)) = self.pending_app_drag.take() {
+            self.dragging_panel_key = None;
+            return Some(ws_idx);
+        }
+        self.dragging_app_ws_idx = None;
+        self.dragging_app_hover_idx = None;
+        self.dragging_panel_key = None;
+        None
+    }
+
+    pub fn clear_extra_panels(&mut self) {
+        self.extra_panels.clear();
+    }
+
+    pub fn hide_extra_panel_for_geo(&mut self, output_geo: Rectangle<i32, Logical>) {
+        let panel_key = format!("{}@{}", output_geo.loc.x, output_geo.loc.y);
+        if let Some(cache) = self.extra_panels.get_mut(&panel_key) {
+            cache.visible = false;
+            cache.hits.clear();
+            cache.app_tile_slots.clear();
+        }
+    }
+
+    pub fn clear_workspace_hover_state(&mut self) {
+        self.tile_hover_anim.retain(|k, _| !k.starts_with("ws_"));
+        for ep in self.extra_panels.values_mut() {
+            ep.tile_hover_anim.retain(|k, _| !k.starts_with("ws_"));
+        }
+        if self
+            .hovered_anim_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("ws_"))
+        {
+            self.hovered_anim_key = None;
+            self.hovered_hit_id = None;
+        }
+    }
+
+    /// Returns the workspace index `0..9` if `pos` is currently over a taskbar or Task View workspace pill.
+    pub fn workspace_pill_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
+        let p = pos.to_i32_round();
+        if self.shelf_visible {
+            for hit in &self.panel_hits {
+                if let UiAction::SwitchWorkspace(ws) | UiAction::CloseWorkspace(ws) = hit.action {
+                    if hit.rect.contains(p) {
+                        return Some(ws);
+                    }
+                }
+            }
+        }
+        for ep in self.extra_panels.values().filter(|ep| ep.visible) {
+            for hit in &ep.hits {
+                if let UiAction::SwitchWorkspace(ws) | UiAction::CloseWorkspace(ws) = hit.action {
+                    if hit.rect.contains(p) {
+                        return Some(ws);
+                    }
+                }
+            }
+        }
+        if self.active_popup == ActivePopup::TaskView {
+            for hit in &self.popup_hits {
+                if let UiAction::SwitchWorkspace(ws) | UiAction::CloseWorkspace(ws) = hit.action {
+                    if hit.rect.contains(p) {
+                        return Some(ws);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn toggle_quick_settings(&mut self) {
@@ -749,18 +1705,40 @@ impl ShellUi {
         !notifs.items.iter().any(|n| Self::toast_eligible(n, notifs, config, now))
     }
 
+    pub fn panel_hit_at_panel_geo(&self, pos: Point<f64, Logical>) -> Option<Rectangle<i32, Logical>> {
+        let p = pos.to_i32_round();
+        if self.shelf_visible && self.panel_rect.contains(p) {
+            return Some(self.panel_rect);
+        }
+        for ep in self.extra_panels.values().filter(|ep| ep.visible) {
+            if ep.rect.contains(p) {
+                return Some(ep.rect);
+            }
+        }
+        None
+    }
+
     pub fn captures_pointer(&self, pos: Point<f64, Logical>) -> bool {
-        if self.active_drag.is_some() {
+        if self.active_drag.is_some()
+            || self.dragging_taskbar_tile.is_some()
+            || self.pending_app_drag.is_some()
+            || self.dragging_app_ws_idx.is_some()
+        {
             return true;
         }
         let p = pos.to_i32_round();
-        if self.shelf_visible && self.panel_rect.contains(p) {
+        if (self.shelf_visible && self.panel_rect.contains(p))
+            || self.extra_panels.values().any(|ep| ep.visible && ep.rect.contains(p))
+        {
             return true;
         }
         if self.active_popup != ActivePopup::None && self.popup_rect.contains(p) {
             return true;
         }
         if self.toast_buffer.is_some() && self.toast_rect.contains(p) {
+            return true;
+        }
+        if self.multitask_buffer.is_some() && self.multitask_rect.contains(p) {
             return true;
         }
         false
@@ -795,15 +1773,51 @@ impl ShellUi {
 
     pub fn update_hover(&mut self, pos: Point<f64, Logical>) -> bool {
         let p = pos.to_i32_round();
-        let panel_iter = self.shelf_visible.then_some(self.panel_hits.iter()).into_iter().flatten();
-        let new_hover = self
+        let next_mt_hover = self.multitask_buffer.is_some() && self.multitask_rect.contains(p);
+        let mt_box_changed = next_mt_hover != self.multitask_card_hovered;
+        self.multitask_card_hovered = next_mt_hover;
+        let mut hit_panel_key: Option<String> = None;
+        let mut hit: Option<&HitRegion> = self
             .popup_hits
             .iter()
             .chain(self.toast_hits.iter())
-            .chain(panel_iter)
-            .find(|h| h.rect.contains(p))
-            .map(|h| h.id);
-        if new_hover != self.hovered_hit_id {
+            .chain(self.multitask_hits.iter())
+            .find(|h| h.rect.contains(p));
+        if hit.is_none() && self.shelf_visible {
+            if let Some(h) = self.panel_hits.iter().find(|h| h.rect.contains(p)) {
+                hit = Some(h);
+                hit_panel_key = Some(String::new());
+            }
+        }
+        if hit.is_none() {
+            for (k, ep) in self.extra_panels.iter().filter(|(_, ep)| ep.visible) {
+                if let Some(h) = ep.hits.iter().find(|h| h.rect.contains(p)) {
+                    hit = Some(h);
+                    hit_panel_key = Some(k.clone());
+                    break;
+                }
+            }
+        }
+        let new_hover = hit.map(|h| h.id);
+        let new_anim_key = hit
+            .and_then(|h| Self::action_anim_key(&h.action))
+            .map(str::to_string);
+        let new_app_hover = hit.and_then(|h| match h.action {
+            UiAction::FocusWindow(ws_idx) | UiAction::CloseWindow(ws_idx) => Some(ws_idx),
+            _ => None,
+        });
+        let key_changed = new_anim_key != self.hovered_anim_key;
+        let app_changed = new_app_hover != self.hovered_app_ws_idx;
+        let panel_changed = hit_panel_key != self.hovered_panel_key;
+        self.hovered_anim_key = new_anim_key;
+        self.hovered_app_ws_idx = new_app_hover;
+        self.hovered_panel_key = hit_panel_key;
+        if new_hover != self.hovered_hit_id
+            || key_changed
+            || app_changed
+            || panel_changed
+            || mt_box_changed
+        {
             self.hovered_hit_id = new_hover;
             true
         } else {
@@ -811,8 +1825,40 @@ impl ShellUi {
         }
     }
 
+    fn resolve_panel_hit_action(hit: &HitRegion, p: Point<i32, Logical>, right_click: bool) -> Option<UiAction> {
+        if right_click {
+            hit.right_action
+                .clone()
+                .or_else(|| {
+                    Some(UiAction::OpenContextMenu {
+                        target: ContextTarget::TaskbarPanel { tile_id: None },
+                        pos: (p.x, p.y),
+                    })
+                })
+                .map(|act| match act {
+                    UiAction::OpenContextMenu { target, pos } if pos == (0, 0) => {
+                        UiAction::OpenContextMenu {
+                            target,
+                            pos: (p.x, p.y),
+                        }
+                    }
+                    other => other,
+                })
+        } else {
+            Some(hit.action.clone())
+        }
+    }
+
     pub fn click_at(&self, pos: Point<f64, Logical>, right_click: bool) -> Option<UiAction> {
         let p = pos.to_i32_round();
+        if self.multitask_buffer.is_some() && self.multitask_rect.contains(p) {
+            if right_click {
+                return Some(UiAction::DismissMultitaskSuggestion);
+            }
+            if let Some(hit) = self.multitask_hits.iter().rev().find(|h| h.rect.contains(p)) {
+                return Some(hit.action.clone());
+            }
+        }
         if self.toast_buffer.is_some() && self.toast_rect.contains(p) {
             if let Some(hit) = self.toast_hits.iter().rev().find(|h| h.rect.contains(p)) {
                 return Some(hit.action.clone());
@@ -837,19 +1883,24 @@ impl ShellUi {
         }
         if self.shelf_visible {
             if let Some(hit) = self.panel_hits.iter().rev().find(|h| h.rect.contains(p)) {
-                return if right_click {
-                    hit.right_action.clone().map(|act| match act {
-                        UiAction::OpenContextMenu { target, pos } if pos == (0, 0) => {
-                            UiAction::OpenContextMenu {
-                                target,
-                                pos: (p.x, p.y),
-                            }
-                        }
-                        other => other,
-                    })
-                } else {
-                    Some(hit.action.clone())
-                };
+                return Self::resolve_panel_hit_action(hit, p, right_click);
+            }
+            if right_click && self.panel_rect.contains(p) {
+                return Some(UiAction::OpenContextMenu {
+                    target: ContextTarget::TaskbarPanel { tile_id: None },
+                    pos: (p.x, p.y),
+                });
+            }
+        }
+        for ep in self.extra_panels.values().filter(|ep| ep.visible) {
+            if let Some(hit) = ep.hits.iter().rev().find(|h| h.rect.contains(p)) {
+                return Self::resolve_panel_hit_action(hit, p, right_click);
+            }
+            if right_click && ep.rect.contains(p) {
+                return Some(UiAction::OpenContextMenu {
+                    target: ContextTarget::TaskbarPanel { tile_id: None },
+                    pos: (p.x, p.y),
+                });
             }
         }
         if self.active_popup != ActivePopup::None && !self.popup_rect.contains(p) {
@@ -881,6 +1932,19 @@ impl ShellUi {
                 }
             }
         }
+        for ep in self.extra_panels.values().filter(|ep| ep.visible) {
+            for hit in ep.hits.iter().rev() {
+                if hit.rect.contains(p) {
+                    if let Some((ref up_act, ref down_act)) = hit.scroll_action {
+                        return Some(if delta_y < 0.0 {
+                            up_act.clone()
+                        } else {
+                            down_act.clone()
+                        });
+                    }
+                }
+            }
+        }
         if self.active_popup == ActivePopup::StartMenu && self.popup_rect.contains(p) {
             let visible_rows = 8usize;
             let max_scroll = total_filtered.saturating_sub(visible_rows);
@@ -896,6 +1960,22 @@ impl ShellUi {
                 self.notif_scroll = self.notif_scroll.saturating_add(1).min(32);
             } else if delta_y < 0.0 {
                 self.notif_scroll = self.notif_scroll.saturating_sub(1);
+            }
+            return Some(UiAction::RefreshSystem);
+        }
+        if self.active_popup == ActivePopup::NetworkBt && self.popup_rect.contains(p) {
+            if delta_y > 0.0 {
+                self.wifi_scroll = self.wifi_scroll.saturating_add(1).min(32);
+            } else if delta_y < 0.0 {
+                self.wifi_scroll = self.wifi_scroll.saturating_sub(1);
+            }
+            return Some(UiAction::RefreshSystem);
+        }
+        if self.active_popup == ActivePopup::Bluetooth && self.popup_rect.contains(p) {
+            if delta_y > 0.0 {
+                self.bt_scroll = self.bt_scroll.saturating_add(1).min(32);
+            } else if delta_y < 0.0 {
+                self.bt_scroll = self.bt_scroll.saturating_sub(1);
             }
             return Some(UiAction::RefreshSystem);
         }
@@ -970,6 +2050,7 @@ impl ShellUi {
         true
     }
 
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub fn render_elements(
         &mut self,
@@ -978,6 +2059,181 @@ impl ShellUi {
         panel_output_geo: Rectangle<i32, Logical>,
         popup_output_geo: Rectangle<i32, Logical>,
         is_primary_ui: bool,
+        scale: f64,
+        dt_secs: f32,
+        config: &Config,
+        active_ws: usize,
+        ws_counts: &[usize; 9],
+        tasks: &[TaskWindowInfo],
+        global_windows: &[GlobalWindowInfo],
+        apps: &[DesktopApp],
+        sys: &SystemSnapshot,
+        notifs: &NotificationSnapshot,
+        updates: &UpdateStatus,
+        show_shelf: bool,
+        allow_toasts: bool,
+    ) -> Vec<MemoryRenderBufferRenderElement<GlesRenderer>> {
+        self.render_elements_with_role(
+            renderer,
+            current_output_geo,
+            panel_output_geo,
+            popup_output_geo,
+            is_primary_ui,
+            PanelSpanRole::Full,
+            None,
+            scale,
+            dt_secs,
+            config,
+            active_ws,
+            ws_counts,
+            tasks,
+            global_windows,
+            apps,
+            sys,
+            notifs,
+            updates,
+            show_shelf,
+            allow_toasts,
+        )
+    }
+
+    fn swap_extra_panel_fields(&mut self, cache: &mut PanelSurfaceCache) {
+        std::mem::swap(&mut self.panel_pixels, &mut cache.pixels);
+        std::mem::swap(&mut self.panel_buffer, &mut cache.buffer);
+        std::mem::swap(&mut self.panel_buf_size, &mut cache.buf_size);
+        std::mem::swap(&mut self.panel_rect, &mut cache.rect);
+        std::mem::swap(&mut self.panel_hits, &mut cache.hits);
+        std::mem::swap(&mut self.taskbar_tile_slots, &mut cache.tile_slots);
+        std::mem::swap(&mut self.app_tile_slots, &mut cache.app_tile_slots);
+        std::mem::swap(&mut self.panel_signature, &mut cache.signature);
+        std::mem::swap(&mut self.panel_width_cur, &mut cache.panel_width_cur);
+        std::mem::swap(&mut self.panel_width_target, &mut cache.panel_width_target);
+        std::mem::swap(&mut self.visual_panel_pos, &mut cache.visual_panel_pos);
+        std::mem::swap(&mut self.shelf_pos_target, &mut cache.shelf_pos_target);
+        std::mem::swap(&mut self.shelf_pos_anim, &mut cache.shelf_pos_anim);
+        std::mem::swap(&mut self.shelf_fs_anim, &mut cache.shelf_fs_anim);
+        std::mem::swap(&mut self.shelf_fs_target, &mut cache.shelf_fs_target);
+        std::mem::swap(&mut self.tile_hover_anim, &mut cache.tile_hover_anim);
+        std::mem::swap(&mut self.app_tile_anim, &mut cache.app_tile_anim);
+        std::mem::swap(&mut self.app_focus_mask, &mut cache.app_focus_mask);
+        std::mem::swap(&mut self.anchor_start, &mut cache.anchors.start);
+        std::mem::swap(&mut self.anchor_taskview, &mut cache.anchors.taskview);
+        std::mem::swap(&mut self.anchor_media, &mut cache.anchors.media);
+        std::mem::swap(&mut self.anchor_vol, &mut cache.anchors.vol);
+        std::mem::swap(&mut self.anchor_bri, &mut cache.anchors.bri);
+        std::mem::swap(&mut self.anchor_net, &mut cache.anchors.net);
+        std::mem::swap(&mut self.anchor_bt, &mut cache.anchors.bt);
+        std::mem::swap(&mut self.anchor_control, &mut cache.anchors.control);
+        std::mem::swap(&mut self.anchor_active, &mut cache.anchors.active);
+        std::mem::swap(&mut self.anchor_notif, &mut cache.anchors.notif);
+        std::mem::swap(&mut self.anchor_clock, &mut cache.anchors.clock);
+        std::mem::swap(&mut self.anchor_power, &mut cache.anchors.power);
+    }
+
+    fn ease_out_cubic(t: f32) -> f32 {
+        let u = 1.0 - t.clamp(0.0, 1.0);
+        1.0 - u * u * u
+    }
+
+    pub fn step_fullscreen_scrim(
+        &mut self,
+        output_name: &str,
+        has_fullscreen: bool,
+        dt_secs: f32,
+        config: &Config,
+    ) -> f32 {
+        let key = output_name.to_string();
+        let target = if has_fullscreen { 1.0f32 } else { 0.0f32 };
+        self.fs_scrim_target.insert(key.clone(), has_fullscreen);
+        let speed_factor = (0.28 / config.animation_speed.clamp(0.10, 0.65)).clamp(0.45, 2.2);
+        let entry = self.fs_scrim_anim.entry(key).or_insert(target);
+        if !config.animations_enabled {
+            *entry = target;
+        } else if *entry < target {
+            *entry = (*entry + (dt_secs / 0.22) * speed_factor).min(1.0);
+        } else if *entry > target {
+            *entry = (*entry - (dt_secs / 0.18) * speed_factor).max(0.0);
+        }
+        Self::ease_out_cubic(*entry)
+    }
+
+    pub fn fullscreen_scrim_alpha(&self, output_name: &str) -> f32 {
+        self.fs_scrim_anim
+            .get(output_name)
+            .copied()
+            .map(Self::ease_out_cubic)
+            .unwrap_or(0.0)
+    }
+
+    fn step_current_shelf_transitions(
+        &mut self,
+        show_shelf: bool,
+        dt_secs: f32,
+        config: &Config,
+    ) -> (PanelPosition, i32, f32) {
+        let speed_factor = (0.28 / config.animation_speed.clamp(0.10, 0.65)).clamp(0.45, 2.2);
+        let target_pos = config.panel_position;
+        self.shelf_pos_target = Some(target_pos);
+        if !config.animations_enabled || self.visual_panel_pos.is_none() || self.shelf_pos_anim.is_none() {
+            self.visual_panel_pos = Some(target_pos);
+            self.shelf_pos_anim = Some(1.0);
+        } else {
+            let cur_pos = self.visual_panel_pos.unwrap();
+            let anim = self.shelf_pos_anim.as_mut().unwrap();
+            if cur_pos != target_pos {
+                *anim = (*anim - (dt_secs / 0.14) * speed_factor).max(0.0);
+                if *anim <= 0.001 {
+                    self.visual_panel_pos = Some(target_pos);
+                    *anim = 0.0;
+                }
+            } else if *anim < 1.0 {
+                *anim = (*anim + (dt_secs / 0.17) * speed_factor).min(1.0);
+            }
+        }
+
+        self.shelf_fs_target = show_shelf;
+        let fs_target = if show_shelf { 1.0f32 } else { 0.0f32 };
+        if !config.animations_enabled || self.shelf_fs_anim.is_none() {
+            self.shelf_fs_anim = Some(fs_target);
+        } else if let Some(cur) = self.shelf_fs_anim.as_mut() {
+            if *cur < fs_target {
+                *cur = (*cur + (dt_secs / 0.18) * speed_factor).min(1.0);
+            } else if *cur > fs_target {
+                *cur = (*cur - (dt_secs / 0.16) * speed_factor).max(0.0);
+            }
+        }
+
+        let pos_t = self.shelf_pos_anim.unwrap_or(1.0);
+        let fs_t = self.shelf_fs_anim.unwrap_or(fs_target);
+        let vis_t = Self::ease_out_cubic(pos_t.min(fs_t));
+        let render_pos = self.visual_panel_pos.unwrap_or(target_pos);
+        let ph = config.panel_height.clamp(34, 56);
+        let v_margin = if config.shelf_style == ShelfStyle::Floating
+            && !(config.dynamic_classic_on_expand && self.dynamic_classic_active)
+        {
+            8
+        } else {
+            0
+        };
+        let travel = (ph + v_margin + 14) as f32;
+        let slide = ((1.0 - vis_t) * travel).round() as i32;
+        let y_offset = match render_pos {
+            PanelPosition::Top => -slide,
+            PanelPosition::Bottom => slide,
+        };
+        (render_pos, y_offset, vis_t)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_elements_with_role(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        current_output_geo: Rectangle<i32, Logical>,
+        panel_output_geo: Rectangle<i32, Logical>,
+        popup_output_geo: Rectangle<i32, Logical>,
+        is_primary_ui: bool,
+        panel_role: PanelSpanRole,
+        panel_output_filter: Option<&str>,
         scale: f64,
         dt_secs: f32,
         config: &Config,
@@ -1008,6 +2264,16 @@ impl ShellUi {
                 self.popup_anim = 1.0;
             }
         }
+        let compute_focus_mask = |list: &[TaskWindowInfo]| -> Vec<(usize, bool)> {
+            let all_zero = list.len() > 1 && list.iter().all(|x| x.ws_index == 0);
+            list.iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    let target_idx = if all_zero { idx } else { t.ws_index };
+                    (target_idx, t.focused)
+                })
+                .collect()
+        };
 
         let now_sec = unix_secs_now();
         if now_sec != self.cached_clock_sec {
@@ -1030,15 +2296,36 @@ impl ShellUi {
         let date_str = self.cached_clock.1.clone();
         let clock_full_str = self.cached_clock.2.clone();
 
-        if is_primary_ui {
+        let panel_tasks_buf: Vec<TaskWindowInfo>;
+        let panel_tasks: &[TaskWindowInfo] = if let Some(out_name) = panel_output_filter {
+            panel_tasks_buf = tasks
+                .iter()
+                .filter(|t| t.output_name.is_empty() || t.output_name == out_name)
+                .cloned()
+                .collect();
+            &panel_tasks_buf
+        } else {
+            tasks
+        };
+
+        let (panel_offset_y, panel_alpha) = if is_primary_ui {
             self.shelf_visible = show_shelf;
+            self.app_focus_mask = compute_focus_mask(panel_tasks);
+            let active_on_this_panel = self.active_popup != ActivePopup::None
+                && panel_output_geo.loc == current_output_geo.loc;
+            self.step_panel_tile_animations_for_key("", active_on_this_panel, dt_secs, config);
+            let (_, offset_y, vis_alpha) =
+                self.step_current_shelf_transitions(show_shelf, dt_secs, config);
             if show_shelf {
-                self.ensure_panel(
-                    panel_output_geo,
+                self.ensure_panel_inner(
+                    current_output_geo,
+                    "",
+                    panel_role,
+                    1,
                     config,
                     active_ws,
                     ws_counts,
-                    tasks,
+                    panel_tasks,
                     global_windows.len(),
                     sys,
                     notifs,
@@ -1047,13 +2334,56 @@ impl ShellUi {
                     &date_str,
                 );
             } else {
-                self.panel_rect = Rectangle::default();
                 self.panel_hits.clear();
             }
 
             self.ensure_toast(panel_output_geo, config, notifs, updates, allow_toasts);
             self.ensure_saver_overlay(panel_output_geo, config, allow_toasts);
-        }
+            (offset_y, vis_alpha)
+        } else {
+            let panel_key = format!("{}@{}", current_output_geo.loc.x, current_output_geo.loc.y);
+            let mut cache = self.extra_panels.remove(&panel_key).unwrap_or_default();
+            let hit_base = 20000usize
+                + ((current_output_geo.loc.x.unsigned_abs() as usize / 200) + 1) * 1000
+                + (current_output_geo.loc.y.unsigned_abs() as usize / 200) * 100;
+            self.swap_extra_panel_fields(&mut cache);
+            self.app_focus_mask = compute_focus_mask(panel_tasks);
+            let active_on_this_panel = self.active_popup != ActivePopup::None
+                && panel_output_geo.loc == current_output_geo.loc;
+            self.step_panel_tile_animations_for_key(
+                &panel_key,
+                active_on_this_panel,
+                dt_secs,
+                config,
+            );
+            let (_, offset_y, vis_alpha) =
+                self.step_current_shelf_transitions(show_shelf, dt_secs, config);
+            if show_shelf {
+                self.ensure_panel_inner(
+                    current_output_geo,
+                    &panel_key,
+                    panel_role,
+                    hit_base,
+                    config,
+                    active_ws,
+                    ws_counts,
+                    panel_tasks,
+                    global_windows.len(),
+                    sys,
+                    notifs,
+                    updates,
+                    &clock_str,
+                    &date_str,
+                );
+                cache.visible = true;
+            } else {
+                self.panel_hits.clear();
+                cache.visible = false;
+            }
+            self.swap_extra_panel_fields(&mut cache);
+            self.extra_panels.insert(panel_key, cache);
+            (offset_y, vis_alpha)
+        };
 
         self.ensure_popup(
             panel_output_geo,
@@ -1068,6 +2398,7 @@ impl ShellUi {
             updates,
             &clock_full_str,
         );
+        self.ensure_multitask_bar(current_output_geo, config);
 
         let mut push_rel_elem = |out: &mut Vec<MemoryRenderBufferRenderElement<GlesRenderer>>,
                              buf: &MemoryRenderBuffer,
@@ -1111,6 +2442,19 @@ impl ShellUi {
             }
         }
 
+        if self.active_popup == ActivePopup::None && current_output_geo.overlaps(self.multitask_rect)
+        {
+            if let Some(ref buf) = self.multitask_buffer {
+                push_rel_elem(
+                    &mut out,
+                    buf,
+                    self.multitask_rect.loc.x,
+                    self.multitask_rect.loc.y,
+                    None,
+                );
+            }
+        }
+
         if is_primary_ui && allow_toasts {
             if let Some(ref buf) = self.toast_buffer {
                 push_rel_elem(&mut out, buf, self.toast_rect.loc.x, self.toast_rect.loc.y, None);
@@ -1128,15 +2472,37 @@ impl ShellUi {
             }
         }
 
-        if is_primary_ui && show_shelf {
-            if let Some(ref buf) = self.panel_buffer {
-                push_rel_elem(&mut out, buf, self.panel_rect.loc.x, self.panel_rect.loc.y, None);
+        if panel_alpha > 0.005 {
+            if is_primary_ui {
+                if let Some(ref buf) = self.panel_buffer {
+                    push_rel_elem(
+                        &mut out,
+                        buf,
+                        self.panel_rect.loc.x,
+                        self.panel_rect.loc.y + panel_offset_y,
+                        Some(panel_alpha),
+                    );
+                }
+            } else {
+                let panel_key = format!("{}@{}", current_output_geo.loc.x, current_output_geo.loc.y);
+                if let Some(cache) = self.extra_panels.get(&panel_key) {
+                    if let Some(ref buf) = cache.buffer {
+                        push_rel_elem(
+                            &mut out,
+                            buf,
+                            cache.rect.loc.x,
+                            cache.rect.loc.y + panel_offset_y,
+                            Some(panel_alpha),
+                        );
+                    }
+                }
             }
         }
 
         out
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn ensure_panel(
         &mut self,
@@ -1152,53 +2518,542 @@ impl ShellUi {
         clock_str: &str,
         date_str: &str,
     ) {
-        let ph = config.panel_height.clamp(34, 56);
-        let floating = config.shelf_style == ShelfStyle::Floating;
-        let h_margin = if floating { 14 } else { 0 };
-        let v_margin = if floating { 8 } else { 0 };
-        let pw = (output_geo.size.w - h_margin * 2).max(400);
-        let py = output_geo.loc.y
-            + match config.panel_position {
-                PanelPosition::Top => v_margin,
-                PanelPosition::Bottom => (output_geo.size.h - ph - v_margin).max(0),
-            };
-        let px = output_geo.loc.x + h_margin;
-        self.panel_rect = Rectangle::new((px, py).into(), (pw, ph).into());
-
-        let sig = format!(
-            "{}x{}@{},{}:{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}",
-            pw,
-            ph,
-            px,
-            py,
-            config.shelf_style,
-            config.panel_opacity,
-            config.corner_radius,
-            config.accent_theme,
+        self.ensure_panel_inner(
+            output_geo,
+            "",
+            PanelSpanRole::Full,
+            1,
+            config,
             active_ws,
             ws_counts,
             tasks,
             total_windows,
-            format!("{:?}", self.active_popup),
+            sys,
+            notifs,
+            updates,
             clock_str,
             date_str,
-            config.layout_mode.short_label(),
-            sys.version,
-            self.hovered_hit_id.unwrap_or(usize::MAX),
-            notifs.version,
-            config.notifications_dnd,
-            config.hide_silent_notifications_in_status_bar,
-            updates.local_update_ready,
-            updates.github_latest_tag,
-            config.taskbar_quick_tiles.join(","),
-            config.hidden_quick_tiles.join(","),
-            config.minimal_view_enabled,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fit_compact_tile_widths(
+        raw_widths: &[i32],
+        min_w: i32,
+        avail_w: i32,
+        gap: i32,
+        protected_idx: Option<usize>,
+    ) -> Vec<i32> {
+        if raw_widths.is_empty() {
+            return Vec::new();
+        }
+        let n = raw_widths.len() as i32;
+        let gaps = (raw_widths.len().saturating_sub(1) as i32) * gap;
+        let body_budget = (avail_w - gaps).max(n * 18);
+        let floor_w = ((avail_w - gaps) / n.max(1)).clamp(18, min_w.max(18));
+        let mut widths: Vec<i32> = raw_widths.iter().map(|&w| w.max(floor_w)).collect();
+        let total: i32 = widths.iter().sum();
+        if total <= body_budget {
+            return widths;
+        }
+        let mut rem_excess = total - body_budget;
+        let non_prot_pool: i32 = widths
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != protected_idx)
+            .map(|(_, &w)| (w - floor_w).max(0))
+            .sum();
+        if non_prot_pool > 0 {
+            let take = rem_excess.min(non_prot_pool);
+            let mut took = 0i32;
+            for (i, w) in widths.iter_mut().enumerate() {
+                if Some(i) == protected_idx {
+                    continue;
+                }
+                let extra = (*w - floor_w).max(0);
+                if extra > 0 {
+                    let s = ((extra as i64 * take as i64) / non_prot_pool as i64) as i32;
+                    let s = s.min(extra);
+                    *w -= s;
+                    took += s;
+                }
+            }
+            let mut left = take - took;
+            while left > 0 {
+                let mut best: Option<usize> = None;
+                let mut best_extra = 0;
+                for (i, &w) in widths.iter().enumerate() {
+                    if Some(i) == protected_idx {
+                        continue;
+                    }
+                    let extra = (w - floor_w).max(0);
+                    if extra > best_extra {
+                        best_extra = extra;
+                        best = Some(i);
+                    }
+                }
+                let Some(idx) = best else {
+                    break;
+                };
+                widths[idx] -= 1;
+                left -= 1;
+            }
+            rem_excess -= take;
+        }
+        if rem_excess > 0 {
+            if let Some(p) = protected_idx {
+                if let Some(w) = widths.get_mut(p) {
+                    let extra = (*w - floor_w).max(0);
+                    let s = extra.min(rem_excess);
+                    *w -= s;
+                }
+            }
+        }
+        widths
+    }
+
+    fn measure_panel_desired_width(
+        &mut self,
+        output_geo: Rectangle<i32, Logical>,
+        panel_role: PanelSpanRole,
+        config: &Config,
+        active_ws: usize,
+        ws_counts: &[usize; 9],
+        tasks: &[TaskWindowInfo],
+        total_windows: usize,
+        sys: &SystemSnapshot,
+        notifs: &NotificationSnapshot,
+        updates: &UpdateStatus,
+        clock_str: &str,
+        date_str: &str,
+    ) -> (i32, i32) {
+        let draw_left = matches!(
+            panel_role,
+            PanelSpanRole::Full | PanelSpanRole::SpanLeft | PanelSpanRole::AppsOnlyLeft
+        );
+        let draw_right = matches!(panel_role, PanelSpanRole::Full | PanelSpanRole::SpanRight);
+        let max_pw = (output_geo.size.w - 28).max(200);
+
+        let mut left_w = 10;
+        if draw_left {
+            // Apps pill (88 + 6) + View pill (54 + 8)
+            left_w += 88 + 6 + 54 + 8;
+            let highest_occupied = (0..9)
+                .rev()
+                .find(|&ws| ws_counts[ws] > 0 || ws == active_ws)
+                .unwrap_or(0);
+            let initial_ws = config.effective_initial_visible_workspaces();
+            let shown_ws = self
+                .visible_workspace_count
+                .max(initial_ws)
+                .max(highest_occupied + 1)
+                .clamp(1, 9);
+            let ws_w = 22;
+            left_w += (shown_ws as i32) * (ws_w + 3);
+            if shown_ws > initial_ws {
+                left_w += 18;
+            }
+            if shown_ws < 9 {
+                left_w += ws_w + 3;
+            }
+            left_w += 10;
+        }
+
+        let mut right_w = 10;
+        if draw_right {
+            right_w += Self::compact_animated_tile_width(
+                &mut self.painter,
+                &self.tile_hover_anim,
+                "power",
+                "\u{23FB}\u{FE0E}",
+                "",
+            )
+            .1
+                + 6;
+            let clock_label = format!("{clock_str}  {date_str}");
+            let clock_w = (self.painter.measure_text(&clock_label, 12.5) + 20).max(118);
+            right_w += clock_w + 6;
+            if self.taskbar_edit_mode {
+                let lock_w = (self.painter.measure_text("🔓 Edycja (Zablokuj)", 11.0) + 18)
+                    .clamp(112, 148);
+                right_w += lock_w + 6;
+            }
+            for tile_id in config.effective_taskbar_tiles().iter().rev() {
+                match tile_id.as_str() {
+                    "notif" => {
+                        let has_update =
+                            updates.local_update_ready || updates.github_latest_tag.is_some();
+                        let notif_icon = if config.notifications_dnd {
+                            "\u{1F515}\u{FE0E}"
+                        } else {
+                            "\u{1F514}\u{FE0E}"
+                        };
+                        let notif_detail = if has_update && notifs.status_bar_unread_count > 0 {
+                            format!("Upd {}", notifs.status_bar_unread_count)
+                        } else if has_update {
+                            "Upd Ready".to_string()
+                        } else if config.notifications_dnd {
+                            "DND On".to_string()
+                        } else if notifs.cooldown_active && notifs.cooldown_received_count > 0 {
+                            format!("Cool +{}", notifs.cooldown_received_count)
+                        } else if notifs.cooldown_active {
+                            format!("Cool {}s", notifs.cooldown_remaining_secs)
+                        } else if notifs.status_bar_unread_count > 0 {
+                            format!("{} Unread", notifs.status_bar_unread_count)
+                        } else if !notifs.items.is_empty()
+                            && !config.hide_silent_notifications_in_status_bar
+                        {
+                            format!("{} Notif", notifs.items.len())
+                        } else {
+                            "Notif".to_string()
+                        };
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "notif",
+                            notif_icon,
+                            &notif_detail,
+                        )
+                        .1
+                            + 6;
+                    }
+                    "bg_processes" => {
+                        let active_detail = if total_windows > 0 {
+                            format!("{} Win · {} Bg", total_windows, sys.bg_apps.len())
+                        } else {
+                            format!("{} Active", sys.bg_apps.len())
+                        };
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "bg_processes",
+                            "\u{1F4BB}\u{FE0E}",
+                            &active_detail,
+                        )
+                        .1
+                            + 6;
+                    }
+                    "control" => {
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "control",
+                            "\u{2699}\u{FE0E}",
+                            "Settings",
+                        )
+                        .1
+                            + 6;
+                    }
+                    "bluetooth" => {
+                        let bt_connected =
+                            sys.bluetooth_on && !sys.bluetooth_connected_device.is_empty();
+                        let bt_icon = if bt_connected || sys.bluetooth_on {
+                            "\u{1F3A7}\u{FE0E}"
+                        } else {
+                            "\u{1F517}\u{FE0E}"
+                        };
+                        let bt_detail = if bt_connected {
+                            sys.bluetooth_connected_device.chars().take(18).collect()
+                        } else if sys.bluetooth_on {
+                            "BT On".to_string()
+                        } else {
+                            "BT Off".to_string()
+                        };
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "bluetooth",
+                            bt_icon,
+                            &bt_detail,
+                        )
+                        .1
+                            + 6;
+                    }
+                    "wifi" => {
+                        let net_connected = sys.wifi_enabled
+                            && !sys.network_label.eq_ignore_ascii_case("Offline")
+                            && !sys.network_label.eq_ignore_ascii_case("Net Off");
+                        let net_icon = if net_connected {
+                            "\u{1F4F6}\u{FE0E}"
+                        } else if sys.wifi_enabled {
+                            "\u{1F4E1}\u{FE0E}"
+                        } else {
+                            "\u{1F6AB}\u{FE0E}"
+                        };
+                        let net_detail = if net_connected {
+                            sys.network_label.chars().take(18).collect()
+                        } else if sys.wifi_enabled {
+                            "Wi-Fi".to_string()
+                        } else {
+                            "Offline".to_string()
+                        };
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "wifi",
+                            net_icon,
+                            &net_detail,
+                        )
+                        .1
+                            + 6;
+                    }
+                    "bright" => {
+                        let bri_detail = format!("{}%", sys.brightness_pct);
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "bright",
+                            "\u{2600}\u{FE0E}",
+                            &bri_detail,
+                        )
+                        .1
+                            + 6;
+                    }
+                    "vol" => {
+                        let (vol_pct, vol_muted) = sys.default_output_vol();
+                        let vol_icon = if vol_muted {
+                            "\u{1F507}\u{FE0E}"
+                        } else if vol_pct < 35 {
+                            "\u{1F509}\u{FE0E}"
+                        } else {
+                            "\u{1F50A}\u{FE0E}"
+                        };
+                        let vol_detail = if vol_muted {
+                            format!("Mute {}%", vol_pct)
+                        } else {
+                            format!("{}%", vol_pct)
+                        };
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "vol",
+                            vol_icon,
+                            &vol_detail,
+                        )
+                        .1
+                            + 6;
+                    }
+                    "media" => {
+                        let media_active = self.active_popup == ActivePopup::MediaPlayer;
+                        let player =
+                            sys.playing_media_player().or_else(|| sys.current_media_player());
+                        let show_media = match player {
+                            Some(p) => {
+                                (p.is_playing() && !is_media_player_window_visible(p, tasks))
+                                    || self.taskbar_edit_mode
+                                    || media_active
+                            }
+                            None => self.taskbar_edit_mode || media_active,
+                        };
+                        if show_media {
+                            let media_icon = if let Some(p) = player {
+                                if p.is_playing() {
+                                    "\u{25B6}\u{FE0E}"
+                                } else {
+                                    "\u{23F8}\u{FE0E}"
+                                }
+                            } else {
+                                "\u{1F3B5}\u{FE0E}"
+                            };
+                            let media_detail: String = if let Some(p) = player {
+                                let track_raw = if !p.title.trim().is_empty() {
+                                    p.title.trim()
+                                } else {
+                                    p.identity.trim()
+                                };
+                                track_raw.chars().take(18).collect()
+                            } else {
+                                "Media".to_string()
+                            };
+                            right_w += Self::compact_animated_tile_width(
+                                &mut self.painter,
+                                &self.tile_hover_anim,
+                                "media",
+                                media_icon,
+                                &media_detail,
+                            )
+                            .1
+                                + 6;
+                        }
+                    }
+                    "float" => {
+                        let mode_label = config.layout_mode.short_label();
+                        right_w += Self::compact_animated_tile_width(
+                            &mut self.painter,
+                            &self.tile_hover_anim,
+                            "float",
+                            "\u{229E}\u{FE0E}",
+                            mode_label,
+                        )
+                        .1
+                            + 6;
+                    }
+                    _ => {}
+                }
+            }
+            right_w += 4;
+            if config.taskbar_app_alignment == TaskbarAppAlignment::Right && !tasks.is_empty() {
+                right_w += 10;
+            }
+        }
+
+        let apps_w = if tasks.is_empty() {
+            0
+        } else if config.taskbar_app_tile_style == TaskbarAppTileStyle::CompactSmart {
+            let compact_base_w = 38i32;
+            let smart_expanded_w = 156i32;
+            let focused_n = tasks.iter().filter(|t| t.focused).count() as i32;
+            let unfocused_n = (tasks.len() as i32) - focused_n;
+            let hover_headroom = if unfocused_n > 0 {
+                smart_expanded_w - compact_base_w
+            } else {
+                0
+            };
+            let sum = focused_n * smart_expanded_w + unfocused_n * compact_base_w + hover_headroom;
+            sum + (tasks.len().saturating_sub(1) as i32) * 8 + 12
+        } else {
+            let per_app_w = (tasks.len() as i32) * 164 + (tasks.len().saturating_sub(1) as i32) * 8;
+            per_app_w + 12
+        };
+
+        let middle_gap = if draw_left && draw_right { 52 } else { 14 };
+        let min_fit_pw = (left_w + middle_gap + right_w).clamp(220.min(max_pw), max_pw);
+        let target_pw = if config.taskbar_app_alignment == TaskbarAppAlignment::Center
+            && !tasks.is_empty()
+        {
+            let sym_side = (left_w + 18).max(right_w + 18);
+            (sym_side * 2 + apps_w).clamp(min_fit_pw, max_pw)
+        } else {
+            (left_w + middle_gap + apps_w + right_w).clamp(min_fit_pw, max_pw)
+        };
+        (target_pw, min_fit_pw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_panel_inner(
+        &mut self,
+        output_geo: Rectangle<i32, Logical>,
+        panel_key: &str,
+        panel_role: PanelSpanRole,
+        hit_base: usize,
+        config: &Config,
+        active_ws: usize,
+        ws_counts: &[usize; 9],
+        tasks: &[TaskWindowInfo],
+        total_windows: usize,
+        sys: &SystemSnapshot,
+        notifs: &NotificationSnapshot,
+        updates: &UpdateStatus,
+        clock_str: &str,
+        date_str: &str,
+    ) {
+        let ph = config.panel_height.clamp(34, 56);
+        let dynamic_classic = config.dynamic_classic_on_expand && self.dynamic_classic_active;
+        let floating = config.shelf_style == ShelfStyle::Floating && !dynamic_classic;
+        let draw_left = matches!(
+            panel_role,
+            PanelSpanRole::Full | PanelSpanRole::SpanLeft | PanelSpanRole::AppsOnlyLeft
+        );
+        let draw_right = matches!(panel_role, PanelSpanRole::Full | PanelSpanRole::SpanRight);
+        let spanned = matches!(
+            panel_role,
+            PanelSpanRole::SpanLeft | PanelSpanRole::SpanMiddle | PanelSpanRole::SpanRight
+        );
+        let left_margin = if floating && !spanned { 14 } else { 0 };
+        let right_margin = if floating && !spanned { 14 } else { 0 };
+        let v_margin = if floating { 8 } else { 0 };
+        let full_pw = (output_geo.size.w - left_margin - right_margin).max(200);
+        let pw = if floating && !spanned && config.taskbar_dynamic_width {
+            let (target_pw, min_fit_pw) = self.measure_panel_desired_width(
+                output_geo,
+                panel_role,
+                config,
+                active_ws,
+                ws_counts,
+                tasks,
+                total_windows,
+                sys,
+                notifs,
+                updates,
+                clock_str,
+                date_str,
+            );
+            self.panel_width_target = target_pw as f32;
+            if self.panel_width_cur <= 1.0 || !config.animations_enabled {
+                self.panel_width_cur = target_pw as f32;
+            } else if self.panel_width_cur < min_fit_pw as f32 {
+                self.panel_width_cur = min_fit_pw as f32;
+            }
+            (self.panel_width_cur.round() as i32).clamp(min_fit_pw, full_pw)
+        } else {
+            self.panel_width_target = full_pw as f32;
+            self.panel_width_cur = full_pw as f32;
+            full_pw
+        };
+        let render_pos = self.visual_panel_pos.unwrap_or(config.panel_position);
+        let py = output_geo.loc.y
+            + match render_pos {
+                PanelPosition::Top => v_margin,
+                PanelPosition::Bottom => (output_geo.size.h - ph - v_margin).max(0),
+            };
+        let px = if floating && !spanned && config.taskbar_dynamic_width {
+            output_geo.loc.x + ((output_geo.size.w - pw) / 2).max(14)
+        } else {
+            output_geo.loc.x + left_margin
+        };
+        self.panel_rect = Rectangle::new((px, py).into(), (pw, ph).into());
+
+        let this_panel_hovered = self.hovered_panel_key.as_deref() == Some(panel_key);
+        let panel_hovered_anim_key = if this_panel_hovered {
+            self.hovered_anim_key.as_deref()
+        } else {
+            None
+        };
+        let panel_hovered_app_ws_idx = if this_panel_hovered {
+            self.hovered_app_ws_idx
+        } else {
+            None
+        };
+        let panel_dragging_app_ws_idx = if self.dragging_panel_key.as_deref() == Some(panel_key) {
+            self.dragging_app_ws_idx
+        } else {
+            None
+        };
+
+        let anim_sig: String = self
+            .tile_hover_anim
+            .iter()
+            .filter(|(_, v)| **v > 0.001)
+            .map(|(k, v)| format!("{k}:{}", (*v * 64.0).round() as i32))
+            .chain(
+                self.app_tile_anim
+                    .iter()
+                    .filter(|(_, v)| **v > 0.001)
+                    .map(|(k, v)| format!("a{k}:{}", (*v * 118.0).round() as i32)),
+            )
+            .collect::<Vec<_>>()
+            .join(",");
+        let panel_hovered_hit = if this_panel_hovered {
+            self.hovered_hit_id.unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let dim_q = ((self.panel_idle_dim_alpha.clamp(0.0, 0.72) * 20.0).round() as u8).min(14);
+        let sig = [
+            format!("{pw}x{ph}@{px},{py}:{:?}:{:?}:{hit_base}:{:?}:{dynamic_classic}:{}:{}:{:?}:{dim_q}", render_pos, panel_role, config.shelf_style, config.panel_opacity, config.corner_radius, config.accent_theme),
+            format!("{active_ws}:{:?}:{:?}:{total_windows}:{:?}:{clock_str}:{date_str}:{}", ws_counts, tasks, self.active_popup, config.layout_mode.short_label()),
+            format!("{}:{}:{}:{}:{}:{}:{:?}", sys.version, panel_hovered_hit, notifs.version, config.notifications_dnd, config.hide_silent_notifications_in_status_bar, updates.local_update_ready, updates.github_latest_tag),
+            format!("{}:{}:{}:{}:{}:{:?}", config.taskbar_quick_tiles.join(","), config.hidden_quick_tiles.join(","), self.visible_workspace_count, config.initial_visible_workspaces, panel_hovered_anim_key.unwrap_or(""), panel_hovered_app_ws_idx),
+            format!("{}:{}:{:?}:{:?}:{:?}:{:?}:{}:{:?}:{:?}:{:?}:{anim_sig}", self.has_new_apps_dot, config.minimal_view_enabled, config.taskbar_app_alignment, config.taskbar_expansion_mode, config.taskbar_app_tile_style, config.multi_monitor_taskbar, config.taskbar_dynamic_width, (self.taskbar_edit_mode, &self.dragging_taskbar_tile, panel_dragging_app_ws_idx), self.dragging_taskbar_hover_idx, self.dragging_app_hover_idx),
+        ]
+        .join("|");
         if sig == self.panel_signature && self.panel_buffer.is_some() {
             return;
         }
         self.panel_signature = sig;
         self.panel_hits.clear();
+        self.taskbar_tile_slots.clear();
+        self.app_tile_slots.clear();
 
         let needed = (pw * ph * 4) as usize;
         if self.panel_pixels.len() != needed {
@@ -1208,28 +3063,35 @@ impl ShellUi {
         }
         let buf = &mut self.panel_pixels;
         let accent = config.accent_rgb();
-        let bg_a = config.panel_opacity.clamp(120, 250);
-        let radius = if floating {
+        let bg_a = if dynamic_classic {
+            255
+        } else {
+            config.panel_opacity.clamp(120, 250)
+        };
+        let radius = if floating && !spanned {
             config.corner_radius.clamp(6, 18)
         } else {
             0
         };
 
         fill_rounded_rect(buf, pw, ph, 0, 0, pw, ph, radius, [11, 15, 28, bg_a]);
-        if floating {
+        if floating && !spanned {
             stroke_rounded_rect(buf, pw, ph, 0, 0, pw, ph, radius, 1, [82, 108, 160, 125]);
         } else {
-            let border_y = match config.panel_position {
+            let border_y = match render_pos {
                 PanelPosition::Top => ph - 1,
                 PanelPosition::Bottom => 0,
             };
             fill_rounded_rect(buf, pw, ph, 0, border_y, pw, 1, 0, [74, 96, 142, 115]);
         }
 
-        let mut next_id = 1usize;
+        let mut next_id = hit_base;
         let btn_h = ph - 10;
         let btn_y = 5;
         let mut cursor_x = 10;
+        let mut ws_end_x = 10;
+
+        if draw_left {
 
         // 1. ChromeOS-style Launcher Circle/Pill Button
         let start_w = 88;
@@ -1257,6 +3119,11 @@ impl ShellUi {
             13.5,
             [245, 248, 255, 255],
         );
+        if self.has_new_apps_dot {
+            let dot_x = cursor_x + start_w - 13;
+            fill_circle(buf, pw, ph, dot_x, cy, 5, [255, 255, 255, 195]);
+            fill_circle(buf, pw, ph, dot_x, cy, 4, [accent[0], accent[1], accent[2], 255]);
+        }
         self.anchor_start = px + cursor_x + start_w / 2;
         self.panel_hits.push(HitRegion {
             rect: Rectangle::new((px + cursor_x, py + btn_y).into(), (start_w, btn_h).into()),
@@ -1306,22 +3173,48 @@ impl ShellUi {
         next_id += 1;
         cursor_x += tv_w + 8;
 
-        // 2. Compact Workspace Pills (1..9)
+        // 2. Dynamic Workspace Pills (initial 5/6 + occupied + '+' expander up to 9, with hover 'x' on extra views)
         let ws_w = 22;
-        for ws in 0..9 {
+        let initial_ws = config.effective_initial_visible_workspaces();
+        let highest_occupied = (0..9)
+            .rev()
+            .find(|&ws| ws_counts[ws] > 0 || ws == active_ws)
+            .unwrap_or(0);
+        let shown_ws = self
+            .visible_workspace_count
+            .max(initial_ws)
+            .max(highest_occupied + 1)
+            .clamp(1, 9);
+        for ws in 0..shown_ws {
+            let switch_id = next_id;
+            let close_id = next_id + 1;
             let is_active = ws == active_ws;
             let has_windows = ws_counts[ws] > 0;
-            let hovered = self.hovered_hit_id == Some(next_id);
+            let closeable = ws >= initial_ws && shown_ws > 1;
+            let close_anim_t = if closeable {
+                Self::ws_anim_key(ws)
+                    .and_then(|k| self.tile_hover_anim.get(k).copied())
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let u = close_anim_t.clamp(0.0, 1.0);
+            let eased = u * u * (3.0 - 2.0 * u);
+            let extra_w = (18.0 * eased).round() as i32;
+            let pill_w = ws_w + extra_w;
+            let hovered = self.hovered_hit_id == Some(switch_id)
+                || self.hovered_hit_id == Some(close_id)
+                || (closeable && close_anim_t > 0.05);
             let bg = if is_active {
                 [accent[0], accent[1], accent[2], 230]
             } else if hovered {
-                [48, 60, 92, 220]
+                [48, 60, 92, 225]
             } else if has_windows {
                 [26, 34, 54, 215]
             } else {
                 [18, 23, 38, 145]
             };
-            fill_rounded_rect(buf, pw, ph, cursor_x, btn_y + 2, ws_w, btn_h - 4, 8, bg);
+            fill_rounded_rect(buf, pw, ph, cursor_x, btn_y + 2, pill_w, btn_h - 4, 8, bg);
             if has_windows && !is_active {
                 fill_circle(
                     buf,
@@ -1349,9 +3242,68 @@ impl ShellUi {
                 12.0,
                 txt_col,
             );
+            let show_close_btn = closeable && extra_w >= 11;
+            let switch_hit_w = if show_close_btn { pill_w - 17 } else { pill_w };
+            self.panel_hits.push(HitRegion {
+                rect: Rectangle::new((px + cursor_x, py + btn_y).into(), (switch_hit_w, btn_h).into()),
+                action: UiAction::SwitchWorkspace(ws),
+                right_action: None,
+                scroll_action: None,
+                id: switch_id,
+            });
+            if show_close_btn {
+                let cx_x = cursor_x + pill_w - 17;
+                let close_hover = self.hovered_hit_id == Some(close_id);
+                let close_bg = if close_hover {
+                    [208, 66, 86, 240]
+                } else {
+                    [72, 86, 122, 195]
+                };
+                fill_rounded_rect(buf, pw, ph, cx_x, btn_y + 5, 14, btn_h - 10, 5, close_bg);
+                self.painter.draw_text_monochrome(
+                    buf,
+                    pw,
+                    ph,
+                    cx_x + 3,
+                    btn_y + (btn_h - 11) / 2,
+                    11,
+                    "x",
+                    10.5,
+                    [250, 252, 255, 255],
+                );
+                self.panel_hits.push(HitRegion {
+                    rect: Rectangle::new((px + cx_x, py + btn_y).into(), (17, btn_h).into()),
+                    action: UiAction::CloseWorkspace(ws),
+                    right_action: None,
+                    scroll_action: None,
+                    id: close_id,
+                });
+            }
+            next_id += 2;
+            cursor_x += pill_w + 3;
+        }
+        if shown_ws < 9 {
+            let plus_hover = self.hovered_hit_id == Some(next_id);
+            let plus_bg = if plus_hover {
+                [accent[0], accent[1], accent[2], 210]
+            } else {
+                [24, 32, 52, 200]
+            };
+            fill_rounded_rect(buf, pw, ph, cursor_x, btn_y + 2, ws_w, btn_h - 4, 8, plus_bg);
+            self.painter.draw_text_monochrome(
+                buf,
+                pw,
+                ph,
+                cursor_x + 7,
+                btn_y + (btn_h - 13) / 2,
+                14,
+                "+",
+                12.5,
+                [232, 240, 255, 255],
+            );
             self.panel_hits.push(HitRegion {
                 rect: Rectangle::new((px + cursor_x, py + btn_y).into(), (ws_w, btn_h).into()),
-                action: UiAction::SwitchWorkspace(ws),
+                action: UiAction::ExpandWorkspaceSlot,
                 right_action: None,
                 scroll_action: None,
                 id: next_id,
@@ -1359,46 +3311,52 @@ impl ShellUi {
             next_id += 1;
             cursor_x += ws_w + 3;
         }
-        cursor_x += 10;
+            ws_end_x = cursor_x + 4;
+            cursor_x += 10;
+        }
 
         // 3. Right ChromeOS Status Tray (right-to-left)
         let mut right_x = pw - 10;
+        if draw_right {
 
-        // Power Pill
-        let pwr_w = 50;
-        right_x -= pwr_w;
+        // Power Emoji-Only Icon Pill (⏻︎) with smooth hover glow/expand
         let pwr_active = self.active_popup == ActivePopup::PowerMenu;
         let pwr_hover = self.hovered_hit_id == Some(next_id);
         let pwr_bg = if pwr_active {
             [215, 68, 86, 235]
         } else if pwr_hover {
-            [180, 58, 76, 200]
+            [180, 58, 76, 205]
         } else {
             [32, 38, 56, 215]
         };
-        fill_rounded_rect(buf, pw, ph, right_x, btn_y, pwr_w, btn_h, 10, pwr_bg);
-        let ptx = right_x + (pwr_w - self.painter.measure_text("Power", 11.5)) / 2;
-        self.painter.draw_text(
+        if let Some((pwr_x, pwr_w)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
             buf,
             pw,
             ph,
-            ptx,
-            btn_y + (btn_h - 12) / 2,
-            46,
-            "Power",
-            11.5,
-            [245, 240, 245, 255],
-        );
-        self.anchor_power = px + right_x + pwr_w / 2;
-        self.panel_hits.push(HitRegion {
-            rect: Rectangle::new((px + right_x, py + btn_y).into(), (pwr_w, btn_h).into()),
-            action: UiAction::TogglePowerMenu,
-            right_action: None,
-            scroll_action: None,
-            id: next_id,
-        });
-        next_id += 1;
-        right_x -= 6;
+            &mut right_x,
+            cursor_x,
+            btn_y,
+            btn_h,
+            "power",
+            "\u{23FB}\u{FE0E}",
+            "",
+            pwr_bg,
+            [248, 242, 248, 255],
+            [248, 242, 248, 255],
+            None,
+            None,
+        ) {
+            self.anchor_power = px + pwr_x + pwr_w / 2;
+            self.panel_hits.push(HitRegion {
+                rect: Rectangle::new((px + pwr_x, py + btn_y).into(), (pwr_w, btn_h).into()),
+                action: UiAction::TogglePowerMenu,
+                right_action: None,
+                scroll_action: None,
+                id: next_id,
+            });
+            next_id += 1;
+            right_x -= 6;
+        }
 
         // Clock & Date Pill (Clickable -> opens Calendar & Clock popover anchored right at pill!)
         let clock_label = format!("{clock_str}  {date_str}");
@@ -1441,41 +3399,77 @@ impl ShellUi {
         self.anchor_notif = fallback_anchor;
         self.anchor_active = fallback_anchor;
         self.anchor_control = fallback_anchor;
+        self.anchor_bt = fallback_anchor;
         self.anchor_net = fallback_anchor;
         self.anchor_bri = fallback_anchor;
         self.anchor_vol = fallback_anchor;
+        self.anchor_media = fallback_anchor;
+
+        if self.taskbar_edit_mode {
+            let lock_lbl = "🔓 Edycja (Zablokuj)";
+            let lock_w = (self.painter.measure_text(lock_lbl, 11.0) + 18).clamp(112, 148);
+            if right_x - lock_w > cursor_x + 48 {
+                right_x -= lock_w;
+                fill_rounded_rect(buf, pw, ph, right_x, btn_y, lock_w, btn_h, 10, [212, 142, 36, 235]);
+                let ltx = right_x + (lock_w - self.painter.measure_text(lock_lbl, 11.0)) / 2;
+                self.painter.draw_text(
+                    buf,
+                    pw,
+                    ph,
+                    ltx,
+                    btn_y + (btn_h - 12) / 2,
+                    lock_w - 8,
+                    lock_lbl,
+                    11.0,
+                    [250, 252, 255, 255],
+                );
+                self.panel_hits.push(HitRegion {
+                    rect: Rectangle::new((px + right_x, py + btn_y).into(), (lock_w, btn_h).into()),
+                    action: UiAction::ToggleTaskbarEditMode,
+                    right_action: Some(UiAction::ToggleTaskbarEditMode),
+                    scroll_action: None,
+                    id: next_id,
+                });
+                next_id += 1;
+                right_x -= 6;
+            }
+        }
 
         // Customizable right-side Quick Access pills rendered right-to-left so config array order
-        // matches left-to-right visual order on the panel.
+        // matches left-to-right visual order on the panel. All tiles start as compact monochrome
+        // icons to maximize bar space and smoothly expand on hover / active state.
         let ordered_tiles = config.effective_taskbar_tiles();
+        let mut rev_slots: Vec<(String, Rectangle<i32, Logical>)> = Vec::new();
         for tile_id in ordered_tiles.iter().rev() {
+            let prev_right_x = right_x;
             match tile_id.as_str() {
                 "notif" => {
                     let has_update = updates.local_update_ready || updates.github_latest_tag.is_some();
-                    let notif_label = if has_update && notifs.status_bar_unread_count > 0 {
+                    let notif_active = self.active_popup == ActivePopup::Notifications;
+                    let notif_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("notif");
+                    let notif_icon = if config.notifications_dnd {
+                        "\u{1F515}\u{FE0E}"
+                    } else {
+                        "\u{1F514}\u{FE0E}"
+                    };
+                    let notif_detail = if has_update && notifs.status_bar_unread_count > 0 {
                         format!("Upd {}", notifs.status_bar_unread_count)
                     } else if has_update {
-                        "Upd!".to_string()
+                        "Upd Ready".to_string()
                     } else if config.notifications_dnd {
-                        "DND".to_string()
+                        "DND On".to_string()
                     } else if notifs.cooldown_active && notifs.cooldown_received_count > 0 {
                         format!("Cool +{}", notifs.cooldown_received_count)
                     } else if notifs.cooldown_active {
                         format!("Cool {}s", notifs.cooldown_remaining_secs)
                     } else if notifs.status_bar_unread_count > 0 {
-                        format!("🔔 {}", notifs.status_bar_unread_count)
+                        format!("{} Unread", notifs.status_bar_unread_count)
                     } else if !notifs.items.is_empty() && !config.hide_silent_notifications_in_status_bar {
-                        format!("Notif {}", notifs.items.len())
+                        format!("{} Notif", notifs.items.len())
                     } else {
                         "Notif".to_string()
                     };
-                    let notif_w = (self.painter.measure_text(&notif_label, 11.5) + 22).clamp(58, 108);
-                    if right_x - notif_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= notif_w;
-                    let notif_active = self.active_popup == ActivePopup::Notifications;
-                    let notif_hover = self.hovered_hit_id == Some(next_id);
                     let notif_bg = if notif_active {
                         [accent[0], accent[1], accent[2], 235]
                     } else if has_update {
@@ -1489,55 +3483,71 @@ impl ShellUi {
                     } else {
                         [24, 31, 50, 220]
                     };
-                    fill_rounded_rect(buf, pw, ph, right_x, btn_y, notif_w, btn_h, 10, notif_bg);
                     let dot_col = if has_update {
-                        [72, 226, 152, 255]
+                        Some([72, 226, 152, 255])
                     } else if config.notifications_dnd {
-                        [138, 148, 180, 220]
+                        None
                     } else if notifs.cooldown_active {
-                        [245, 184, 72, 255]
+                        Some([245, 184, 72, 255])
                     } else if notifs.status_bar_unread_count > 0 {
-                        [accent[0], accent[1], accent[2], 255]
+                        Some([accent[0], accent[1], accent[2], 255])
                     } else {
-                        [96, 118, 158, 220]
+                        None
                     };
-                    fill_circle(buf, pw, ph, right_x + 9, btn_y + btn_h / 2, 3, dot_col);
-                    self.painter.draw_text(
+                    let icon_col = if config.notifications_dnd {
+                        [156, 168, 198, 220]
+                    } else {
+                        [232, 240, 255, 255]
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        right_x + 17,
-                        btn_y + (btn_h - 12) / 2,
-                        notif_w - 20,
-                        &notif_label,
-                        11.5,
-                        [232, 240, 255, 255],
-                    );
-                    self.anchor_notif = px + right_x + notif_w / 2;
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (notif_w, btn_h).into()),
-                        action: UiAction::ToggleNotifications,
-                        right_action: Some(UiAction::ToggleDnd),
-                        scroll_action: None,
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        &mut right_x,
+                        cursor_x,
+                        btn_y,
+                        btn_h,
+                        "notif",
+                        notif_icon,
+                        &notif_detail,
+                        notif_bg,
+                        icon_col,
+                        [228, 236, 254, 255],
+                        None,
+                        dot_col,
+                    ) {
+                        self.anchor_notif = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("notif".to_string())
+                            } else {
+                                UiAction::ToggleNotifications
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("notif".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 "bg_processes" => {
                     let bg_count = sys.bg_apps.len();
-                    let active_label = if total_windows > 0 {
-                        format!("{} Win | {} Bg", total_windows, bg_count)
+                    let act_active = self.active_popup == ActivePopup::ActiveApps;
+                    let act_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("bg_processes");
+                    let active_detail = if total_windows > 0 {
+                        format!("{} Win · {} Bg", total_windows, bg_count)
                     } else {
                         format!("{} Active", bg_count)
                     };
-                    let act_w = (self.painter.measure_text(&active_label, 11.5) + 24).clamp(78, 128);
-                    if right_x - act_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= act_w;
-                    let act_active = self.active_popup == ActivePopup::ActiveApps;
-                    let act_hover = self.hovered_hit_id == Some(next_id);
                     let act_bg = if act_active {
                         [accent[0], accent[1], accent[2], 235]
                     } else if act_hover {
@@ -1545,49 +3555,57 @@ impl ShellUi {
                     } else {
                         [24, 31, 50, 220]
                     };
-                    fill_rounded_rect(buf, pw, ph, right_x, btn_y, act_w, btn_h, 10, act_bg);
-                    fill_circle(
+                    let dot = if total_windows > 0 || bg_count > 0 {
+                        Some([56, 204, 142, 255])
+                    } else {
+                        None
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        right_x + 10,
-                        btn_y + btn_h / 2,
-                        3,
-                        [56, 204, 142, 255],
-                    );
-                    self.painter.draw_text(
-                        buf,
-                        pw,
-                        ph,
-                        right_x + 18,
-                        btn_y + (btn_h - 12) / 2,
-                        act_w - 22,
-                        &active_label,
-                        11.5,
+                        &mut right_x,
+                        cursor_x,
+                        btn_y,
+                        btn_h,
+                        "bg_processes",
+                        "\u{1F4BB}\u{FE0E}",
+                        &active_detail,
+                        act_bg,
                         [228, 236, 254, 255],
-                    );
-                    self.anchor_active = px + right_x + act_w / 2;
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (act_w, btn_h).into()),
-                        action: UiAction::ToggleActiveApps,
-                        right_action: Some(UiAction::ToggleActiveApps),
-                        scroll_action: None,
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        [228, 236, 254, 255],
+                        None,
+                        dot,
+                    ) {
+                        self.anchor_active = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("bg_processes".to_string())
+                            } else {
+                                UiAction::ToggleActiveApps
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("bg_processes".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 "control" => {
-                    let set_w = 68;
-                    if right_x - set_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= set_w;
                     let set_active = matches!(
                         self.active_popup,
                         ActivePopup::QuickSettings | ActivePopup::ControlCenter
                     );
-                    let set_hover = self.hovered_hit_id == Some(next_id);
+                    let set_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("control");
                     let set_bg = if set_active {
                         [accent[0], accent[1], accent[2], 235]
                     } else if set_hover {
@@ -1595,162 +3613,269 @@ impl ShellUi {
                     } else {
                         [28, 36, 56, 220]
                     };
-                    fill_rounded_rect(buf, pw, ph, right_x, btn_y, set_w, btn_h, 10, set_bg);
-                    let stx = right_x + (set_w - self.painter.measure_text("Control", 12.0)) / 2;
-                    self.painter.draw_text(
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        stx,
-                        btn_y + (btn_h - 12) / 2,
-                        60,
-                        "Control",
-                        12.0,
+                        &mut right_x,
+                        cursor_x,
+                        btn_y,
+                        btn_h,
+                        "control",
+                        "\u{2699}\u{FE0E}",
+                        "Settings",
+                        set_bg,
                         [240, 244, 255, 255],
-                    );
-                    self.anchor_control = px + right_x + set_w / 2;
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (set_w, btn_h).into()),
-                        action: UiAction::ToggleQuickSettings,
-                        right_action: Some(UiAction::LaunchSystemSettings),
-                        scroll_action: None,
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        [232, 240, 255, 255],
+                        None,
+                        None,
+                    ) {
+                        self.anchor_control = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("control".to_string())
+                            } else {
+                                UiAction::ToggleQuickSettings
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("control".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
+                }
+                "bluetooth" => {
+                    let bt_active = self.active_popup == ActivePopup::Bluetooth;
+                    let bt_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("bluetooth");
+                    let bt_connected = sys.bluetooth_on && !sys.bluetooth_connected_device.is_empty();
+                    let bt_icon = if bt_connected || sys.bluetooth_on {
+                        "\u{1F3A7}\u{FE0E}"
+                    } else {
+                        "\u{1F517}\u{FE0E}"
+                    };
+                    let bt_detail = if bt_connected {
+                        sys.bluetooth_connected_device.chars().take(18).collect()
+                    } else if sys.bluetooth_on {
+                        "BT On".to_string()
+                    } else {
+                        "BT Off".to_string()
+                    };
+                    let bt_bg = if bt_active {
+                        [accent[0], accent[1], accent[2], 235]
+                    } else if bt_hover {
+                        [48, 60, 92, 225]
+                    } else {
+                        [24, 31, 50, 215]
+                    };
+                    let bt_fg = if sys.bluetooth_on {
+                        [228, 238, 255, 255]
+                    } else {
+                        [150, 164, 196, 200]
+                    };
+                    let bt_dot = if bt_connected {
+                        Some([72, 226, 152, 255])
+                    } else if sys.bluetooth_on {
+                        Some([96, 168, 255, 255])
+                    } else {
+                        None
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
+                        buf,
+                        pw,
+                        ph,
+                        &mut right_x,
+                        cursor_x,
+                        btn_y,
+                        btn_h,
+                        "bluetooth",
+                        bt_icon,
+                        &bt_detail,
+                        bt_bg,
+                        bt_fg,
+                        bt_fg,
+                        None,
+                        bt_dot,
+                    ) {
+                        self.anchor_bt = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("bluetooth".to_string())
+                            } else {
+                                UiAction::ToggleBluetoothPopup
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("bluetooth".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 "wifi" => {
-                    let net_short: String = sys.network_label.chars().take(8).collect();
-                    let net_label = if sys.bluetooth_on {
-                        format!("{net_short}|BT")
-                    } else {
-                        net_short
-                    };
-                    let net_w = (self.painter.measure_text(&net_label, 11.5) + 20).clamp(58, 114);
-                    if right_x - net_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= net_w;
                     let net_active = self.active_popup == ActivePopup::NetworkBt;
-                    let net_hover = self.hovered_hit_id == Some(next_id);
-                    fill_rounded_rect(
+                    let net_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("wifi");
+                    let net_connected = sys.wifi_enabled
+                        && !sys.network_label.eq_ignore_ascii_case("Offline")
+                        && !sys.network_label.eq_ignore_ascii_case("Net Off");
+                    let net_icon = if net_connected {
+                        "\u{1F4F6}\u{FE0E}"
+                    } else if sys.wifi_enabled {
+                        "\u{1F4E1}\u{FE0E}"
+                    } else {
+                        "\u{1F6AB}\u{FE0E}"
+                    };
+                    let net_detail = if net_connected {
+                        sys.network_label.chars().take(18).collect()
+                    } else if sys.wifi_enabled {
+                        "Wi-Fi".to_string()
+                    } else {
+                        "Offline".to_string()
+                    };
+                    let net_bg = if net_active {
+                        [accent[0], accent[1], accent[2], 235]
+                    } else if net_hover {
+                        [48, 60, 92, 225]
+                    } else {
+                        [24, 31, 50, 215]
+                    };
+                    let net_fg = if net_connected || sys.wifi_enabled {
+                        [222, 232, 250, 255]
+                    } else {
+                        [150, 164, 196, 200]
+                    };
+                    let net_dot = if net_connected {
+                        Some([72, 226, 152, 255])
+                    } else {
+                        None
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        right_x,
+                        &mut right_x,
+                        cursor_x,
                         btn_y,
-                        net_w,
                         btn_h,
-                        10,
-                        if net_active {
-                            [accent[0], accent[1], accent[2], 235]
-                        } else if net_hover {
-                            [48, 60, 92, 225]
-                        } else {
-                            [24, 31, 50, 215]
-                        },
-                    );
-                    fill_circle(
-                        buf,
-                        pw,
-                        ph,
-                        right_x + 9,
-                        btn_y + btn_h / 2,
-                        3,
-                        if sys.wifi_enabled {
-                            [56, 204, 142, 255]
-                        } else {
-                            [225, 112, 85, 255]
-                        },
-                    );
-                    self.painter.draw_text(
-                        buf,
-                        pw,
-                        ph,
-                        right_x + 16,
-                        btn_y + (btn_h - 12) / 2,
-                        net_w - 20,
-                        &net_label,
-                        11.5,
-                        [222, 232, 250, 255],
-                    );
-                    self.anchor_net = px + right_x + net_w / 2;
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (net_w, btn_h).into()),
-                        action: UiAction::ToggleNetworkPopup,
-                        right_action: Some(UiAction::ToggleWifi),
-                        scroll_action: None,
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        "wifi",
+                        net_icon,
+                        &net_detail,
+                        net_bg,
+                        net_fg,
+                        net_fg,
+                        None,
+                        net_dot,
+                    ) {
+                        self.anchor_net = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("wifi".to_string())
+                            } else {
+                                UiAction::ToggleNetworkPopup
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("wifi".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 "bright" => {
-                    let bri_label = format!("Bri {}%", sys.brightness_pct);
-                    let bri_w = (self.painter.measure_text(&bri_label, 11.5) + 16).max(60);
-                    if right_x - bri_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= bri_w;
                     let bri_active = self.active_popup == ActivePopup::Brightness;
-                    let bri_hover = self.hovered_hit_id == Some(next_id);
-                    fill_rounded_rect(
+                    let bri_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("bright");
+                    let bri_detail = format!("{}%", sys.brightness_pct);
+                    let bri_bg = if bri_active {
+                        [accent[0], accent[1], accent[2], 235]
+                    } else if bri_hover {
+                        [48, 60, 92, 225]
+                    } else {
+                        [24, 31, 50, 215]
+                    };
+                    let bri_ratio = ((sys.brightness_pct.min(100) as f32) / 100.0, [242, 208, 112, 255]);
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        right_x,
+                        &mut right_x,
+                        cursor_x,
                         btn_y,
-                        bri_w,
                         btn_h,
-                        10,
-                        if bri_active {
-                            [accent[0], accent[1], accent[2], 235]
-                        } else if bri_hover {
-                            [48, 60, 92, 225]
-                        } else {
-                            [24, 31, 50, 215]
-                        },
-                    );
-                    let btx = right_x + (bri_w - self.painter.measure_text(&bri_label, 11.5)) / 2;
-                    self.painter.draw_text(
-                        buf,
-                        pw,
-                        ph,
-                        btx,
-                        btn_y + (btn_h - 12) / 2,
-                        bri_w - 8,
-                        &bri_label,
-                        11.5,
+                        "bright",
+                        "\u{2600}\u{FE0E}",
+                        &bri_detail,
+                        bri_bg,
                         [242, 220, 152, 255],
-                    );
-                    self.anchor_bri = px + right_x + bri_w / 2;
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (bri_w, btn_h).into()),
-                        action: UiAction::ToggleBrightnessPopup,
-                        right_action: None,
-                        scroll_action: Some((
-                            UiAction::AdjustBrightness(5),
-                            UiAction::AdjustBrightness(-5),
-                        )),
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        [242, 220, 152, 255],
+                        Some(bri_ratio),
+                        None,
+                    ) {
+                        self.anchor_bri = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("bright".to_string())
+                            } else {
+                                UiAction::ToggleBrightnessPopup
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("bright".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: Some((
+                                UiAction::AdjustBrightness(5),
+                                UiAction::AdjustBrightness(-5),
+                            )),
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 "vol" => {
                     let (vol_pct, vol_muted) = sys.default_output_vol();
-                    let vol_label = if vol_muted {
+                    let vol_active = self.active_popup == ActivePopup::AudioMixer;
+                    let vol_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("vol");
+                    let vol_icon = if vol_muted {
+                        "\u{1F507}\u{FE0E}"
+                    } else if vol_pct < 35 {
+                        "\u{1F509}\u{FE0E}"
+                    } else {
+                        "\u{1F50A}\u{FE0E}"
+                    };
+                    let vol_detail = if vol_muted {
                         format!("Mute {}%", vol_pct)
                     } else {
-                        format!("Vol {}%", vol_pct)
+                        format!("{}%", vol_pct)
                     };
-                    let vol_w = (self.painter.measure_text(&vol_label, 11.5) + 22).max(70);
-                    if right_x - vol_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= vol_w;
-                    let vol_active = self.active_popup == ActivePopup::AudioMixer;
-                    let vol_hover = self.hovered_hit_id == Some(next_id);
                     let vol_bg = if vol_active {
                         [accent[0], accent[1], accent[2], 235]
                     } else if vol_hover {
@@ -1760,124 +3885,374 @@ impl ShellUi {
                     } else {
                         [26, 35, 58, 220]
                     };
-                    fill_rounded_rect(buf, pw, ph, right_x, btn_y, vol_w, btn_h, 10, vol_bg);
-                    let bar_w = ((vol_w - 14) * vol_pct.min(100) as i32) / 100;
-                    fill_rounded_rect(
+                    let bar = if vol_muted {
+                        Some((0.0, [accent[0], accent[1], accent[2], 120]))
+                    } else {
+                        Some(((vol_pct.min(100) as f32) / 100.0, [accent[0], accent[1], accent[2], 255]))
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        right_x + 7,
-                        btn_y + btn_h - 4,
-                        vol_w - 14,
-                        2,
-                        1,
-                        [40, 50, 74, 180],
-                    );
-                    if !vol_muted && bar_w > 0 {
-                        fill_rounded_rect(
-                            buf,
-                            pw,
-                            ph,
-                            right_x + 7,
-                            btn_y + btn_h - 4,
-                            bar_w,
-                            2,
-                            1,
-                            [accent[0], accent[1], accent[2], 255],
-                        );
-                    }
-                    let vtx = right_x + (vol_w - self.painter.measure_text(&vol_label, 11.5)) / 2;
-                    self.painter.draw_text(
-                        buf,
-                        pw,
-                        ph,
-                        vtx,
-                        btn_y + (btn_h - 14) / 2,
-                        vol_w - 8,
-                        &vol_label,
-                        11.5,
+                        &mut right_x,
+                        cursor_x,
+                        btn_y,
+                        btn_h,
+                        "vol",
+                        vol_icon,
+                        &vol_detail,
+                        vol_bg,
                         [236, 242, 255, 255],
-                    );
-                    self.anchor_vol = px + right_x + vol_w / 2;
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (vol_w, btn_h).into()),
-                        action: UiAction::ToggleAudioMixer,
-                        right_action: Some(UiAction::ToggleSinkMute("@DEFAULT_SINK@".to_string())),
-                        scroll_action: Some((
-                            UiAction::AdjustDefaultVol(5),
-                            UiAction::AdjustDefaultVol(-5),
-                        )),
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        [236, 242, 255, 255],
+                        bar,
+                        None,
+                    ) {
+                        self.anchor_vol = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("vol".to_string())
+                            } else {
+                                UiAction::ToggleAudioMixer
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("vol".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: Some((
+                                UiAction::AdjustDefaultVol(5),
+                                UiAction::AdjustDefaultVol(-5),
+                            )),
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
+                }
+                "media" => {
+                    let media_active = self.active_popup == ActivePopup::MediaPlayer;
+                    let player = sys.playing_media_player().or_else(|| sys.current_media_player());
+                    let show_media = match player {
+                        Some(p) => {
+                            (p.is_playing() && !is_media_player_window_visible(p, tasks))
+                                || self.taskbar_edit_mode
+                                || media_active
+                        }
+                        None => self.taskbar_edit_mode || media_active,
+                    };
+                    if !show_media {
+                        continue;
+                    }
+                    let media_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("media");
+                    let is_playing = player.is_some_and(|p| p.is_playing());
+                    let media_icon = if let Some(p) = player {
+                        if p.is_playing() {
+                            "\u{25B6}\u{FE0E}"
+                        } else {
+                            "\u{23F8}\u{FE0E}"
+                        }
+                    } else {
+                        "\u{1F3B5}\u{FE0E}"
+                    };
+                    let media_detail = if let Some(p) = player {
+                        let track_raw = if !p.title.trim().is_empty() {
+                            p.title.trim()
+                        } else {
+                            p.identity.trim()
+                        };
+                        track_raw.chars().take(18).collect()
+                    } else {
+                        "Media".to_string()
+                    };
+                    let media_bg = if media_active {
+                        [accent[0], accent[1], accent[2], 235]
+                    } else if media_hover {
+                        [48, 60, 92, 225]
+                    } else if is_playing {
+                        [34, 48, 78, 228]
+                    } else {
+                        [24, 31, 50, 215]
+                    };
+                    let media_dot = if is_playing {
+                        Some([accent[0], accent[1], accent[2], 255])
+                    } else {
+                        None
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
+                        buf,
+                        pw,
+                        ph,
+                        &mut right_x,
+                        cursor_x,
+                        btn_y,
+                        btn_h,
+                        "media",
+                        media_icon,
+                        &media_detail,
+                        media_bg,
+                        [236, 242, 255, 255],
+                        [236, 242, 255, 255],
+                        None,
+                        media_dot,
+                    ) {
+                        self.anchor_media = px + tx + tw / 2;
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("media".to_string())
+                            } else {
+                                UiAction::ToggleMediaPopup
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("media".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 "float" => {
                     let mode_label = config.layout_mode.short_label();
-                    let mode_w = 46;
-                    if right_x - mode_w <= cursor_x + 48 {
-                        continue;
-                    }
-                    right_x -= mode_w;
-                    let mode_hover = self.hovered_hit_id == Some(next_id);
-                    fill_rounded_rect(
+                    let mode_hover = self.hovered_hit_id == Some(next_id)
+                        || panel_hovered_anim_key == Some("float");
+                    let mode_bg = if mode_hover {
+                        [accent[0], accent[1], accent[2], 185]
+                    } else {
+                        [28, 36, 56, 215]
+                    };
+                    if let Some((tx, tw)) = Self::draw_compact_animated_tile(&mut self.painter, &self.tile_hover_anim, 
                         buf,
                         pw,
                         ph,
-                        right_x,
+                        &mut right_x,
+                        cursor_x,
                         btn_y,
-                        mode_w,
                         btn_h,
-                        10,
-                        if mode_hover {
-                            [accent[0], accent[1], accent[2], 185]
-                        } else {
-                            [28, 36, 56, 215]
-                        },
-                    );
-                    let mtx = right_x + (mode_w - self.painter.measure_text(mode_label, 11.5)) / 2;
-                    self.painter.draw_text(
-                        buf,
-                        pw,
-                        ph,
-                        mtx,
-                        btn_y + (btn_h - 12) / 2,
-                        mode_w,
+                        "float",
+                        "\u{229E}\u{FE0E}",
                         mode_label,
-                        11.5,
+                        mode_bg,
                         [232, 240, 255, 255],
-                    );
-                    self.panel_hits.push(HitRegion {
-                        rect: Rectangle::new((px + right_x, py + btn_y).into(), (mode_w, btn_h).into()),
-                        action: UiAction::CycleLayoutMode,
-                        right_action: Some(UiAction::OpenQuickTileCustomizer),
-                        scroll_action: None,
-                        id: next_id,
-                    });
-                    next_id += 1;
-                    right_x -= 6;
+                        [232, 240, 255, 255],
+                        None,
+                        None,
+                    ) {
+                        let slot_rect = Rectangle::new((px + tx, py + btn_y).into(), (tw, btn_h).into());
+                        self.panel_hits.push(HitRegion {
+                            rect: slot_rect,
+                            action: if self.taskbar_edit_mode {
+                                UiAction::BeginTaskbarTileDrag("float".to_string())
+                            } else {
+                                UiAction::CycleLayoutMode
+                            },
+                            right_action: Some(UiAction::OpenContextMenu {
+                                target: ContextTarget::TaskbarPanel {
+                                    tile_id: Some("float".to_string()),
+                                },
+                                pos: (px + tx, py),
+                            }),
+                            scroll_action: None,
+                            id: next_id,
+                        });
+                        next_id += 1;
+                        right_x -= 6;
+                    }
                 }
                 _ => {}
             }
+            if right_x < prev_right_x {
+                let tile_x = right_x + 6;
+                let tile_w = prev_right_x - tile_x;
+                let global_slot = Rectangle::new((px + tile_x, py + btn_y).into(), (tile_w, btn_h).into());
+                if self.taskbar_edit_mode {
+                    let is_dragged = self.dragging_taskbar_tile.as_deref() == Some(tile_id.as_str());
+                    stroke_rounded_rect(
+                        buf,
+                        pw,
+                        ph,
+                        tile_x,
+                        btn_y,
+                        tile_w,
+                        btn_h,
+                        10,
+                        1,
+                        if is_dragged {
+                            [255, 210, 84, 255]
+                        } else {
+                            [245, 184, 72, 185]
+                        },
+                    );
+                }
+                rev_slots.push((tile_id.clone(), global_slot));
+            }
         }
+        rev_slots.reverse();
+        if self.taskbar_edit_mode {
+            if let Some(hover_idx) = self.dragging_taskbar_hover_idx {
+                if let Some((_, slot_rect)) = rev_slots.get(hover_idx) {
+                    let local_x = slot_rect.loc.x - px;
+                    stroke_rounded_rect(
+                        buf,
+                        pw,
+                        ph,
+                        local_x,
+                        btn_y,
+                        slot_rect.size.w,
+                        btn_h,
+                        10,
+                        2,
+                        [72, 236, 168, 255],
+                    );
+                }
+            }
+        }
+        self.taskbar_tile_slots = rev_slots;
         right_x -= 4;
+        } else {
+            right_x = pw - 8;
+        }
 
-        // 4. ChromeOS-Style Centered App Shelf (Taskbar)
-        let avail_w = (right_x - cursor_x).max(0);
-        if !tasks.is_empty() && avail_w > 70 {
-            let max_task_w = 190;
-            let each_w = ((avail_w - (tasks.len() as i32 - 1) * 8) / tasks.len() as i32)
-                .clamp(84, max_task_w);
-            let total_shelf_w =
-                tasks.len() as i32 * each_w + (tasks.len() as i32 - 1) * 8;
-            let mut sx = cursor_x + ((avail_w - total_shelf_w).max(0) / 2);
+        // 4. Configurable App Shelf (Left / Center / Right alignment + '|' border separators + real app icons)
+        if config.taskbar_app_alignment == TaskbarAppAlignment::Left && draw_left {
+            fill_rounded_rect(
+                buf,
+                pw,
+                ph,
+                ws_end_x,
+                btn_y + 5,
+                2,
+                (btn_h - 10).max(12),
+                1,
+                [112, 140, 192, 165],
+            );
+        }
+        let app_right_edge = if config.taskbar_app_alignment == TaskbarAppAlignment::Right
+            && !tasks.is_empty()
+            && right_x - cursor_x > 84
+        {
+            fill_rounded_rect(
+                buf,
+                pw,
+                ph,
+                right_x - 3,
+                btn_y + 5,
+                2,
+                (btn_h - 10).max(12),
+                1,
+                [112, 140, 192, 165],
+            );
+            right_x - 10
+        } else {
+            right_x
+        };
+        let avail_w = (app_right_edge - cursor_x).max(0);
+        if !tasks.is_empty() && avail_w > 40 {
+            let all_zero_ws = tasks.len() > 1 && tasks.iter().all(|t| t.ws_index == 0);
+            let compact_mode = config.taskbar_app_tile_style == TaskbarAppTileStyle::CompactSmart;
+            let gap = if compact_mode
+                && (tasks.len() as i32 * 38 + (tasks.len().saturating_sub(1) as i32) * 8) > avail_w
+            {
+                4
+            } else {
+                8
+            };
+            let expanded_uniform_w =
+                ((avail_w - (tasks.len() as i32 - 1) * gap) / tasks.len() as i32).clamp(84, 190);
+            let compact_base_w = 38i32;
+            let smart_expanded_w =
+                (avail_w / (tasks.len().clamp(1, 4) as i32)).clamp(118, 174);
 
-            for (idx, task) in tasks.iter().enumerate() {
-                if sx + each_w > right_x {
+            let mut protected_idx: Option<usize> = None;
+            let mut tile_widths: Vec<i32> = tasks
+                .iter()
+                .enumerate()
+                .map(|(idx, task)| {
+                    if !compact_mode {
+                        return expanded_uniform_w;
+                    }
+                    let target_idx = if all_zero_ws { idx } else { task.ws_index };
+                    if panel_hovered_app_ws_idx == Some(target_idx)
+                        || panel_dragging_app_ws_idx == Some(target_idx)
+                    {
+                        protected_idx = Some(idx);
+                    }
+                    let default_t = if task.focused
+                        || panel_hovered_app_ws_idx == Some(target_idx)
+                        || panel_dragging_app_ws_idx == Some(target_idx)
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let anim_t = if config.animations_enabled {
+                        self.app_tile_anim
+                            .get(&target_idx)
+                            .copied()
+                            .unwrap_or(default_t)
+                    } else {
+                        default_t
+                    };
+                    // Symmetric S-curve preserves smoothstep(t) + smoothstep(1 - t) == 1.0
+                    // so focus/hover handoffs never bulge or compress neighbors mid-flight.
+                    let t = anim_t.clamp(0.0, 1.0);
+                    let eased = t * t * (3.0 - 2.0 * t);
+                    compact_base_w
+                        + (((smart_expanded_w - compact_base_w) as f32) * eased).round() as i32
+                })
+                .collect();
+
+            if !compact_mode {
+                let shown_count =
+                    ((avail_w + gap) / (expanded_uniform_w + gap)).clamp(1, tasks.len() as i32);
+                tile_widths.truncate(shown_count as usize);
+            } else {
+                tile_widths = Self::fit_compact_tile_widths(
+                    &tile_widths,
+                    compact_base_w,
+                    avail_w,
+                    gap,
+                    protected_idx,
+                );
+            }
+
+            let shown_len = tile_widths.len();
+            let total_shelf_w: i32 =
+                tile_widths.iter().sum::<i32>() + (shown_len.saturating_sub(1) as i32) * gap;
+            let display_mid_x = (output_geo.loc.x + output_geo.size.w / 2) - px;
+            let mut sx = match config.taskbar_app_alignment {
+                TaskbarAppAlignment::Left => cursor_x,
+                TaskbarAppAlignment::Center => {
+                    let ideal_sx = display_mid_x - (total_shelf_w / 2);
+                    let max_sx = (app_right_edge - total_shelf_w).max(cursor_x);
+                    ideal_sx.clamp(cursor_x, max_sx)
+                }
+                TaskbarAppAlignment::Right => (app_right_edge - total_shelf_w).max(cursor_x),
+            };
+
+            for (idx, (task, each_w)) in tasks.iter().zip(tile_widths.into_iter()).enumerate() {
+                if sx + each_w > app_right_edge + 2 {
                     break;
                 }
-                let hovered = self.hovered_hit_id == Some(next_id);
-                let bg = if task.focused {
+                let focus_id = next_id;
+                let close_id = next_id + 1;
+                let target_idx = if all_zero_ws { idx } else { task.ws_index };
+                let hovered = self.hovered_hit_id == Some(focus_id)
+                    || self.hovered_hit_id == Some(close_id)
+                    || panel_hovered_app_ws_idx == Some(target_idx);
+                let is_dragged = panel_dragging_app_ws_idx == Some(target_idx);
+                let bg = if is_dragged {
+                    [58, 78, 124, 250]
+                } else if task.focused {
                     [42, 54, 86, 245]
                 } else if hovered {
                     [34, 44, 72, 230]
@@ -1887,16 +4262,31 @@ impl ShellUi {
                     [22, 28, 46, 200]
                 };
                 fill_rounded_rect(buf, pw, ph, sx, btn_y, each_w, btn_h, 11, bg);
+                if is_dragged {
+                    stroke_rounded_rect(
+                        buf,
+                        pw,
+                        ph,
+                        sx,
+                        btn_y,
+                        each_w,
+                        btn_h,
+                        11,
+                        2,
+                        [72, 236, 168, 255],
+                    );
+                }
 
                 // ChromeOS-style glowing dot/pill indicator under active window
                 if task.focused {
+                    let pill_w = if each_w <= 46 { 14 } else { 28 };
                     fill_rounded_rect(
                         buf,
                         pw,
                         ph,
-                        sx + each_w / 2 - 14,
+                        sx + each_w / 2 - pill_w / 2,
                         btn_y + btn_h - 3,
-                        28,
+                        pill_w,
                         3,
                         1,
                         [accent[0], accent[1], accent[2], 255],
@@ -1923,155 +4313,216 @@ impl ShellUi {
                     );
                 }
 
-                // App badge dot: dedicated `>_` glyph for terminals, initial letter otherwise.
-                let badge_txt = if task.is_terminal {
-                    ">_".to_string()
-                } else {
-                    task.title
-                        .chars()
-                        .next()
-                        .unwrap_or('W')
-                        .to_uppercase()
-                        .to_string()
-                };
-                let badge_font = if task.is_terminal { 10.5 } else { 11.5 };
-                let badge_col = if task.focused {
-                    [accent[0], accent[1], accent[2], 240]
-                } else if task.is_terminal {
-                    [32, 92, 108, 230]
-                } else {
-                    [52, 66, 98, 220]
-                };
+                // App icon: load real XDG/Desktop icon when available, falling back to `>_` / initial badge.
                 let badge_r = (btn_h - 10).clamp(16, 22);
-                fill_rounded_rect(
-                    buf,
-                    pw,
-                    ph,
-                    sx + 6,
-                    btn_y + (btn_h - badge_r) / 2,
-                    badge_r,
-                    badge_r,
-                    6,
-                    badge_col,
-                );
-                let itx = sx + 6 + ((badge_r - self.painter.measure_text(&badge_txt, badge_font)) / 2).max(1);
-                self.painter.draw_text(
-                    buf,
-                    pw,
-                    ph,
-                    itx,
-                    btn_y + (btn_h - 12) / 2,
-                    badge_r,
-                    &badge_txt,
-                    badge_font,
-                    [248, 250, 255, 255],
-                );
+                let icon_x = sx + if each_w <= 46 {
+                    ((each_w - badge_r) / 2).max(2)
+                } else {
+                    6
+                };
+                let icon_y = btn_y + (btn_h - badge_r) / 2;
+                if let Some(icon_rgba) =
+                    load_app_icon_rgba(&task.icon_name, &task.app_id, badge_r as u32)
+                {
+                    fill_rounded_rect(
+                        buf,
+                        pw,
+                        ph,
+                        icon_x,
+                        icon_y,
+                        badge_r,
+                        badge_r,
+                        6,
+                        [24, 32, 52, 175],
+                    );
+                    blit_rgba_icon(
+                        buf,
+                        pw,
+                        ph,
+                        icon_x,
+                        icon_y,
+                        badge_r,
+                        badge_r,
+                        &icon_rgba,
+                    );
+                } else {
+                    let badge_txt = if task.is_terminal {
+                        ">_".to_string()
+                    } else {
+                        task.title
+                            .chars()
+                            .next()
+                            .unwrap_or('W')
+                            .to_uppercase()
+                            .to_string()
+                    };
+                    let badge_font = if task.is_terminal { 10.5 } else { 11.5 };
+                    let badge_col = if task.focused {
+                        [accent[0], accent[1], accent[2], 240]
+                    } else if task.is_terminal {
+                        [32, 92, 108, 230]
+                    } else {
+                        [52, 66, 98, 220]
+                    };
+                    fill_rounded_rect(
+                        buf,
+                        pw,
+                        ph,
+                        icon_x,
+                        icon_y,
+                        badge_r,
+                        badge_r,
+                        6,
+                        badge_col,
+                    );
+                    let itx = icon_x
+                        + ((badge_r - self.painter.measure_text(&badge_txt, badge_font)) / 2).max(1);
+                    self.painter.draw_text(
+                        buf,
+                        pw,
+                        ph,
+                        itx,
+                        btn_y + (btn_h - 12) / 2,
+                        badge_r,
+                        &badge_txt,
+                        badge_font,
+                        [248, 250, 255, 255],
+                    );
+                }
                 if task.always_on_top {
                     fill_circle(
                         buf,
                         pw,
                         ph,
-                        sx + 6 + badge_r - 2,
+                        icon_x + badge_r - 2,
                         btn_y + (btn_h - badge_r) / 2 + 2,
                         3,
                         [245, 198, 72, 255],
                     );
                 }
 
-                let suffix = if task.minimized {
-                    " ·Min"
-                } else if task.minimal_view {
-                    " ·Card"
-                } else if task.always_on_top {
-                    " ·Top"
-                } else if task.maximized {
-                    " ·Max"
-                } else if task.floating {
-                    " ·F"
-                } else {
-                    ""
-                };
-                let title = if suffix.is_empty() {
-                    task.title.clone()
-                } else {
-                    format!("{}{}", task.title, suffix)
-                };
-                self.painter.draw_text(
-                    buf,
-                    pw,
-                    ph,
-                    sx + badge_r + 12,
-                    btn_y + (btn_h - 12) / 2,
-                    each_w - badge_r - 32,
-                    &title,
-                    12.5,
-                    if task.focused {
-                        [248, 250, 255, 255]
-                    } else if task.minimized {
-                        [142, 156, 186, 200]
+                let show_title = each_w >= 76;
+                let show_close = each_w >= 112;
+                let slot_rect = Rectangle::new((px + sx, py + btn_y).into(), (each_w, btn_h).into());
+                self.app_tile_slots.push((target_idx, slot_rect));
+
+                if show_title {
+                    let suffix = if task.minimized {
+                        " ·Min"
+                    } else if task.minimal_view {
+                        " ·Card"
+                    } else if task.always_on_top {
+                        " ·Top"
+                    } else if task.maximized {
+                        " ·Max"
+                    } else if task.floating {
+                        " ·F"
                     } else {
-                        [192, 206, 234, 240]
-                    },
-                );
-
-                self.panel_hits.push(HitRegion {
-                    rect: Rectangle::new((px + sx, py + btn_y).into(), (each_w - 20, btn_h).into()),
-                    action: UiAction::FocusWindow(idx),
-                    right_action: Some(UiAction::OpenContextMenu {
-                        target: ContextTarget::TaskbarWindow(idx),
-                        pos: (px + sx, py),
-                    }),
-                    scroll_action: None,
-                    id: next_id,
-                });
-                next_id += 1;
-
-                let close_hover = self.hovered_hit_id == Some(next_id);
-                let cx_btn = sx + each_w - 20;
-                if close_hover || task.focused {
-                    if close_hover {
-                        fill_rounded_rect(
+                        ""
+                    };
+                    let title = if suffix.is_empty() {
+                        task.title.clone()
+                    } else {
+                        format!("{}{}", task.title, suffix)
+                    };
+                    let title_max_w = if show_close {
+                        each_w - badge_r - 32
+                    } else {
+                        each_w - badge_r - 16
+                    };
+                    if title_max_w > 14 {
+                        self.painter.draw_text(
                             buf,
                             pw,
                             ph,
-                            cx_btn,
-                            btn_y + 5,
-                            16,
-                            btn_h - 10,
-                            5,
-                            [200, 62, 82, 235],
+                            sx + badge_r + 12,
+                            btn_y + (btn_h - 12) / 2,
+                            title_max_w,
+                            &title,
+                            12.5,
+                            if task.focused {
+                                [248, 250, 255, 255]
+                            } else if task.minimized {
+                                [142, 156, 186, 200]
+                            } else {
+                                [192, 206, 234, 240]
+                            },
                         );
                     }
-                    self.painter.draw_text(
-                        buf,
-                        pw,
-                        ph,
-                        cx_btn + 4,
-                        btn_y + (btn_h - 11) / 2,
-                        12,
-                        "x",
-                        11.0,
-                        if close_hover {
-                            [255, 255, 255, 255]
-                        } else {
-                            [150, 165, 195, 210]
-                        },
-                    );
                 }
-                self.panel_hits.push(HitRegion {
-                    rect: Rectangle::new((px + cx_btn, py + btn_y).into(), (20, btn_h).into()),
-                    action: UiAction::CloseWindow(idx),
-                    right_action: None,
-                    scroll_action: None,
-                    id: next_id,
-                });
-                next_id += 1;
 
-                sx += each_w + 8;
+                let focus_hit_w = if show_close { each_w - 20 } else { each_w };
+                self.panel_hits.push(HitRegion {
+                    rect: Rectangle::new((px + sx, py + btn_y).into(), (focus_hit_w, btn_h).into()),
+                    action: UiAction::FocusWindow(target_idx),
+                    right_action: Some(UiAction::OpenContextMenu {
+                        target: ContextTarget::TaskbarWindow(target_idx),
+                        pos: (px + sx, py),
+                    }),
+                    scroll_action: None,
+                    id: focus_id,
+                });
+
+                if show_close {
+                    let close_hover = self.hovered_hit_id == Some(close_id);
+                    let cx_btn = sx + each_w - 20;
+                    if close_hover || task.focused {
+                        if close_hover {
+                            fill_rounded_rect(
+                                buf,
+                                pw,
+                                ph,
+                                cx_btn,
+                                btn_y + 5,
+                                16,
+                                btn_h - 10,
+                                5,
+                                [200, 62, 82, 235],
+                            );
+                        }
+                        self.painter.draw_text(
+                            buf,
+                            pw,
+                            ph,
+                            cx_btn + 4,
+                            btn_y + (btn_h - 11) / 2,
+                            12,
+                            "x",
+                            11.0,
+                            if close_hover {
+                                [255, 255, 255, 255]
+                            } else {
+                                [150, 165, 195, 210]
+                            },
+                        );
+                    }
+                    self.panel_hits.push(HitRegion {
+                        rect: Rectangle::new((px + cx_btn, py + btn_y).into(), (20, btn_h).into()),
+                        action: UiAction::CloseWindow(target_idx),
+                        right_action: None,
+                        scroll_action: None,
+                        id: close_id,
+                    });
+                }
+
+                // Keep a constant hit-ID stride per slot so expanding past `show_close`
+                // never shifts downstream app or tray hit IDs mid-hover animation.
+                next_id += 2;
+                sx += each_w + gap;
             }
         }
 
-        let panel_bytes = std::mem::take(&mut self.panel_pixels);
+        let mut panel_bytes = std::mem::take(&mut self.panel_pixels);
+        if dim_q > 0 {
+            let keep = (1.0 - (dim_q as f32 * 0.05)).clamp(0.28, 1.0);
+            for px_rgba in panel_bytes.chunks_exact_mut(4) {
+                if px_rgba[3] > 0 {
+                    px_rgba[0] = ((px_rgba[0] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+                    px_rgba[1] = ((px_rgba[1] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+                    px_rgba[2] = ((px_rgba[2] as f32) * keep).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
         update_memory_buffer(&mut self.panel_buffer, &mut self.panel_buf_size, (pw, ph), &panel_bytes);
         self.panel_pixels = panel_bytes;
     }
@@ -2122,64 +4573,140 @@ impl ShellUi {
             )
         };
 
+        let anchors = self
+            .extra_panels
+            .values()
+            .find(|ep| ep.visible && panel_geo.contains(ep.rect.loc))
+            .map(|ep| ep.anchors)
+            .unwrap_or(PanelAnchors {
+                start: self.anchor_start,
+                taskview: self.anchor_taskview,
+                media: self.anchor_media,
+                vol: self.anchor_vol,
+                bri: self.anchor_bri,
+                net: self.anchor_net,
+                bt: self.anchor_bt,
+                control: self.anchor_control,
+                active: self.anchor_active,
+                notif: self.anchor_notif,
+                clock: self.anchor_clock,
+                power: self.anchor_power,
+            });
+
         let (pw, p_height, px, py) = match &self.active_popup {
             ActivePopup::None => return,
             ActivePopup::StartMenu => {
                 let w = 680.min(panel_geo.size.w - 24).max(360);
                 let h = 592.min(panel_geo.size.h - ph - 32).max(320);
-                (w, h, anchored_x(self.anchor_start, w), shelf_y(h))
+                (w, h, anchored_x(anchors.start, w), shelf_y(h))
             }
             ActivePopup::AudioMixer => {
-                let w = 490.min(panel_geo.size.w - 24).max(340);
-                let h = 580.min(panel_geo.size.h - ph - 32).max(340);
-                (w, h, anchored_x(self.anchor_vol, w), shelf_y(h))
+                let w = 520.min(panel_geo.size.w - 24).max(360);
+                let h = 528.min(panel_geo.size.h - ph - 32).max(360);
+                (w, h, anchored_x(anchors.vol, w), shelf_y(h))
             }
             ActivePopup::Brightness => {
-                let w = 320.min(panel_geo.size.w - 24).max(260);
-                let h = 216;
-                (w, h, anchored_x(self.anchor_bri, w), shelf_y(h))
+                let w = 344.min(panel_geo.size.w - 24).max(272);
+                let h = 276;
+                (w, h, anchored_x(anchors.bri, w), shelf_y(h))
             }
             ActivePopup::NetworkBt => {
-                let w = 348.min(panel_geo.size.w - 24).max(280);
-                let h = 248;
-                (w, h, anchored_x(self.anchor_net, w), shelf_y(h))
+                let w = 392.min(panel_geo.size.w - 24).max(320);
+                let has_connected = sys.wifi_enabled
+                    && !sys.network_label.eq_ignore_ascii_case("Offline")
+                    && !sys.network_label.eq_ignore_ascii_case("Net Off");
+                let visible_nets = sys
+                    .wifi_networks
+                    .iter()
+                    .filter(|n| !n.in_use)
+                    .count()
+                    .clamp(1, 5) as i32;
+                let base_h = 188
+                    + if has_connected { 66 } else { 0 }
+                    + if self.wifi_password_target.is_some() { 94 } else { 0 }
+                    + if !sys.wifi_status_msg.is_empty() { 26 } else { 0 }
+                    + if sys.wifi_enabled { visible_nets * 52 } else { 54 };
+                let h = base_h.min(panel_geo.size.h - ph - 32).max(260);
+                (w, h, anchored_x(anchors.net, w), shelf_y(h))
+            }
+            ActivePopup::Bluetooth => {
+                let w = 400.min(panel_geo.size.w - 24).max(316);
+                let bt_count = if !sys.bt_devices.is_empty() {
+                    sys.bt_devices.len()
+                } else {
+                    sys.bt_audio_devices.len()
+                };
+                let status_h = if !sys.bt_status_msg.is_empty() { 26 } else { 0 };
+                let prompt_h = match sys.bt_pairing_prompt.as_ref().map(|p| &p.kind) {
+                    Some(crate::system_ctrl::BtPairingPromptKind::ConfirmPasskey(_)) => 76,
+                    Some(_) => 94,
+                    None => 0,
+                };
+                let list_h = if !sys.bluetooth_on {
+                    52
+                } else if bt_count == 0 {
+                    52
+                } else {
+                    let visible = bt_count.min(4) as i32;
+                    let audio_bonus = sys.bt_audio_devices.len().min(2) as i32 * 34;
+                    visible * 50 + audio_bonus
+                };
+                let h = (176 + status_h + prompt_h + list_h)
+                    .min(panel_geo.size.h - ph - 32)
+                    .max(246);
+                (w, h, anchored_x(anchors.bt, w), shelf_y(h))
+            }
+            ActivePopup::MediaPlayer => {
+                let w = 368.min(panel_geo.size.w - 24).max(296);
+                let h = 258;
+                (w, h, anchored_x(anchors.media, w), shelf_y(h))
             }
             ActivePopup::QuickSettings => {
                 let w = 420.min(panel_geo.size.w - 24).max(320);
-                let base_h = if self.customize_quick_tiles { 676 } else { 516 };
+                let show_bt_strip = !self.customize_quick_tiles
+                    && (sys.bluetooth_on
+                        || !sys.bt_devices.is_empty()
+                        || !sys.bt_status_msg.is_empty());
+                let base_h = if self.customize_quick_tiles {
+                    710
+                } else if show_bt_strip {
+                    596
+                } else {
+                    550
+                };
                 let h = base_h.min(panel_geo.size.h - ph - 32).max(380);
-                (w, h, anchored_x(self.anchor_control, w), shelf_y(h))
+                (w, h, anchored_x(anchors.control, w), shelf_y(h))
             }
             ActivePopup::ActiveApps => {
                 let w = 472.min(panel_geo.size.w - 24).max(340);
                 let h = 532.min(panel_geo.size.h - ph - 32).max(320);
-                (w, h, anchored_x(self.anchor_active, w), shelf_y(h))
+                (w, h, anchored_x(anchors.active, w), shelf_y(h))
             }
             ActivePopup::CalendarClock => {
                 let w = 352.min(panel_geo.size.w - 24).max(300);
                 let h = 446.min(panel_geo.size.h - ph - 32).max(360);
-                (w, h, anchored_x(self.anchor_clock, w), shelf_y(h))
+                (w, h, anchored_x(anchors.clock, w), shelf_y(h))
             }
             ActivePopup::TaskView => {
                 let w = 900.min(popup_geo.size.w - 40).max(460);
-                let h = 560.min(popup_geo.size.h - ph - 48).max(340);
+                let h = 626.min(popup_geo.size.h - ph - 40).max(380);
                 let (cx, cy) = center_in_popup(w, h);
                 (w, h, cx, cy)
             }
             ActivePopup::ControlCenter => {
                 let w = 740.min(panel_geo.size.w - 24).max(480);
                 let h = 606.min(panel_geo.size.h - ph - 32).max(380);
-                (w, h, anchored_x(self.anchor_control, w), shelf_y(h))
+                (w, h, anchored_x(anchors.control, w), shelf_y(h))
             }
             ActivePopup::PowerMenu => {
                 let w = 236;
                 let h = 268;
-                (w, h, anchored_x(self.anchor_power, w), shelf_y(h))
+                (w, h, anchored_x(anchors.power, w), shelf_y(h))
             }
             ActivePopup::Notifications => {
                 let w = 456.min(panel_geo.size.w - 24).max(340);
                 let h = 610.min(panel_geo.size.h - ph - 32).max(360);
-                (w, h, anchored_x(self.anchor_notif, w), shelf_y(h))
+                (w, h, anchored_x(anchors.notif, w), shelf_y(h))
             }
             ActivePopup::AltTab => {
                 let w = 540.min(popup_geo.size.w - 40).max(320);
@@ -2195,31 +4722,63 @@ impl ShellUi {
                 (w, h, cx, cy)
             }
             ActivePopup::ReloadConfirm { .. } => {
-                let w = 568.min(popup_geo.size.w - 32).max(340);
-                let h = 304;
+                let w = 600.min(popup_geo.size.w - 32).max(360);
+                let rep = self.reload_report.as_ref();
+                let extra_rows = rep
+                    .map(|r| {
+                        r.unsaved_warnings.len().min(3)
+                            + usize::from(!r.running_games.is_empty())
+                            + usize::from(!r.all_checks_ok)
+                    })
+                    .unwrap_or(0) as i32;
+                let h = (268 + extra_rows * 30).min(popup_geo.size.h - 40);
+                let (cx, cy) = center_in_popup(w, h);
+                (w, h, cx, cy)
+            }
+            ActivePopup::UpdateAvailable => {
+                let w = 560.min(popup_geo.size.w - 32).max(360);
+                let h = 296;
+                let (cx, cy) = center_in_popup(w, h);
+                (w, h, cx, cy)
+            }
+            ActivePopup::UnresponsiveApp => {
+                let w = 480.min(popup_geo.size.w - 32).max(340);
+                let h = 232;
                 let (cx, cy) = center_in_popup(w, h);
                 (w, h, cx, cy)
             }
             ActivePopup::ContextMenu { target, pos } => {
-                let w = 256;
+                let w = 276;
                 let h = match target {
                     ContextTarget::Desktop => match self.context_submenu {
                         ContextSubmenu::Apps => 420,
-                        ContextSubmenu::Layout => 452,
+                        ContextSubmenu::Layout => 596,
                         _ => 326,
                     },
                     ContextTarget::TaskbarWindow(_) => match self.context_submenu {
-                        ContextSubmenu::WindowSnap => 492,
+                        ContextSubmenu::WindowSnap => 624,
                         ContextSubmenu::WindowWorkspace => 468,
                         _ => 370,
                     },
+                    ContextTarget::TaskbarPanel { tile_id } => {
+                        if tile_id.as_deref() == Some("float") {
+                            628
+                        } else if tile_id.is_some() {
+                            432
+                        } else {
+                            400
+                        }
+                    }
                     ContextTarget::Terminal => 178,
                     ContextTarget::LibraryApp(_) => match self.context_submenu {
                         ContextSubmenu::AppCategory => 472,
                         _ => 264,
                     },
                 };
-                let target_geo = if matches!(target, ContextTarget::TaskbarWindow(_)) {
+                let target_geo = if matches!(
+                    target,
+                    ContextTarget::TaskbarWindow(_) | ContextTarget::TaskbarPanel { .. }
+                ) {
                     panel_geo
                 } else {
                     popup_geo
@@ -2240,7 +4799,7 @@ impl ShellUi {
                         let max_y = (target_geo.loc.y + target_geo.size.h - h - bottom_pad).max(min_y);
                         pos.1.clamp(min_y, max_y)
                     }
-                    ContextTarget::TaskbarWindow(_) => shelf_y(h),
+                    ContextTarget::TaskbarWindow(_) | ContextTarget::TaskbarPanel { .. } => shelf_y(h),
                 };
                 (w, h, x, y)
             }
@@ -2292,7 +4851,7 @@ impl ShellUi {
             config.quick_panel_tiles.join(","),
         );
         let sig = format!(
-            "{:?}:{:?}:{:?}:{}x{}@{},{}:{}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "{:?}:{:?}:{:?}:{}x{}@{},{}:{}:{:?}:{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             self.active_popup,
             self.settings_tab,
             self.context_submenu,
@@ -2305,6 +4864,7 @@ impl ShellUi {
             cat_sig,
             self.app_scroll,
             self.selected_app_row,
+            self.newly_installed_app_ids.len(),
             self.alt_tab_index,
             apps.len(),
             tasks,
@@ -2351,8 +4911,43 @@ impl ShellUi {
                 self.notif_tab as u8,
                 self.notif_organizer_expanded,
                 format_args!(
-                    "{:?}-{}-{}",
-                    self.notif_reply_target, self.notif_reply_draft, config.notifications_dnd
+                    "{:?}-{}-{}-{}-{:?}-{}-{}-{}-{}-{}-{}-{}",
+                    self.notif_reply_target,
+                    self.notif_reply_draft,
+                    config.notifications_dnd,
+                    self.wifi_scroll,
+                    self.wifi_password_target,
+                    self.wifi_password_draft.len(),
+                    sys.wifi_scanning,
+                    sys.wifi_status_msg,
+                    self.bt_scroll,
+                    sys.bt_scanning,
+                    sys.bt_status_msg,
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        sys.bt_devices.len(),
+                        self.bt_pin_draft,
+                        sys.bt_devices
+                            .iter()
+                            .map(|d| format!(
+                                "{}:{}:{}:{:?}",
+                                d.mac, d.connected as u8, d.paired as u8, d.rssi
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        sys.bt_audio_devices
+                            .iter()
+                            .map(|a| format!(
+                                "{}:{}:{}",
+                                a.mac, a.active_mode, a.is_headset_hfp_active()
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        sys.bt_pairing_prompt
+                            .as_ref()
+                            .map(|p| format!("{}:{}:{:?}", p.id, p.mac, p.kind))
+                            .unwrap_or_default()
+                    )
                 ),
                 format_args!(
                     "{}-{}-{}-{}-{}-{}-{}:{}:{}:{}:{}",
@@ -2369,7 +4964,30 @@ impl ShellUi {
                     updates.local_update_ready,
                 ),
                 updates.checking,
-                updates.github_latest_tag.as_deref().unwrap_or("")
+                format!(
+                    "{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}",
+                    updates.github_latest_tag.as_deref().unwrap_or(""),
+                    config.audio_prevent_clipping,
+                    self.reload_report
+                        .as_ref()
+                        .map(|r| (r.generated_at_epoch, r.all_checks_ok, r.unsaved_warnings.len(), r.running_games.len())),
+                    self.unresponsive_app.clone(),
+                    updates.downloading,
+                    updates.download_verified,
+                    updates.install_in_progress,
+                    updates.install_error.as_deref().unwrap_or(""),
+                    sys.default_sink,
+                    sys.default_source,
+                    sys.dsp_target_sink.as_deref().unwrap_or(""),
+                    config.lock_screen_mode,
+                    format!(
+                        "{};{};{};{}",
+                        sys.sinks.iter().map(|s| format!("{}:{}:{}", s.name, s.volume_pct, s.muted as u8)).collect::<Vec<_>>().join(","),
+                        sys.sources.iter().map(|s| format!("{}:{}:{}", s.name, s.volume_pct, s.muted as u8)).collect::<Vec<_>>().join(","),
+                        sys.sink_inputs.len(),
+                        sys.source_outputs.len(),
+                    ),
+                )
             )
         );
         if sig == self.popup_signature && self.popup_buffer.is_some() {
@@ -2395,6 +5013,8 @@ impl ShellUi {
             ActivePopup::AudioMixer => self.draw_audio_mixer(&mut buf, pw, p_height, px, py, config, sys),
             ActivePopup::Brightness => self.draw_brightness_popup(&mut buf, pw, p_height, px, py, config, sys),
             ActivePopup::NetworkBt => self.draw_network_bt_popup(&mut buf, pw, p_height, px, py, config, sys),
+            ActivePopup::Bluetooth => self.draw_bluetooth_popup(&mut buf, pw, p_height, px, py, config, sys),
+            ActivePopup::MediaPlayer => self.draw_media_player_popup(&mut buf, pw, p_height, px, py, config, sys),
             ActivePopup::QuickSettings => self.draw_quick_settings(&mut buf, pw, p_height, px, py, config, sys),
             ActivePopup::ActiveApps => {
                 self.draw_active_apps(&mut buf, pw, p_height, px, py, config, tasks, sys)
@@ -2403,7 +5023,7 @@ impl ShellUi {
                 self.draw_calendar_clock(&mut buf, pw, p_height, px, py, config, clock_full_str)
             }
             ActivePopup::TaskView => {
-                self.draw_task_view(&mut buf, pw, p_height, px, py, config, ws_counts, global_windows)
+                self.draw_task_view(&mut buf, pw, p_height, px, py, config, ws_counts, tasks, global_windows)
             }
             ActivePopup::ControlCenter => {
                 self.draw_control_center(&mut buf, pw, p_height, px, py, config, sys, saved_banner)
@@ -2420,6 +5040,12 @@ impl ShellUi {
             }
             ActivePopup::ReloadConfirm { ref reason } => {
                 self.draw_reload_confirm(&mut buf, pw, p_height, px, py, config, reason)
+            }
+            ActivePopup::UpdateAvailable => {
+                self.draw_update_available(&mut buf, pw, p_height, px, py, config, updates)
+            }
+            ActivePopup::UnresponsiveApp => {
+                self.draw_unresponsive_app(&mut buf, pw, p_height, px, py, config)
             }
             ActivePopup::ContextMenu { target, .. } => {
                 self.draw_context_menu(&mut buf, pw, p_height, px, py, config, apps, tasks, &target)
@@ -2750,11 +5376,50 @@ impl ShellUi {
             h,
             20,
             y,
-            w - 40,
+            w - 210,
             "Switch Window (Alt+Tab / Click)",
             14.5,
             [244, 247, 255, 255],
         );
+        let scope_lbl = if config.alt_tab_current_monitor_only {
+            if self.active_alt_tab_output_name.is_empty() {
+                "Monitor Only".to_string()
+            } else {
+                format!("Mon: {}", self.active_alt_tab_output_name)
+            }
+        } else {
+            "All Monitors".to_string()
+        };
+        let scope_w = (self.painter.measure_text(&scope_lbl, 11.0) + 18).clamp(96, 170);
+        let scope_x = w - scope_w - 16;
+        let scope_hov = self.hovered_hit_id == Some(7099);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            scope_x,
+            y - 2,
+            scope_w,
+            24,
+            7,
+            if config.alt_tab_current_monitor_only {
+                [accent[0], accent[1], accent[2], if scope_hov { 245 } else { 210 }]
+            } else if scope_hov {
+                [48, 60, 92, 230]
+            } else {
+                [28, 36, 58, 220]
+            },
+        );
+        let stx = scope_x + (scope_w - self.painter.measure_text(&scope_lbl, 11.0)) / 2;
+        self.painter
+            .draw_text(buf, w, h, stx, y + 4, scope_w - 8, &scope_lbl, 11.0, [244, 248, 255, 255]);
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + scope_x, oy + y - 2).into(), (scope_w, 24).into()),
+            action: UiAction::ToggleAltTabMonitorScope,
+            right_action: None,
+            scroll_action: None,
+            id: 7099,
+        });
         y += 34;
 
         if global_windows.is_empty() {
@@ -2889,7 +5554,19 @@ impl ShellUi {
                     lay_exp,
                 ));
                 if lay_exp {
-                    items.push(("   · Cycle Layout Mode".into(), UiAction::CycleLayoutMode, false));
+                    let advice = advice_for_tasks(tasks, 1920, config.layout_mode);
+                    items.push((
+                        format!("   ★ Best Now: {}", advice.recommended_mode.label()),
+                        UiAction::SetLayoutMode(advice.recommended_mode),
+                        config.layout_mode == advice.recommended_mode,
+                    ));
+                    for mode in LayoutMode::ALL {
+                        items.push((
+                            format!("   · {}", mode.label()),
+                            UiAction::SetLayoutMode(mode),
+                            config.layout_mode == mode,
+                        ));
+                    }
                     items.push(("   · Next Wallpaper".into(), UiAction::CycleWallpaperPreset, false));
                     items.push(("   · Toggle Edge Snap".into(), UiAction::ToggleEdgeSnap, false));
                     items.push(("   · Audio Mixer".into(), UiAction::ToggleAudioMixer, false));
@@ -2946,6 +5623,12 @@ impl ShellUi {
                 if snap_exp {
                     items.push(("   · Snap Left Half".into(), UiAction::SnapWindow(*idx, SnapZone::LeftHalf), false));
                     items.push(("   · Snap Right Half".into(), UiAction::SnapWindow(*idx, SnapZone::RightHalf), false));
+                    items.push(("   · Snap Top Half".into(), UiAction::SnapWindow(*idx, SnapZone::TopHalf), false));
+                    items.push(("   · Snap Bottom Half".into(), UiAction::SnapWindow(*idx, SnapZone::BottomHalf), false));
+                    items.push(("   · Snap Top-Left Quarter".into(), UiAction::SnapWindow(*idx, SnapZone::TopLeft), false));
+                    items.push(("   · Snap Top-Right Quarter".into(), UiAction::SnapWindow(*idx, SnapZone::TopRight), false));
+                    items.push(("   · Snap Bottom-Left Quarter".into(), UiAction::SnapWindow(*idx, SnapZone::BottomLeft), false));
+                    items.push(("   · Snap Bottom-Right Quarter".into(), UiAction::SnapWindow(*idx, SnapZone::BottomRight), false));
                     items.push(("   · Toggle Floating".into(), UiAction::ToggleFloatWindow(*idx), false));
                     items.push(("   · Toggle Fullscreen".into(), UiAction::ToggleFullscreenWindow(*idx), false));
                 }
@@ -2962,6 +5645,124 @@ impl ShellUi {
                 }
                 items.push(("Send to Next Workspace".into(), UiAction::MoveWindowNextWs(*idx), false));
                 items.push(("Close Window".into(), UiAction::CloseWindow(*idx), false));
+            }
+            ContextTarget::TaskbarPanel { tile_id } => {
+                items.push((
+                    if self.taskbar_edit_mode {
+                        "🔒 Zablokuj pasek (Zakończ Drag & Drop)".into()
+                    } else {
+                        "🔓 Odblokuj pasek / Tryb edycji (Drag & Drop)".into()
+                    },
+                    UiAction::ToggleTaskbarEditMode,
+                    self.taskbar_edit_mode,
+                ));
+                if let Some(id) = tile_id {
+                    if id == "float" {
+                        let advice = advice_for_tasks(tasks, 1920, config.layout_mode);
+                        items.push((
+                            format!("★ Best Now: {}", advice.recommended_mode.label()),
+                            UiAction::SetLayoutMode(advice.recommended_mode),
+                            config.layout_mode == advice.recommended_mode,
+                        ));
+                        for mode in LayoutMode::ALL {
+                            items.push((
+                                format!("· {}", mode.label()),
+                                UiAction::SetLayoutMode(mode),
+                                config.layout_mode == mode,
+                            ));
+                        }
+                    }
+                    let lbl = quick_tile_label(id);
+                    items.push((
+                        format!("👁 Ukryj kafelek: {lbl}"),
+                        UiAction::ToggleTaskbarQuickTileVisible(id.clone()),
+                        false,
+                    ));
+                }
+                items.push((
+                    format!(
+                        "⇄ Wyrównanie aplikacji: {}",
+                        config.taskbar_app_alignment.short_label()
+                    ),
+                    UiAction::CycleTaskbarAppAlignment,
+                    false,
+                ));
+                items.push((
+                    format!(
+                        "✨ Rozwijanie: {}",
+                        match config.taskbar_expansion_mode {
+                            TaskbarExpansionMode::DynamicInline => "Dynamiczne",
+                            TaskbarExpansionMode::AnchoredPopover => "Kompaktowe",
+                        }
+                    ),
+                    UiAction::ToggleTaskbarExpansionMode,
+                    config.taskbar_expansion_mode == TaskbarExpansionMode::DynamicInline,
+                ));
+                items.push((
+                    format!(
+                        "▣ App Tiles: {}",
+                        match config.taskbar_app_tile_style {
+                            TaskbarAppTileStyle::Expanded => "Expanded Pills",
+                            TaskbarAppTileStyle::CompactSmart => "Compact Icons (Smart)",
+                        }
+                    ),
+                    UiAction::ToggleTaskbarAppTileStyle,
+                    config.taskbar_app_tile_style == TaskbarAppTileStyle::CompactSmart,
+                ));
+                items.push((
+                    format!(
+                        "🖥 Multi-Monitor Bar: {}",
+                        match config.multi_monitor_taskbar {
+                            MultiMonitorTaskbarMode::PrimaryOnly => "Primary",
+                            MultiMonitorTaskbarMode::IndependentAll => "Same on All",
+                            MultiMonitorTaskbarMode::SpannedAcross => "Spanned Across",
+                        }
+                    ),
+                    UiAction::CycleMultiMonitorTaskbarMode,
+                    config.multi_monitor_taskbar != MultiMonitorTaskbarMode::PrimaryOnly,
+                ));
+                items.push((
+                    if config.taskbar_per_monitor_windows {
+                        "☑ Per-Monitor App Filter".into()
+                    } else {
+                        "☐ Per-Monitor App Filter".into()
+                    },
+                    UiAction::ToggleTaskbarPerMonitorWindows,
+                    config.taskbar_per_monitor_windows,
+                ));
+                items.push((
+                    if config.taskbar_single_tray {
+                        "☑ Tray Only on Rightmost Monitor".into()
+                    } else {
+                        "☐ Tray Only on Rightmost Monitor".into()
+                    },
+                    UiAction::ToggleTaskbarSingleTray,
+                    config.taskbar_single_tray,
+                ));
+                items.push((
+                    if config.taskbar_dynamic_width {
+                        "☑ Dynamic Width (Match Windows)".into()
+                    } else {
+                        "☐ Dynamic Width (Match Windows)".into()
+                    },
+                    UiAction::ToggleTaskbarDynamicWidth,
+                    config.taskbar_dynamic_width,
+                ));
+                items.push((
+                    "🧩 Dostosuj i odkryj ukryte kafelki...".into(),
+                    UiAction::OpenQuickTileCustomizer,
+                    false,
+                ));
+                items.push((
+                    "🔄 Przywróć domyślne kafelki paska".into(),
+                    UiAction::ResetTaskbarQuickTiles,
+                    false,
+                ));
+                items.push((
+                    "⚙ Ustawienia systemowe...".into(),
+                    UiAction::LaunchSystemSettings,
+                    false,
+                ));
             }
             ContextTarget::Terminal => {
                 items.push(("Copy Selected Text".into(), UiAction::TerminalCopyPrimary, false));
@@ -3106,10 +5907,31 @@ impl ShellUi {
         self.draw_close_btn(buf, w, h, ox, oy, y - 2, &mut hit_id);
         y += 34;
 
-        fill_rounded_rect(buf, w, h, 14, y, w - 28, 66, 10, [20, 26, 44, 220]);
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 74, 10, [20, 26, 44, 220]);
         let bri_lbl = format!("Brightness {}%", sys.brightness_pct);
         self.painter
-            .draw_text(buf, w, h, 24, y + 10, 180, &bri_lbl, 13.0, [242, 220, 152, 255]);
+            .draw_text(buf, w, h, 24, y + 9, 140, &bri_lbl, 13.0, [242, 220, 152, 255]);
+        let dyn_telem = if config.dynamic_brightness_mode.is_active() {
+            format!(
+                "APL {}% · Save ~{}%",
+                self.display_telemetry.dynamic_scene_apl_pct,
+                self.display_telemetry.dynamic_power_saved_pct
+            )
+        } else {
+            format!("Stage: {}", self.display_telemetry.idle_dim_stage_label)
+        };
+        let dw = self.painter.measure_text(&dyn_telem, 10.5);
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            (w - 24 - dw).max(160),
+            y + 11,
+            150,
+            &dyn_telem,
+            10.5,
+            [140, 212, 184, 240],
+        );
         self.draw_slider(
             buf,
             w,
@@ -3126,7 +5948,7 @@ impl ShellUi {
             SliderTarget::Brightness,
             &mut hit_id,
         );
-        y += 76;
+        y += 82;
 
         let mut bx = 14;
         let preset_w = (w - 28 - 18) / 4;
@@ -3164,7 +5986,67 @@ impl ShellUi {
             hit_id += 1;
             bx += preset_w + 6;
         }
-        y += 38;
+        y += 36;
+
+        let half_w = (w - 34) / 2;
+        let dyn_tiles = [
+            (
+                config.dynamic_brightness_mode.short_label(),
+                config.dynamic_brightness_mode.is_active(),
+                UiAction::CycleDynamicBrightnessMode,
+            ),
+            (
+                if config.va_burnin_guard {
+                    "VA Guard: ON"
+                } else {
+                    "VA Guard: OFF"
+                },
+                config.va_burnin_guard,
+                UiAction::ToggleVaBurnInGuard,
+            ),
+        ];
+        for (i, (lbl, on, act)) in dyn_tiles.into_iter().enumerate() {
+            let tx_x = 14 + i as i32 * (half_w + 6);
+            let hovered = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                tx_x,
+                y,
+                half_w,
+                28,
+                7,
+                if on {
+                    [accent[0], accent[1], accent[2], if hovered { 235 } else { 195 }]
+                } else if hovered {
+                    [44, 56, 86, 225]
+                } else {
+                    [26, 34, 54, 215]
+                },
+            );
+            let tw = self.painter.measure_text(lbl, 11.0);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                tx_x + (half_w - tw) / 2,
+                y + 8,
+                half_w - 8,
+                lbl,
+                11.0,
+                [242, 246, 255, 255],
+            );
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + tx_x, oy + y).into(), (half_w, 28).into()),
+                action: act,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+        }
+        y += 36;
 
         let hovered = self.hovered_hit_id == Some(hit_id);
         fill_rounded_rect(
@@ -3198,6 +6080,37 @@ impl ShellUi {
         });
     }
 
+    fn draw_wifi_signal_bars(
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        x: i32,
+        base_y: i32,
+        signal: u8,
+        active_col: [u8; 4],
+    ) {
+        let level = if signal >= 82 {
+            4
+        } else if signal >= 58 {
+            3
+        } else if signal >= 34 {
+            2
+        } else {
+            1
+        };
+        for bar in 0..4 {
+            let bh = 4 + bar * 3;
+            let bx = x + bar * 4;
+            let by = base_y - bh;
+            let col = if (bar + 1) <= level {
+                active_col
+            } else {
+                [82, 96, 128, 120]
+            };
+            fill_rounded_rect(buf, w, h, bx, by, 3, bh, 1, col);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_network_bt_popup(
         &mut self,
@@ -3212,80 +6125,1498 @@ impl ShellUi {
         let accent = config.accent_rgb();
         let mut hit_id = 9200usize;
         let mut y = 14;
+
+        self.painter.draw_text_monochrome(
+            buf,
+            w,
+            h,
+            18,
+            y + 1,
+            20,
+            "\u{1F4F6}\u{FE0E}",
+            14.0,
+            if sys.wifi_enabled {
+                [accent[0], accent[1], accent[2], 255]
+            } else {
+                [142, 156, 186, 220]
+            },
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            40,
+            y,
+            200,
+            "Wi-Fi & Internet",
+            15.5,
+            [244, 247, 255, 255],
+        );
+
+        let scan_lbl = if sys.wifi_scanning {
+            "Scanning..."
+        } else {
+            "Scan"
+        };
+        let scan_w = if sys.wifi_scanning { 84 } else { 58 };
+        let scan_x = w - 42 - scan_w - 8;
+        let scan_hov = self.hovered_hit_id == Some(hit_id);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            scan_x,
+            y - 2,
+            scan_w,
+            24,
+            7,
+            if scan_hov {
+                [accent[0], accent[1], accent[2], 215]
+            } else {
+                [28, 36, 58, 225]
+            },
+        );
+        let stx = scan_x + (scan_w - self.painter.measure_text(scan_lbl, 11.5)) / 2;
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            stx,
+            y + 4,
+            scan_w - 6,
+            scan_lbl,
+            11.5,
+            [236, 244, 255, 255],
+        );
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + scan_x, oy + y - 2).into(), (scan_w, 24).into()),
+            action: UiAction::ScanWifi,
+            right_action: None,
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+
+        self.draw_close_btn(buf, w, h, ox, oy, y - 2, &mut hit_id);
+        y += 34;
+
+        // 1. ChromeOS-style Master Wi-Fi Toggle Row
+        let is_connected = sys.wifi_enabled
+            && !sys.network_label.eq_ignore_ascii_case("Offline")
+            && !sys.network_label.eq_ignore_ascii_case("Net Off");
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 48, 11, [20, 26, 44, 225]);
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            26,
+            y + 8,
+            w - 116,
+            "Wi-Fi",
+            13.5,
+            [244, 247, 255, 255],
+        );
+        let sub_status = if !sys.wifi_enabled {
+            "Turned off"
+        } else if is_connected {
+            sys.network_label.as_str()
+        } else if sys.wifi_scanning {
+            "Scanning nearby networks..."
+        } else {
+            "Disconnected · Select a network"
+        };
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            26,
+            y + 27,
+            w - 116,
+            sub_status,
+            11.0,
+            if is_connected {
+                [108, 232, 178, 245]
+            } else {
+                [150, 166, 200, 225]
+            },
+        );
+        let sw_x = w - 74;
+        let sw_y = y + 12;
+        let sw_hov = self.hovered_hit_id == Some(hit_id);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            sw_x,
+            sw_y,
+            48,
+            24,
+            12,
+            if sys.wifi_enabled {
+                [accent[0], accent[1], accent[2], if sw_hov { 255 } else { 228 }]
+            } else if sw_hov {
+                [66, 78, 108, 235]
+            } else {
+                [46, 54, 78, 225]
+            },
+        );
+        let thumb_x = if sys.wifi_enabled { sw_x + 26 } else { sw_x + 4 };
+        fill_circle(buf, w, h, thumb_x + 9, sw_y + 12, 8, [248, 250, 255, 255]);
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + sw_x, oy + sw_y).into(), (48, 24).into()),
+            action: UiAction::ToggleWifi,
+            right_action: None,
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+        y += 56;
+
+        if !sys.wifi_status_msg.is_empty() {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 22, 6, [44, 34, 52, 225]);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                22,
+                y + 5,
+                w - 44,
+                &sys.wifi_status_msg,
+                10.5,
+                [248, 186, 152, 255],
+            );
+            y += 26;
+        }
+
+        // 2. Active Connected Network Hero Card
+        let active_net = sys.wifi_networks.iter().find(|n| n.in_use);
+        if is_connected {
+            let active_ssid = active_net
+                .map(|n| n.ssid.as_str())
+                .unwrap_or(sys.network_label.as_str());
+            let active_sig = active_net.map(|n| n.signal).unwrap_or(82);
+            let active_sec = active_net.map(|n| n.security.as_str()).unwrap_or("Connected");
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                14,
+                y,
+                w - 28,
+                58,
+                11,
+                [accent[0] / 3 + 12, accent[1] / 3 + 16, accent[2] / 3 + 28, 232],
+            );
+            stroke_rounded_rect(
+                buf,
+                w,
+                h,
+                14,
+                y,
+                w - 28,
+                58,
+                11,
+                1,
+                [accent[0], accent[1], accent[2], 175],
+            );
+            Self::draw_wifi_signal_bars(buf, w, h, 24, y + 36, active_sig, [118, 238, 182, 255]);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                48,
+                y + 11,
+                w - 178,
+                active_ssid,
+                13.5,
+                [248, 251, 255, 255],
+            );
+            let detail = format!("Connected · {active_sig}% · {active_sec}");
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                48,
+                y + 31,
+                w - 178,
+                &detail,
+                11.0,
+                [170, 224, 202, 240],
+            );
+            let dis_x = w - 102;
+            let dis_hov = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                dis_x,
+                y + 16,
+                78,
+                26,
+                7,
+                if dis_hov { [186, 68, 86, 235] } else { [36, 44, 68, 225] },
+            );
+            let dtx = dis_x + (78 - self.painter.measure_text("Disconnect", 11.0)) / 2;
+            self.painter
+                .draw_text(buf, w, h, dtx, y + 23, 72, "Disconnect", 11.0, [242, 246, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + dis_x, oy + y + 16).into(), (78, 26).into()),
+                action: UiAction::DisconnectWifi(active_ssid.to_string()),
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+            y += 66;
+        }
+
+        // 3. Inline Password Prompt (for connecting to a protected non-saved network)
+        if let Some(ref target_ssid) = self.wifi_password_target.clone() {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 86, 11, [24, 34, 58, 240]);
+            stroke_rounded_rect(
+                buf,
+                w,
+                h,
+                14,
+                y,
+                w - 28,
+                86,
+                11,
+                1,
+                [accent[0], accent[1], accent[2], 210],
+            );
+            let title = format!("Password for {target_ssid}");
+            self.painter
+                .draw_text(buf, w, h, 24, y + 8, w - 48, &title, 12.0, [242, 247, 255, 255]);
+
+            fill_rounded_rect(buf, w, h, 24, y + 28, w - 48, 24, 6, [12, 16, 30, 240]);
+            if self.wifi_password_draft.is_empty() {
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    32,
+                    y + 34,
+                    w - 64,
+                    "Type passphrase & press Enter...",
+                    11.0,
+                    [132, 148, 180, 220],
+                );
+            } else {
+                let dots: String = "•".repeat(self.wifi_password_draft.chars().count().min(28));
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    32,
+                    y + 34,
+                    w - 64,
+                    &dots,
+                    12.0,
+                    [246, 250, 255, 255],
+                );
+            }
+
+            let con_hov = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                w - 102,
+                y + 57,
+                78,
+                22,
+                6,
+                if con_hov {
+                    [accent[0], accent[1], accent[2], 250]
+                } else {
+                    [accent[0], accent[1], accent[2], 215]
+                },
+            );
+            let ctx = (w - 102) + (78 - self.painter.measure_text("Connect", 11.0)) / 2;
+            self.painter
+                .draw_text(buf, w, h, ctx, y + 62, 70, "Connect", 11.0, [250, 252, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + w - 102, oy + y + 57).into(), (78, 22).into()),
+                action: UiAction::SubmitWifiPassword,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+
+            let can_hov = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                w - 178,
+                y + 57,
+                68,
+                22,
+                6,
+                if can_hov { [58, 70, 102, 235] } else { [34, 42, 64, 220] },
+            );
+            let catx = (w - 178) + (68 - self.painter.measure_text("Cancel", 11.0)) / 2;
+            self.painter
+                .draw_text(buf, w, h, catx, y + 62, 60, "Cancel", 11.0, [226, 234, 252, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + w - 178, oy + y + 57).into(), (68, 22).into()),
+                action: UiAction::CancelWifiPassword,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+            y += 94;
+        }
+
+        // 4. Available Wi-Fi Networks List
+        let footer_h = 44;
+        let available: Vec<&crate::system_ctrl::WifiNetwork> = sys
+            .wifi_networks
+            .iter()
+            .filter(|n| !n.in_use)
+            .collect();
         self.painter.draw_text(
             buf,
             w,
             h,
             18,
             y,
-            240,
-            "Network & Bluetooth",
-            15.0,
-            [244, 247, 255, 255],
+            w - 36,
+            &format!("Available Networks ({})", available.len()),
+            11.5,
+            [162, 178, 212, 235],
         );
-        self.draw_close_btn(buf, w, h, ox, oy, y - 2, &mut hit_id);
-        y += 36;
+        y += 20;
 
-        let rows = [
-            (
-                format!("Wi-Fi: {}", sys.network_label),
-                if sys.wifi_enabled { "ON" } else { "OFF" },
-                sys.wifi_enabled,
-                UiAction::ToggleWifi,
-            ),
-            (
-                "Bluetooth Radio".to_string(),
-                if sys.bluetooth_on { "ON" } else { "OFF" },
-                sys.bluetooth_on,
-                UiAction::ToggleBluetooth,
-            ),
-        ];
-        for (lbl, state_txt, on, act) in rows {
-            fill_rounded_rect(buf, w, h, 14, y, w - 28, 42, 9, [20, 26, 44, 220]);
-            self.painter
-                .draw_text(buf, w, h, 24, y + 13, w - 124, &lbl, 12.5, [236, 242, 255, 255]);
-            let bx = w - 82;
+        let list_h = (h - y - footer_h - 8).max(48);
+        let row_h = 50;
+        let visible_rows = (list_h / row_h).max(1) as usize;
+        let max_scroll = available.len().saturating_sub(visible_rows);
+        if self.wifi_scroll > max_scroll {
+            self.wifi_scroll = max_scroll;
+        }
+
+        if !sys.wifi_enabled {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 44, 9, [18, 24, 40, 190]);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                26,
+                y + 15,
+                w - 52,
+                "Enable Wi-Fi above to view nearby networks",
+                12.0,
+                [150, 165, 198, 225],
+            );
+        } else if available.is_empty() {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 44, 9, [18, 24, 40, 190]);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                26,
+                y + 15,
+                w - 52,
+                if sys.wifi_scanning {
+                    "Searching for nearby Wi-Fi networks..."
+                } else {
+                    "No other Wi-Fi networks found (click Scan)"
+                },
+                12.0,
+                [158, 174, 206, 225],
+            );
+        } else {
+            for (vis_idx, net) in available
+                .iter()
+                .skip(self.wifi_scroll)
+                .take(visible_rows)
+                .enumerate()
+            {
+                let ry = y + (vis_idx as i32) * row_h;
+                let row_hov = self.hovered_hit_id == Some(hit_id);
+                let row_bg = if row_hov {
+                    [accent[0] / 3 + 22, accent[1] / 3 + 28, accent[2] / 3 + 46, 235]
+                } else {
+                    [20, 26, 44, 210]
+                };
+                fill_rounded_rect(buf, w, h, 14, ry, w - 28, 44, 9, row_bg);
+
+                Self::draw_wifi_signal_bars(
+                    buf,
+                    w,
+                    h,
+                    24,
+                    ry + 28,
+                    net.signal,
+                    [222, 234, 255, 255],
+                );
+                let is_open = net.security.eq_ignore_ascii_case("Open") || net.security.is_empty();
+                let title_str = if !is_open {
+                    format!("🔒︎ {}", net.ssid)
+                } else {
+                    net.ssid.clone()
+                };
+                let right_pad = if net.saved { 126 } else { 96 };
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    48,
+                    ry + 7,
+                    w - 48 - right_pad,
+                    &title_str,
+                    12.5,
+                    [242, 246, 255, 255],
+                );
+                let sub = if net.saved {
+                    format!("Saved · {}% · {}", net.signal, net.security)
+                } else {
+                    format!("{}% · {}", net.signal, net.security)
+                };
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    48,
+                    ry + 24,
+                    w - 48 - right_pad,
+                    &sub,
+                    10.5,
+                    if net.saved {
+                        [134, 206, 244, 235]
+                    } else {
+                        [148, 162, 196, 225]
+                    },
+                );
+
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + 14, oy + ry).into(), (w - 28 - if net.saved { 34 } else { 0 }, 44).into()),
+                    action: UiAction::SelectWifiNetwork(net.ssid.clone()),
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+                hit_id += 1;
+
+                if net.saved {
+                    let fx = w - 46;
+                    let f_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        fx,
+                        ry + 10,
+                        24,
+                        24,
+                        6,
+                        if f_hov { [186, 68, 86, 230] } else { [34, 42, 66, 215] },
+                    );
+                    self.painter
+                        .draw_text(buf, w, h, fx + 7, ry + 15, 16, "✕", 11.0, [224, 232, 248, 255]);
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + fx, oy + ry + 10).into(), (24, 24).into()),
+                        action: UiAction::ForgetWifi(net.ssid.clone()),
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+                }
+            }
+        }
+
+        // 5. ChromeOS Footer Strip (Bluetooth, nm-connection-editor, Velox Settings)
+        let fy = h - footer_h;
+        fill_rounded_rect(buf, w, h, 14, fy, w - 28, 1, 0, [68, 88, 132, 110]);
+        let btn_w = (w - 40) / 3;
+        let bt_lbl = if sys.bluetooth_on { "BT: ON" } else { "Bluetooth" };
+        for (i, (label, act)) in [
+            (bt_lbl, UiAction::ToggleBluetoothPopup),
+            ("Advanced", UiAction::OpenNetworkEditor),
+            ("Settings", UiAction::LaunchSystemSettings),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bx = 14 + i as i32 * (btn_w + 6);
             let hovered = self.hovered_hit_id == Some(hit_id);
             fill_rounded_rect(
                 buf,
                 w,
                 h,
                 bx,
-                y + 8,
-                56,
-                26,
-                7,
-                if on {
-                    [accent[0], accent[1], accent[2], if hovered { 250 } else { 220 }]
-                } else if hovered {
-                    [50, 62, 92, 225]
-                } else {
-                    [34, 42, 64, 215]
-                },
+                fy + 8,
+                btn_w,
+                28,
+                8,
+                if hovered { [accent[0], accent[1], accent[2], 225] } else { [26, 34, 56, 220] },
             );
-            let tx = bx + (56 - self.painter.measure_text(state_txt, 11.5)) / 2;
+            let tx = bx + (btn_w - self.painter.measure_text(label, 11.5)) / 2;
             self.painter
-                .draw_text(buf, w, h, tx, y + 15, 48, state_txt, 11.5, [246, 248, 255, 255]);
+                .draw_text(buf, w, h, tx, fy + 16, btn_w - 6, label, 11.5, [236, 242, 255, 255]);
             self.popup_hits.push(HitRegion {
-                rect: Rectangle::new((ox + bx, oy + y + 8).into(), (56, 26).into()),
+                rect: Rectangle::new((ox + bx, oy + fy + 8).into(), (btn_w, 28).into()),
                 action: act,
                 right_action: None,
                 scroll_action: None,
                 id: hit_id,
             });
             hit_id += 1;
-            y += 48;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bluetooth_popup(
+        &mut self,
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        ox: i32,
+        oy: i32,
+        config: &Config,
+        sys: &SystemSnapshot,
+    ) {
+        let accent = config.accent_rgb();
+        let mut hit_id = 9240usize;
+        let mut y = 14;
+        self.painter.draw_text_monochrome(
+            buf,
+            w,
+            h,
+            18,
+            y + 1,
+            20,
+            if sys.bluetooth_on && !sys.bluetooth_connected_device.is_empty() {
+                "\u{1F3A7}\u{FE0E}"
+            } else {
+                "\u{1F517}\u{FE0E}"
+            },
+            14.0,
+            if sys.bluetooth_on {
+                [accent[0], accent[1], accent[2], 255]
+            } else {
+                [142, 156, 186, 220]
+            },
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            40,
+            y,
+            175,
+            "Bluetooth",
+            15.5,
+            [244, 247, 255, 255],
+        );
+        let scan_lbl = if sys.bt_scanning { "Scanning..." } else { "Scan" };
+        let scan_w = if sys.bt_scanning { 84 } else { 58 };
+        let scan_x = w - 42 - scan_w - 8;
+        let scan_hov = self.hovered_hit_id == Some(hit_id);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            scan_x,
+            y - 2,
+            scan_w,
+            24,
+            7,
+            if scan_hov {
+                [accent[0], accent[1], accent[2], 215]
+            } else {
+                [28, 36, 58, 225]
+            },
+        );
+        let stx = scan_x + (scan_w - self.painter.measure_text(scan_lbl, 11.5)) / 2;
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            stx,
+            y + 4,
+            scan_w - 6,
+            scan_lbl,
+            11.5,
+            [236, 244, 255, 255],
+        );
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + scan_x, oy + y - 2).into(), (scan_w, 24).into()),
+            action: UiAction::ScanBluetooth,
+            right_action: None,
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+
+        self.draw_close_btn(buf, w, h, ox, oy, y - 2, &mut hit_id);
+        y += 34;
+
+        // 1. Master Bluetooth Power Row
+        let bt_connected = sys.bluetooth_on && !sys.bluetooth_connected_device.is_empty();
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 48, 11, [20, 26, 44, 225]);
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            26,
+            y + 8,
+            w - 116,
+            "Bluetooth Radio",
+            13.5,
+            [244, 247, 255, 255],
+        );
+        let status_lbl = if !sys.bluetooth_on {
+            "Turned off · Click ON to enable".to_string()
+        } else if bt_connected {
+            format!("Connected · {}", sys.bluetooth_connected_device)
+        } else if sys.bt_scanning {
+            "Scanning nearby Bluetooth devices...".to_string()
+        } else {
+            "Ready · Select a device below".to_string()
+        };
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            26,
+            y + 27,
+            w - 116,
+            &status_lbl,
+            11.0,
+            if bt_connected {
+                [108, 232, 178, 245]
+            } else if sys.bluetooth_on {
+                [150, 190, 248, 235]
+            } else {
+                [150, 166, 200, 225]
+            },
+        );
+        let bx = w - 74;
+        let hovered = self.hovered_hit_id == Some(hit_id);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            bx,
+            y + 12,
+            52,
+            24,
+            12,
+            if sys.bluetooth_on {
+                [accent[0], accent[1], accent[2], if hovered { 250 } else { 225 }]
+            } else if hovered {
+                [50, 62, 92, 225]
+            } else {
+                [34, 42, 64, 220]
+            },
+        );
+        let state_txt = if sys.bluetooth_on { "ON" } else { "OFF" };
+        let tx = bx + (52 - self.painter.measure_text(state_txt, 11.0)) / 2;
+        self.painter
+            .draw_text(buf, w, h, tx, y + 18, 44, state_txt, 11.0, [246, 248, 255, 255]);
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + bx, oy + y + 12).into(), (52, 24).into()),
+            action: UiAction::ToggleBluetooth,
+            right_action: None,
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+        y += 56;
+
+        if !sys.bt_status_msg.is_empty() {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 22, 6, [38, 48, 76, 225]);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                22,
+                y + 5,
+                w - 44,
+                &sys.bt_status_msg,
+                10.5,
+                [244, 212, 134, 245],
+            );
+            y += 26;
         }
 
-        let half_w = (w - 34) / 2;
+        // 1.5. Interactive Bluetooth PIN / Passkey / Confirmation Prompt
+        if let Some(ref prompt) = sys.bt_pairing_prompt.clone() {
+            match &prompt.kind {
+                crate::system_ctrl::BtPairingPromptKind::ConfirmPasskey(passkey) => {
+                    fill_rounded_rect(buf, w, h, 14, y, w - 28, 70, 11, [24, 36, 62, 242]);
+                    stroke_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        14,
+                        y,
+                        w - 28,
+                        70,
+                        11,
+                        1,
+                        [accent[0], accent[1], accent[2], 220],
+                    );
+                    let hdr = format!("Confirm Pairing · {}", prompt.device_name);
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        24,
+                        y + 7,
+                        w - 48,
+                        &hdr,
+                        11.5,
+                        [242, 247, 255, 255],
+                    );
+                    let code_line = format!("PIN / Passkey: {passkey}");
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        24,
+                        y + 25,
+                        w - 48,
+                        &code_line,
+                        13.0,
+                        [114, 238, 184, 255],
+                    );
+
+                    let dec_x = w - 168;
+                    let dec_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        dec_x,
+                        y + 44,
+                        64,
+                        20,
+                        6,
+                        if dec_hov { [186, 68, 86, 240] } else { [42, 50, 74, 230] },
+                    );
+                    let dtx = dec_x + (64 - self.painter.measure_text("Decline", 10.0)) / 2;
+                    self.painter
+                        .draw_text(buf, w, h, dtx, y + 48, 56, "Decline", 10.0, [244, 247, 255, 255]);
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + dec_x, oy + y + 44).into(), (64, 20).into()),
+                        action: UiAction::RespondBluetoothPairing {
+                            prompt_id: prompt.id,
+                            accepted: false,
+                            input: None,
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+
+                    let acc_x = w - 98;
+                    let acc_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        acc_x,
+                        y + 44,
+                        74,
+                        20,
+                        6,
+                        if acc_hov {
+                            [accent[0], accent[1], accent[2], 250]
+                        } else {
+                            [accent[0], accent[1], accent[2], 220]
+                        },
+                    );
+                    let atx = acc_x + (74 - self.painter.measure_text("Confirm", 10.0)) / 2;
+                    self.painter
+                        .draw_text(buf, w, h, atx, y + 48, 66, "Confirm", 10.0, [250, 252, 255, 255]);
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + acc_x, oy + y + 44).into(), (74, 20).into()),
+                        action: UiAction::RespondBluetoothPairing {
+                            prompt_id: prompt.id,
+                            accepted: true,
+                            input: None,
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+                    y += 76;
+                }
+                crate::system_ctrl::BtPairingPromptKind::EnterPin
+                | crate::system_ctrl::BtPairingPromptKind::EnterPasskey => {
+                    fill_rounded_rect(buf, w, h, 14, y, w - 28, 88, 11, [24, 36, 62, 242]);
+                    stroke_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        14,
+                        y,
+                        w - 28,
+                        88,
+                        11,
+                        1,
+                        [accent[0], accent[1], accent[2], 220],
+                    );
+                    let kind_lbl = if matches!(
+                        prompt.kind,
+                        crate::system_ctrl::BtPairingPromptKind::EnterPin
+                    ) {
+                        "Enter PIN"
+                    } else {
+                        "Enter Passkey"
+                    };
+                    let hdr = format!("{kind_lbl} · {}", prompt.device_name);
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        24,
+                        y + 8,
+                        w - 48,
+                        &hdr,
+                        11.5,
+                        [242, 247, 255, 255],
+                    );
+
+                    fill_rounded_rect(buf, w, h, 24, y + 28, w - 48, 24, 6, [12, 16, 30, 240]);
+                    if self.bt_pin_draft.is_empty() {
+                        self.painter.draw_text(
+                            buf,
+                            w,
+                            h,
+                            32,
+                            y + 34,
+                            w - 64,
+                            "Type PIN / passkey & press Enter...",
+                            10.5,
+                            [132, 148, 180, 220],
+                        );
+                    } else {
+                        self.painter.draw_text(
+                            buf,
+                            w,
+                            h,
+                            32,
+                            y + 34,
+                            w - 64,
+                            &self.bt_pin_draft,
+                            12.0,
+                            [246, 250, 255, 255],
+                        );
+                    }
+
+                    for (qi, quick_pin) in ["0000", "1234"].into_iter().enumerate() {
+                        let qx = 24 + qi as i32 * 52;
+                        let q_hov = self.hovered_hit_id == Some(hit_id);
+                        fill_rounded_rect(
+                            buf,
+                            w,
+                            h,
+                            qx,
+                            y + 58,
+                            46,
+                            22,
+                            6,
+                            if q_hov { [48, 62, 96, 235] } else { [32, 42, 68, 225] },
+                        );
+                        let qtx = qx + (46 - self.painter.measure_text(quick_pin, 10.0)) / 2;
+                        self.painter.draw_text(
+                            buf,
+                            w,
+                            h,
+                            qtx,
+                            y + 63,
+                            40,
+                            quick_pin,
+                            10.0,
+                            [230, 240, 255, 255],
+                        );
+                        self.popup_hits.push(HitRegion {
+                            rect: Rectangle::new((ox + qx, oy + y + 58).into(), (46, 22).into()),
+                            action: UiAction::RespondBluetoothPairing {
+                                prompt_id: prompt.id,
+                                accepted: true,
+                                input: Some(quick_pin.to_string()),
+                            },
+                            right_action: None,
+                            scroll_action: None,
+                            id: hit_id,
+                        });
+                        hit_id += 1;
+                    }
+
+                    let can_x = w - 160;
+                    let can_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        can_x,
+                        y + 58,
+                        60,
+                        22,
+                        6,
+                        if can_hov { [186, 68, 86, 240] } else { [40, 48, 72, 230] },
+                    );
+                    let ctx_cancel = can_x + (60 - self.painter.measure_text("Cancel", 10.0)) / 2;
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        ctx_cancel,
+                        y + 63,
+                        54,
+                        "Cancel",
+                        10.0,
+                        [244, 247, 255, 255],
+                    );
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + can_x, oy + y + 58).into(), (60, 22).into()),
+                        action: UiAction::RespondBluetoothPairing {
+                            prompt_id: prompt.id,
+                            accepted: false,
+                            input: None,
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+
+                    let sub_x = w - 94;
+                    let sub_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        sub_x,
+                        y + 58,
+                        70,
+                        22,
+                        6,
+                        if sub_hov {
+                            [accent[0], accent[1], accent[2], 250]
+                        } else {
+                            [accent[0], accent[1], accent[2], 220]
+                        },
+                    );
+                    let stx_pair = sub_x + (70 - self.painter.measure_text("Pair", 10.5)) / 2;
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        stx_pair,
+                        y + 63,
+                        62,
+                        "Pair",
+                        10.5,
+                        [250, 252, 255, 255],
+                    );
+                    let typed_pin = (!self.bt_pin_draft.trim().is_empty())
+                        .then(|| self.bt_pin_draft.trim().to_string());
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + sub_x, oy + y + 58).into(), (70, 22).into()),
+                        action: UiAction::RespondBluetoothPairing {
+                            prompt_id: prompt.id,
+                            accepted: true,
+                            input: typed_pin,
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+                    y += 94;
+                }
+            }
+        }
+
+        // 2. Scrollable Paired & Available Devices
+        let footer_h = 44;
+        let devices: Vec<crate::system_ctrl::BluetoothDevice> = if !sys.bt_devices.is_empty() {
+            sys.bt_devices.clone()
+        } else {
+            sys.bt_audio_devices
+                .iter()
+                .map(|a| crate::system_ctrl::BluetoothDevice {
+                    mac: a.mac.clone(),
+                    name: a.name.clone(),
+                    paired: true,
+                    connected: true,
+                    has_audio: a.has_audio,
+                    has_mic: a.has_mic,
+                    rssi: None,
+                })
+                .collect()
+        };
+
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            18,
+            y,
+            w - 36,
+            &format!("Devices ({})", devices.len()),
+            11.5,
+            [162, 178, 212, 235],
+        );
+        y += 20;
+
+        let list_bottom = h - footer_h - 6;
+        if !sys.bluetooth_on {
+            if y + 44 <= list_bottom {
+                fill_rounded_rect(buf, w, h, 14, y, w - 28, 44, 9, [18, 24, 40, 190]);
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    26,
+                    y + 15,
+                    w - 52,
+                    "Turn Bluetooth ON or click Scan to connect devices",
+                    11.5,
+                    [150, 165, 198, 225],
+                );
+            }
+        } else if devices.is_empty() {
+            if y + 44 <= list_bottom {
+                fill_rounded_rect(buf, w, h, 14, y, w - 28, 44, 9, [18, 24, 40, 190]);
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    26,
+                    y + 15,
+                    w - 52,
+                    if sys.bt_scanning {
+                        "Scanning for Bluetooth devices..."
+                    } else {
+                        "No paired or nearby devices yet (click Scan)"
+                    },
+                    11.5,
+                    [158, 174, 206, 225],
+                );
+            }
+        } else {
+            let max_scroll = devices.len().saturating_sub(1);
+            if self.bt_scroll > max_scroll {
+                self.bt_scroll = max_scroll;
+            }
+            for dev in devices.iter().skip(self.bt_scroll) {
+                let audio_dev = sys
+                    .bt_audio_devices
+                    .iter()
+                    .find(|a| a.mac.eq_ignore_ascii_case(&dev.mac));
+                let show_audio_modes = dev.connected
+                    && audio_dev.is_some_and(|a| a.has_audio || a.has_mic);
+                let row_h = if show_audio_modes { 78 } else { 44 };
+                if y + row_h > list_bottom {
+                    break;
+                }
+
+                let row_bg = if dev.connected {
+                    [22, 34, 58, 232]
+                } else {
+                    [20, 26, 44, 215]
+                };
+                fill_rounded_rect(buf, w, h, 14, y, w - 28, row_h, 9, row_bg);
+                if dev.connected {
+                    stroke_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        14,
+                        y,
+                        w - 28,
+                        row_h,
+                        9,
+                        1,
+                        [72, 226, 152, 165],
+                    );
+                }
+
+                let btn_w = if dev.connected { 78 } else { 68 };
+                let forget_w = if dev.paired && !dev.connected { 24 } else { 0 };
+                let right_reserved = btn_w + forget_w + 24;
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    24,
+                    y + 7,
+                    w - 24 - right_reserved,
+                    &dev.name,
+                    12.5,
+                    [242, 246, 255, 255],
+                );
+                let rssi_lbl = match dev.rssi {
+                    Some(r) if r >= -55 => Some(format!("Closest ({r} dBm)")),
+                    Some(r) if r >= -68 => Some(format!("Near ({r} dBm)")),
+                    Some(r) if r >= -80 => Some(format!("Fair ({r} dBm)")),
+                    Some(r) => Some(format!("Weak ({r} dBm)")),
+                    None => None,
+                };
+                let sub = if dev.connected {
+                    let base = if audio_dev.is_some_and(|a| a.is_headset_hfp_active()) {
+                        "Connected · Mic+Audio"
+                    } else if audio_dev.is_some_and(|a| a.has_audio) {
+                        "Connected · HD Audio"
+                    } else {
+                        "Connected"
+                    };
+                    if let Some(ref rl) = rssi_lbl {
+                        format!("{base} · {rl}")
+                    } else {
+                        base.to_string()
+                    }
+                } else if dev.paired {
+                    if let Some(ref rl) = rssi_lbl {
+                        format!("Paired · {rl}")
+                    } else {
+                        "Paired · Ready to connect".to_string()
+                    }
+                } else if let Some(ref rl) = rssi_lbl {
+                    format!("Nearby · {rl}")
+                } else {
+                    "Available · Pair & Connect".to_string()
+                };
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    24,
+                    y + 24,
+                    w - 24 - right_reserved,
+                    &sub,
+                    10.5,
+                    if dev.connected {
+                        [112, 232, 178, 240]
+                    } else if dev.paired {
+                        [142, 198, 244, 230]
+                    } else {
+                        [150, 164, 196, 215]
+                    },
+                );
+
+                let abx = w - 22 - forget_w - if forget_w > 0 { 6 } else { 0 } - btn_w;
+                let a_hov = self.hovered_hit_id == Some(hit_id);
+                fill_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    abx,
+                    y + 10,
+                    btn_w,
+                    24,
+                    6,
+                    if dev.connected {
+                        if a_hov { [186, 68, 86, 235] } else { [36, 44, 68, 225] }
+                    } else if a_hov {
+                        [accent[0], accent[1], accent[2], 245]
+                    } else {
+                        [accent[0], accent[1], accent[2], 200]
+                    },
+                );
+                let albl = if dev.connected { "Disconnect" } else { "Connect" };
+                let atx = abx + (btn_w - self.painter.measure_text(albl, 10.5)) / 2;
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    atx,
+                    y + 16,
+                    btn_w - 6,
+                    albl,
+                    10.5,
+                    [246, 249, 255, 255],
+                );
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + abx, oy + y + 10).into(), (btn_w, 24).into()),
+                    action: if dev.connected {
+                        UiAction::DisconnectBluetooth(dev.mac.clone())
+                    } else {
+                        UiAction::ConnectBluetooth(dev.mac.clone())
+                    },
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+                hit_id += 1;
+
+                if forget_w > 0 {
+                    let fx = w - 22 - forget_w;
+                    let f_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        fx,
+                        y + 10,
+                        forget_w,
+                        24,
+                        6,
+                        if f_hov { [186, 68, 86, 230] } else { [34, 42, 66, 215] },
+                    );
+                    self.painter
+                        .draw_text(buf, w, h, fx + 7, y + 15, 16, "✕", 11.0, [224, 232, 248, 255]);
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + fx, oy + y + 10).into(), (forget_w, 24).into()),
+                        action: UiAction::ForgetBluetooth(dev.mac.clone()),
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+                }
+
+                if show_audio_modes {
+                    if let Some(bt) = audio_dev {
+                        let mac_us = bt.mac.replace(':', "_").to_ascii_lowercase();
+                        let bt_pref = sys
+                            .bt_preferred_modes
+                            .get(&format!("bluez_output.{mac_us}"))
+                            .or_else(|| sys.bt_preferred_modes.get(&bt.mac.to_ascii_lowercase()))
+                            .map(String::as_str)
+                            .unwrap_or("auto");
+                        let modes: [(&str, &str, bool); 4] = [
+                            ("Auto", "auto", bt.has_audio && bt.has_mic),
+                            ("Mic+Audio", "mic_audio", bt.has_audio && bt.has_mic),
+                            ("HD Stereo", "audio_only", bt.has_audio),
+                            ("Mic Only", "mic_only", bt.has_mic),
+                        ];
+                        let mw = (w - 56) / 4;
+                        for (mi, (lbl, mode_key, avail)) in modes.into_iter().enumerate() {
+                            let mx = 22 + mi as i32 * (mw + 4);
+                            let active = if mode_key == "auto" {
+                                bt_pref == "auto"
+                            } else {
+                                bt.active_mode == mode_key
+                            };
+                            let bg = if !avail {
+                                [20, 26, 40, 140]
+                            } else if active {
+                                [accent[0], accent[1], accent[2], 235]
+                            } else if self.hovered_hit_id == Some(hit_id) {
+                                [44, 58, 92, 230]
+                            } else {
+                                [28, 38, 62, 220]
+                            };
+                            fill_rounded_rect(buf, w, h, mx, y + 44, mw, 24, 6, bg);
+                            let check = if active { "✓\u{FE0E} " } else { "" };
+                            let full_lbl = format!("{check}{lbl}");
+                            self.painter.draw_text(
+                                buf,
+                                w,
+                                h,
+                                mx + 5,
+                                y + 50,
+                                mw - 8,
+                                &full_lbl,
+                                9.5,
+                                if avail {
+                                    [242, 246, 255, 255]
+                                } else {
+                                    [122, 132, 158, 175]
+                                },
+                            );
+                            if avail {
+                                self.popup_hits.push(HitRegion {
+                                    rect: Rectangle::new((ox + mx, oy + y + 44).into(), (mw, 24).into()),
+                                    action: UiAction::ApplyBluetoothAudioMode {
+                                        mac: bt.mac.clone(),
+                                        name: bt.name.clone(),
+                                        mode: mode_key.to_string(),
+                                    },
+                                    right_action: None,
+                                    scroll_action: None,
+                                    id: hit_id,
+                                });
+                            }
+                            hit_id += 1;
+                        }
+                    }
+                }
+                y += row_h + 6;
+            }
+        }
+
+        // 3. Footer Strip (Blueman Manager & Full System Settings)
+        let fy = h - footer_h;
+        fill_rounded_rect(buf, w, h, 14, fy, w - 28, 1, 0, [68, 88, 132, 110]);
+        let btn_w = (w - 36) / 2;
         for (i, (label, act)) in [
-            ("Wi-Fi Manager", UiAction::OpenNetworkEditor),
-            ("Bluetooth App", UiAction::OpenBluetoothManager),
+            ("Blueman Manager", UiAction::OpenBluetoothManager),
+            ("System Settings", UiAction::LaunchSystemSettings),
         ]
         .into_iter()
         .enumerate()
         {
-            let bx = 14 + i as i32 * (half_w + 6);
+            let bbx = 14 + i as i32 * (btn_w + 8);
+            let f_hov = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                bbx,
+                fy + 8,
+                btn_w,
+                28,
+                7,
+                if f_hov { [46, 58, 90, 235] } else { [24, 32, 52, 220] },
+            );
+            let ftx = bbx + (btn_w - self.painter.measure_text(label, 11.0)) / 2;
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                ftx,
+                fy + 16,
+                btn_w - 8,
+                label,
+                11.0,
+                [234, 240, 255, 255],
+            );
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + bbx, oy + fy + 8).into(), (btn_w, 28).into()),
+                action: act,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_media_player_popup(
+        &mut self,
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        ox: i32,
+        oy: i32,
+        config: &Config,
+        sys: &SystemSnapshot,
+    ) {
+        let accent = config.accent_rgb();
+        let mut hit_id = 9260usize;
+        let mut y = 14;
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            18,
+            y,
+            210,
+            "🎵 Odtwarzacz multimediów",
+            15.0,
+            [244, 247, 255, 255],
+        );
+        if sys.media_players.len() > 1 {
+            let src_lbl = format!(
+                "Źródło ({}/{})",
+                sys.active_media_player + 1,
+                sys.media_players.len()
+            );
+            let sw = 98;
+            let sx = w - sw - 46;
+            let hovered = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                sx,
+                y - 2,
+                sw,
+                24,
+                7,
+                if hovered {
+                    [accent[0], accent[1], accent[2], 230]
+                } else {
+                    [28, 38, 64, 225]
+                },
+            );
+            let stx = sx + (sw - self.painter.measure_text(&src_lbl, 11.0)) / 2;
+            self.painter
+                .draw_text(buf, w, h, stx, y + 4, sw - 6, &src_lbl, 11.0, [242, 246, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + sx, oy + y - 2).into(), (sw, 24).into()),
+                action: UiAction::MediaCyclePlayer,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+        }
+        self.draw_close_btn(buf, w, h, ox, oy, y - 2, &mut hit_id);
+        y += 34;
+
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 64, 10, [20, 26, 44, 228]);
+        if let Some(player) = sys.current_media_player() {
+            let title = if !player.title.trim().is_empty() {
+                player.title.trim()
+            } else {
+                &player.identity
+            };
+            let sub = if !player.artist.trim().is_empty() {
+                format!("{}  •  {} ({})", player.artist.trim(), player.identity, player.playback_status)
+            } else {
+                format!("{}  •  {}", player.identity, player.playback_status)
+            };
+            self.painter
+                .draw_text(buf, w, h, 24, y + 12, w - 48, title, 13.5, [242, 247, 255, 255]);
+            self.painter
+                .draw_text(buf, w, h, 24, y + 36, w - 48, &sub, 11.5, [158, 178, 214, 238]);
+        } else {
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                24,
+                y + 14,
+                w - 48,
+                "Brak aktywnego odtwarzacza MPRIS2",
+                13.0,
+                [214, 226, 248, 240],
+            );
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                24,
+                y + 36,
+                w - 48,
+                "Uruchom Spotify, przeglądarkę, VLC lub mpv",
+                11.0,
+                [142, 160, 194, 225],
+            );
+        }
+        y += 74;
+
+        // Transport Controls: Previous | Play/Pause | Next
+        let b3 = (w - 28 - 16) / 3;
+        let is_playing = sys.current_media_player().is_some_and(|p| p.is_playing());
+        let controls = [
+            ("⏮ Poprzedni", false, UiAction::MediaPrev),
+            (
+                if is_playing { "⏸ Pauza" } else { "▶️ Odtwórz" },
+                true,
+                UiAction::MediaPlayPause,
+            ),
+            ("Następny ⏭", false, UiAction::MediaNext),
+        ];
+        for (i, (lbl, primary, act)) in controls.into_iter().enumerate() {
+            let bx = 14 + (i as i32) * (b3 + 8);
             let hovered = self.hovered_hit_id == Some(hit_id);
             fill_rounded_rect(
                 buf,
@@ -3293,16 +7624,22 @@ impl ShellUi {
                 h,
                 bx,
                 y,
-                half_w,
-                32,
+                b3,
+                34,
                 8,
-                if hovered { [44, 56, 86, 225] } else { [24, 32, 52, 215] },
+                if primary {
+                    [accent[0], accent[1], accent[2], if hovered { 248 } else { 220 }]
+                } else if hovered {
+                    [46, 58, 90, 230]
+                } else {
+                    [26, 34, 56, 220]
+                },
             );
-            let tx = bx + (half_w - self.painter.measure_text(label, 11.5)) / 2;
+            let tx = bx + (b3 - self.painter.measure_text(lbl, 12.0)) / 2;
             self.painter
-                .draw_text(buf, w, h, tx, y + 9, half_w - 8, label, 11.5, [232, 240, 255, 255]);
+                .draw_text(buf, w, h, tx, y + 10, b3 - 8, lbl, 12.0, [246, 249, 255, 255]);
             self.popup_hits.push(HitRegion {
-                rect: Rectangle::new((ox + bx, oy + y).into(), (half_w, 32).into()),
+                rect: Rectangle::new((ox + bx, oy + y).into(), (b3, 34).into()),
                 action: act,
                 right_action: None,
                 scroll_action: None,
@@ -3310,38 +7647,35 @@ impl ShellUi {
             });
             hit_id += 1;
         }
-        y += 42;
+        y += 46;
 
-        let hovered = self.hovered_hit_id == Some(hit_id);
-        fill_rounded_rect(
+        let (vol_pct, vol_muted) = sys.default_output_vol();
+        let vol_lbl = if vol_muted {
+            format!("Głośność wyjścia: {vol_pct}% (Wyciszono)")
+        } else {
+            format!("Głośność wyjścia: {vol_pct}%")
+        };
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 56, 9, [20, 26, 44, 220]);
+        self.painter
+            .draw_text(buf, w, h, 24, y + 8, w - 48, &vol_lbl, 11.5, [218, 230, 252, 245]);
+        self.draw_slider(
             buf,
             w,
             h,
-            14,
-            y,
-            w - 28,
-            34,
-            8,
-            if hovered { [accent[0], accent[1], accent[2], 235] } else { [28, 38, 64, 220] },
+            ox,
+            oy,
+            24,
+            y + 28,
+            w - 48,
+            vol_pct as i32,
+            0,
+            100,
+            accent,
+            SliderTarget::MasterSink {
+                name: "@DEFAULT_SINK@".to_string(),
+            },
+            &mut hit_id,
         );
-        self.painter.draw_text(
-            buf,
-            w,
-            h,
-            26,
-            y + 10,
-            w - 52,
-            "Open Full System Settings App",
-            12.0,
-            [244, 247, 255, 255],
-        );
-        self.popup_hits.push(HitRegion {
-            rect: Rectangle::new((ox + 14, oy + y).into(), (w - 28, 34).into()),
-            action: UiAction::LaunchSystemSettings,
-            right_action: None,
-            scroll_action: None,
-            id: hit_id,
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3498,6 +7832,180 @@ impl ShellUi {
         }
         y += 98;
 
+        let show_bt_strip = !self.customize_quick_tiles
+            && (sys.bluetooth_on || !sys.bt_devices.is_empty() || !sys.bt_status_msg.is_empty());
+        if show_bt_strip {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 56, 9, [18, 24, 42, 220]);
+            let hdr_txt = if sys.bt_pairing_prompt.is_some() {
+                "Bluetooth Pairing Prompt · Open All"
+            } else if !sys.bt_status_msg.is_empty() {
+                sys.bt_status_msg.as_str()
+            } else if !sys.bluetooth_connected_device.is_empty() {
+                "Bluetooth Devices (Connected)"
+            } else {
+                "Bluetooth Devices"
+            };
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                22,
+                y + 6,
+                w - 166,
+                hdr_txt,
+                10.5,
+                if sys.bt_pairing_prompt.is_some() || !sys.bt_status_msg.is_empty() {
+                    [244, 212, 134, 245]
+                } else {
+                    [172, 194, 232, 240]
+                },
+            );
+
+            let scan_lbl = if sys.bt_scanning { "Scanning..." } else { "Scan" };
+            let scan_w = if sys.bt_scanning { 68 } else { 44 };
+            let all_w = 54;
+            let all_x = w - 22 - all_w;
+            let scan_x = all_x - 6 - scan_w;
+            let scan_hov = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                scan_x,
+                y + 4,
+                scan_w,
+                18,
+                5,
+                if scan_hov { [accent[0], accent[1], accent[2], 220] } else { [30, 40, 64, 220] },
+            );
+            let stx = scan_x + (scan_w - self.painter.measure_text(scan_lbl, 9.5)) / 2;
+            self.painter
+                .draw_text(buf, w, h, stx, y + 7, scan_w - 4, scan_lbl, 9.5, [238, 244, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + scan_x, oy + y + 4).into(), (scan_w, 18).into()),
+                action: UiAction::ScanBluetooth,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+
+            let all_hov = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                all_x,
+                y + 4,
+                all_w,
+                18,
+                5,
+                if all_hov { [accent[0], accent[1], accent[2], 220] } else { [30, 40, 64, 220] },
+            );
+            let atx = all_x + (all_w - self.painter.measure_text("All ▸", 9.5)) / 2;
+            self.painter
+                .draw_text(buf, w, h, atx, y + 7, all_w - 4, "All ▸", 9.5, [238, 244, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + all_x, oy + y + 4).into(), (all_w, 18).into()),
+                action: UiAction::ToggleBluetoothPopup,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+
+            let bt_devs = &sys.bt_devices;
+            if bt_devs.is_empty() {
+                let empty_hov = self.hovered_hit_id == Some(hit_id);
+                fill_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    22,
+                    y + 26,
+                    w - 44,
+                    24,
+                    6,
+                    if empty_hov { [38, 50, 78, 225] } else { [24, 32, 52, 215] },
+                );
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    30,
+                    y + 32,
+                    w - 60,
+                    if sys.bt_scanning {
+                        "Searching for nearby Bluetooth devices..."
+                    } else {
+                        "No Bluetooth devices cached — click Scan"
+                    },
+                    10.5,
+                    [172, 190, 222, 235],
+                );
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + 22, oy + y + 26).into(), (w - 44, 24).into()),
+                    action: UiAction::ScanBluetooth,
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+                hit_id += 1;
+            } else {
+                let shown = bt_devs.len().min(3);
+                let chip_w = (w - 44 - (shown as i32 - 1) * 6) / shown as i32;
+                for (di, dev) in bt_devs.iter().take(3).enumerate() {
+                    let dx = 22 + di as i32 * (chip_w + 6);
+                    let d_hov = self.hovered_hit_id == Some(hit_id);
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        dx,
+                        y + 26,
+                        chip_w,
+                        24,
+                        6,
+                        if dev.connected {
+                            [accent[0], accent[1], accent[2], if d_hov { 240 } else { 205 }]
+                        } else if d_hov {
+                            [42, 54, 84, 230]
+                        } else {
+                            [26, 35, 58, 220]
+                        },
+                    );
+                    if dev.connected {
+                        fill_circle(buf, w, h, dx + 10, y + 38, 3, [76, 238, 162, 255]);
+                    }
+                    let text_x = if dev.connected { dx + 18 } else { dx + 8 };
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        text_x,
+                        y + 32,
+                        chip_w - if dev.connected { 22 } else { 14 },
+                        &dev.name,
+                        10.5,
+                        [242, 247, 255, 255],
+                    );
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + dx, oy + y + 26).into(), (chip_w, 24).into()),
+                        action: if dev.connected {
+                            UiAction::DisconnectBluetooth(dev.mac.clone())
+                        } else {
+                            UiAction::ConnectBluetooth(dev.mac.clone())
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: hit_id,
+                    });
+                    hit_id += 1;
+                }
+            }
+            y += 62;
+        }
+
         // Power Profile Pills
         let prof_w = (w - 40) / 3;
         for (i, (prof, lbl)) in [
@@ -3566,7 +8074,7 @@ impl ShellUi {
             w - 48,
             vol as i32,
             0,
-            150,
+            config.max_hardware_volume_pct() as i32,
             accent,
             SliderTarget::MasterSink {
                 name: "@DEFAULT_SINK@".to_string(),
@@ -3615,6 +8123,14 @@ impl ShellUi {
             .first()
             .map(|o| o.battery_saver_state.clone())
             .unwrap_or_else(|| format!("{cur_hz}Hz"));
+        let disp_hdr = if config.dynamic_brightness_mode.is_active() {
+            format!(
+                "Display: {disp_badge} · OLED Save ~{}%",
+                self.display_telemetry.dynamic_power_saved_pct
+            )
+        } else {
+            format!("Display & Battery: {disp_badge}")
+        };
         self.painter.draw_text(
             buf,
             w,
@@ -3622,7 +8138,7 @@ impl ShellUi {
             16,
             y,
             w - 32,
-            &format!("Display & Battery: {disp_badge}"),
+            &disp_hdr,
             11.0,
             [170, 212, 198, 240],
         );
@@ -3672,6 +8188,65 @@ impl ShellUi {
             let tx = bx + (q3 - self.painter.measure_text(&lbl, 11.0)) / 2;
             self.painter
                 .draw_text(buf, w, h, tx, y + 8, q3 - 6, &lbl, 11.0, [244, 248, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + bx, oy + y).into(), (q3, 28).into()),
+                action: act,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+        }
+        y += 34;
+
+        let oled_row = [
+            (
+                config.dynamic_brightness_mode.short_label(),
+                config.dynamic_brightness_mode.is_active(),
+                UiAction::CycleDynamicBrightnessMode,
+            ),
+            (
+                if config.va_burnin_guard {
+                    "VA Guard: ON"
+                } else {
+                    "VA Guard: OFF"
+                },
+                config.va_burnin_guard,
+                UiAction::ToggleVaBurnInGuard,
+            ),
+            (
+                if config.dynamic_power_backlight_sync {
+                    "Auto BL: ON"
+                } else {
+                    "Auto BL: OFF"
+                },
+                config.dynamic_power_backlight_sync,
+                UiAction::ToggleDynamicBacklightSync,
+            ),
+        ];
+        for (i, (lbl, on, act)) in oled_row.into_iter().enumerate() {
+            let bx = 14 + i as i32 * (q3 + 6);
+            let hovered = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                bx,
+                y,
+                q3,
+                28,
+                7,
+                if on {
+                    [accent[0], accent[1], accent[2], if hovered { 235 } else { 195 }]
+                } else if hovered {
+                    [44, 56, 86, 225]
+                } else {
+                    [24, 31, 50, 220]
+                },
+            );
+            let tx = bx + (q3 - self.painter.measure_text(lbl, 10.5)) / 2;
+            self.painter
+                .draw_text(buf, w, h, tx, y + 8, q3 - 6, lbl, 10.5, [244, 248, 255, 255]);
             self.popup_hits.push(HitRegion {
                 rect: Rectangle::new((ox + bx, oy + y).into(), (q3, 28).into()),
                 action: act,
@@ -4170,6 +8745,7 @@ impl ShellUi {
         oy: i32,
         config: &Config,
         ws_counts: &[usize; 9],
+        tasks: &[TaskWindowInfo],
         global_windows: &[GlobalWindowInfo],
     ) {
         let accent = config.accent_rgb();
@@ -4270,7 +8846,142 @@ impl ShellUi {
             });
             hit_id += 1;
         }
-        y += 48;
+        y += 44;
+
+        // Live Multitasking Mode Advisor + 6-Mode Selector Strip
+        let advice = advice_for_tasks(tasks, self.popup_rect.size.w.max(1920), config.layout_mode);
+        fill_rounded_rect(buf, w, h, 20, y, w - 40, 46, 9, [20, 29, 50, 230]);
+        stroke_rounded_rect(
+            buf,
+            w,
+            h,
+            20,
+            y,
+            w - 40,
+            46,
+            9,
+            1,
+            [accent[0], accent[1], accent[2], 140],
+        );
+        let adv_head = format!(
+            "Mode Advisor ({}) -> Best: {}  ·  Alt: {}",
+            advice.summary,
+            advice.recommended_mode.label(),
+            advice.alternate_mode.short_label(),
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            32,
+            y + 7,
+            w - 196,
+            &adv_head,
+            11.5,
+            [118, 236, 178, 255],
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            32,
+            y + 25,
+            w - 196,
+            &advice.reason,
+            10.5,
+            [184, 200, 230, 235],
+        );
+        let apply_x = w - 152;
+        let apply_hov = self.hovered_hit_id == Some(hit_id);
+        let already_best = config.layout_mode == advice.recommended_mode;
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            apply_x,
+            y + 9,
+            122,
+            28,
+            7,
+            if already_best {
+                [46, 152, 108, 225]
+            } else if apply_hov {
+                [accent[0], accent[1], accent[2], 245]
+            } else {
+                [accent[0], accent[1], accent[2], 205]
+            },
+        );
+        let apply_lbl = if already_best {
+            "Active Mode"
+        } else {
+            "Apply Best"
+        };
+        let atx = apply_x + (122 - self.painter.measure_text(apply_lbl, 11.0)) / 2;
+        self.painter
+            .draw_text(buf, w, h, atx, y + 16, 116, apply_lbl, 11.0, [246, 249, 255, 255]);
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + apply_x, oy + y + 9).into(), (122, 28).into()),
+            action: UiAction::SetLayoutMode(advice.recommended_mode),
+            right_action: Some(UiAction::SetLayoutMode(advice.alternate_mode)),
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+        y += 52;
+
+        let mode_w = ((w - 40) - 5 * 6) / 6;
+        for (mi, mode) in LayoutMode::ALL.into_iter().enumerate() {
+            let mx = 20 + mi as i32 * (mode_w + 6);
+            let active = config.layout_mode == mode;
+            let is_rec = advice.recommended_mode == mode;
+            let hovered = self.hovered_hit_id == Some(hit_id);
+            fill_rounded_rect(
+                buf,
+                w,
+                h,
+                mx,
+                y,
+                mode_w,
+                26,
+                7,
+                if active {
+                    [accent[0], accent[1], accent[2], 235]
+                } else if hovered {
+                    [44, 56, 86, 225]
+                } else {
+                    [22, 30, 49, 215]
+                },
+            );
+            if is_rec && !active {
+                stroke_rounded_rect(buf, w, h, mx, y, mode_w, 26, 7, 1, [72, 226, 152, 200]);
+            }
+            let lbl = if is_rec {
+                format!("★ {}", mode.label())
+            } else {
+                mode.label().to_string()
+            };
+            let mtx = mx + ((mode_w - self.painter.measure_text(&lbl, 10.5)) / 2).max(2);
+            self.painter.draw_text(
+                buf,
+                w,
+                h,
+                mtx,
+                y + 7,
+                mode_w - 6,
+                &lbl,
+                10.5,
+                [240, 245, 255, 255],
+            );
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + mx, oy + y).into(), (mode_w, 26).into()),
+                action: UiAction::SetLayoutMode(mode),
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+        }
+        y += 34;
 
         if global_windows.is_empty() {
             self.painter.draw_text(
@@ -4503,7 +9214,8 @@ impl ShellUi {
                 [accent[0], accent[1], accent[2], 245],
             );
         }
-        let knob_x = x + fill_w.clamp(4, sw - 4);
+        let max_k = (sw - 4).max(4);
+        let knob_x = x + fill_w.clamp(4, max_k);
         let hovered = self.hovered_hit_id == Some(*hit_id);
         fill_circle(
             buf,
@@ -4543,6 +9255,8 @@ impl ShellUi {
         sys: &SystemSnapshot,
     ) {
         let accent = config.accent_rgb();
+        let max_vol_pct = config.max_hardware_volume_pct() as i32;
+        let dsp = config.to_dsp_params();
         let mut hit_id = 4000usize;
         let mut y = 14;
 
@@ -4552,24 +9266,72 @@ impl ShellUi {
             h,
             18,
             y,
-            260,
-            "Audio Mixer & Device Router",
-            15.5,
+            240,
+            "Audio Mixer",
+            14.5,
             [244, 247, 255, 255],
         );
+
+        let studio_w = 136;
+        let studio_x = w - 36 - studio_w;
+        let studio_hover = self.hovered_hit_id == Some(hit_id);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            studio_x,
+            y - 1,
+            studio_w,
+            22,
+            6,
+            if studio_hover {
+                [accent[0], accent[1], accent[2], 235]
+            } else {
+                [34, 44, 72, 225]
+            },
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            studio_x + 10,
+            y + 4,
+            studio_w - 16,
+            "Audio & EQ Settings",
+            10.2,
+            [240, 246, 255, 255],
+        );
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + studio_x, oy + y - 1).into(), (studio_w, 22).into()),
+            action: UiAction::LaunchAudioStudioSettings,
+            right_action: None,
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+
         self.draw_close_btn(buf, w, h, ox, oy, y - 2, &mut hit_id);
-        y += 34;
+        y += 30;
 
         // Master Output Card
-        fill_rounded_rect(buf, w, h, 14, y, w - 28, 96, 10, [20, 26, 44, 215]);
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 92, 10, [20, 26, 44, 215]);
         let (out_vol, out_muted) = sys.default_output_vol();
+        let active_hw_name = sys.hardware_output_sink().map(|s| s.name.clone());
+        let active_prof = sys.effective_device_profile();
+        let spl_badge = match dsp.spl_cap_db {
+            75 => " • 75dB Safe",
+            85 => " • 85dB Travel",
+            _ => "",
+        };
         let out_title = format!(
-            "Output Volume  {}%{}",
+            "Dest Vol  {}%{}  •  {}{}",
             out_vol,
-            if out_muted { " (Muted)" } else { "" }
+            if out_muted { " (Muted)" } else { "" },
+            active_prof.short_name,
+            spl_badge
         );
         self.painter
-            .draw_text(buf, w, h, 26, y + 10, 240, &out_title, 13.0, [238, 244, 255, 255]);
+            .draw_text(buf, w, h, 26, y + 8, 240, &out_title, 12.5, [238, 244, 255, 255]);
 
         let mute_hovered = self.hovered_hit_id == Some(hit_id);
         fill_rounded_rect(
@@ -4616,11 +9378,11 @@ impl ShellUi {
             ox,
             oy,
             26,
-            y + 32,
+            y + 30,
             w - 52,
             out_vol as i32,
             0,
-            150,
+            max_vol_pct,
             accent,
             SliderTarget::MasterSink {
                 name: "@DEFAULT_SINK@".to_string(),
@@ -4629,34 +9391,35 @@ impl ShellUi {
         );
 
         let mut dx = 26;
-        for sink in sys.sinks.iter().filter(|s| !s.disabled).take(4) {
+        for sink in sys.visible_sinks().take(4) {
             let short: String = sink.description.chars().take(16).collect();
-            let bw = (self.painter.measure_text(&short, 11.0) + 16).min(132);
+            let bw = (self.painter.measure_text(&short, 10.5) + 16).min(132);
             if dx + bw > w - 22 {
                 break;
             }
             let hovered = self.hovered_hit_id == Some(hit_id);
-            let bg = if sink.is_default {
+            let is_selected = active_hw_name.as_deref() == Some(sink.name.as_str()) || sink.is_default;
+            let bg = if is_selected {
                 [accent[0], accent[1], accent[2], 225]
             } else if hovered {
                 [48, 60, 92, 225]
             } else {
                 [28, 36, 56, 210]
             };
-            fill_rounded_rect(buf, w, h, dx, y + 64, bw, 22, 6, bg);
+            fill_rounded_rect(buf, w, h, dx, y + 62, bw, 22, 6, bg);
             self.painter.draw_text(
                 buf,
                 w,
                 h,
                 dx + 8,
-                y + 69,
+                y + 67,
                 bw - 12,
                 &short,
-                11.0,
+                10.5,
                 [238, 244, 255, 255],
             );
             self.popup_hits.push(HitRegion {
-                rect: Rectangle::new((ox + dx, oy + y + 64).into(), (bw, 22).into()),
+                rect: Rectangle::new((ox + dx, oy + y + 62).into(), (bw, 22).into()),
                 action: UiAction::SetDefaultSink(sink.name.clone()),
                 right_action: Some(UiAction::ToggleSinkMute(sink.name.clone())),
                 scroll_action: None,
@@ -4665,10 +9428,10 @@ impl ShellUi {
             hit_id += 1;
             dx += bw + 6;
         }
-        y += 106;
+        y += 98;
 
         // Master Input Card
-        fill_rounded_rect(buf, w, h, 14, y, w - 28, 96, 10, [20, 26, 44, 215]);
+        fill_rounded_rect(buf, w, h, 14, y, w - 28, 92, 10, [20, 26, 44, 215]);
         let (in_vol, in_muted) = sys.default_input_vol();
         let in_title = format!(
             "Microphone Input  {}%{}",
@@ -4676,7 +9439,7 @@ impl ShellUi {
             if in_muted { " (Muted)" } else { "" }
         );
         self.painter
-            .draw_text(buf, w, h, 26, y + 10, 240, &in_title, 13.0, [238, 244, 255, 255]);
+            .draw_text(buf, w, h, 26, y + 8, 240, &in_title, 12.5, [238, 244, 255, 255]);
 
         let im_hover = self.hovered_hit_id == Some(hit_id);
         fill_rounded_rect(
@@ -4723,11 +9486,11 @@ impl ShellUi {
             ox,
             oy,
             26,
-            y + 32,
+            y + 30,
             w - 52,
             in_vol as i32,
             0,
-            150,
+            max_vol_pct,
             [147, 94, 247],
             SliderTarget::MasterSource {
                 name: "@DEFAULT_SOURCE@".to_string(),
@@ -4736,9 +9499,9 @@ impl ShellUi {
         );
 
         let mut sx = 26;
-        for src in sys.sources.iter().filter(|s| !s.disabled).take(4) {
+        for src in sys.visible_sources().take(4) {
             let short: String = src.description.chars().take(16).collect();
-            let bw = (self.painter.measure_text(&short, 11.0) + 16).min(132);
+            let bw = (self.painter.measure_text(&short, 10.5) + 16).min(132);
             if sx + bw > w - 22 {
                 break;
             }
@@ -4750,20 +9513,20 @@ impl ShellUi {
             } else {
                 [28, 36, 56, 210]
             };
-            fill_rounded_rect(buf, w, h, sx, y + 64, bw, 22, 6, bg);
+            fill_rounded_rect(buf, w, h, sx, y + 62, bw, 22, 6, bg);
             self.painter.draw_text(
                 buf,
                 w,
                 h,
                 sx + 8,
-                y + 69,
+                y + 67,
                 bw - 12,
                 &short,
-                11.0,
+                10.5,
                 [238, 244, 255, 255],
             );
             self.popup_hits.push(HitRegion {
-                rect: Rectangle::new((ox + sx, oy + y + 64).into(), (bw, 22).into()),
+                rect: Rectangle::new((ox + sx, oy + y + 62).into(), (bw, 22).into()),
                 action: UiAction::SetDefaultSource(src.name.clone()),
                 right_action: Some(UiAction::ToggleSourceMute(src.name.clone())),
                 scroll_action: None,
@@ -4772,70 +9535,93 @@ impl ShellUi {
             hit_id += 1;
             sx += bw + 6;
         }
-        y += 106;
+        y += 98;
 
-        // Role Routing Row
-        fill_rounded_rect(buf, w, h, 14, y, w - 28, 42, 9, [20, 26, 44, 200]);
-        let comms_label = sys
-            .comms_sink
-            .as_deref()
-            .and_then(|n| sys.sinks.iter().find(|s| !s.disabled && s.name == n))
-            .map(|s| s.description.chars().take(12).collect::<String>())
-            .unwrap_or_else(|| "Default".to_string());
-        let media_label = sys
-            .media_sink
-            .as_deref()
-            .and_then(|n| sys.sinks.iter().find(|s| !s.disabled && s.name == n))
-            .map(|s| s.description.chars().take(12).collect::<String>())
-            .unwrap_or_else(|| "Default".to_string());
+        // Role Routing Row (rendered when popup height fits streams cleanly)
+        if h - y > 175 {
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 68, 9, [20, 26, 44, 200]);
+            let comms_label = sys
+                .comms_sink
+                .as_deref()
+                .and_then(|n| sys.visible_sinks().find(|s| s.name == n))
+                .map(|s| s.description.chars().take(12).collect::<String>())
+                .unwrap_or_else(|| "Default".to_string());
+            let media_label = sys
+                .media_sink
+                .as_deref()
+                .and_then(|n| sys.visible_sinks().find(|s| s.name == n))
+                .map(|s| s.description.chars().take(12).collect::<String>())
+                .unwrap_or_else(|| "Default".to_string());
+            let comms_mic_lbl = sys
+                .comms_source
+                .as_deref()
+                .and_then(|n| sys.visible_sources().find(|s| s.name == n))
+                .map(|s| s.description.chars().take(12).collect::<String>())
+                .unwrap_or_else(|| "Default".to_string());
+            let media_mic_lbl = sys
+                .media_source
+                .as_deref()
+                .and_then(|n| sys.visible_sources().find(|s| s.name == n))
+                .map(|s| s.description.chars().take(12).collect::<String>())
+                .unwrap_or_else(|| "Default".to_string());
 
-        let half_w = (w - 48) / 2;
-        for (idx, (prefix, val, is_comms)) in [
-            ("Comms:", comms_label, true),
-            ("Media:", media_label, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bx = 22 + (idx as i32) * (half_w + 8);
-            let hovered = self.hovered_hit_id == Some(hit_id);
-            fill_rounded_rect(
-                buf,
-                w,
-                h,
-                bx,
-                y + 8,
-                half_w,
-                26,
-                7,
-                if hovered {
-                    [accent[0], accent[1], accent[2], 195]
-                } else {
-                    [30, 38, 60, 225]
-                },
-            );
-            let txt = format!("{prefix} {val}");
-            self.painter.draw_text(
-                buf,
-                w,
-                h,
-                bx + 10,
-                y + 15,
-                half_w - 16,
-                &txt,
-                11.5,
-                [238, 244, 255, 255],
-            );
-            self.popup_hits.push(HitRegion {
-                rect: Rectangle::new((ox + bx, oy + y + 8).into(), (half_w, 26).into()),
-                action: UiAction::CycleRoleRouting { is_comms },
-                right_action: None,
-                scroll_action: None,
-                id: hit_id,
-            });
-            hit_id += 1;
+            let half_w = (w - 48) / 2;
+            for (idx, (prefix, val, is_comms, is_input)) in [
+                ("Comms:", comms_label, true, false),
+                ("Play:", media_label, false, false),
+                ("CommsMic:", comms_mic_lbl, true, true),
+                ("PlayMic:", media_mic_lbl, false, true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let row = (idx / 2) as i32;
+                let col = (idx % 2) as i32;
+                let bx = 22 + col * (half_w + 8);
+                let by = y + 7 + row * 29;
+                let hovered = self.hovered_hit_id == Some(hit_id);
+                fill_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    bx,
+                    by,
+                    half_w,
+                    24,
+                    7,
+                    if hovered {
+                        [accent[0], accent[1], accent[2], 195]
+                    } else {
+                        [30, 38, 60, 225]
+                    },
+                );
+                let txt = format!("{prefix} {val}");
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    bx + 10,
+                    by + 6,
+                    half_w - 16,
+                    &txt,
+                    10.5,
+                    [238, 244, 255, 255],
+                );
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + bx, oy + by).into(), (half_w, 24).into()),
+                    action: if is_input {
+                        UiAction::CycleInputRoleRouting { is_comms }
+                    } else {
+                        UiAction::CycleRoleRouting { is_comms }
+                    },
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+                hit_id += 1;
+            }
+            y += 74;
         }
-        y += 50;
 
         self.painter.draw_text(
             buf,
@@ -4843,26 +9629,26 @@ impl ShellUi {
             h,
             18,
             y,
-            300,
+            320,
             "Active App Streams (Click device to route)",
-            12.5,
+            12.0,
             [185, 200, 232, 255],
         );
-        y += 22;
+        y += 20;
 
-        let bottom_reserve = 56;
-        let max_streams = ((h - y - bottom_reserve) / 56).max(1) as usize;
+        let bottom_reserve = 52;
+        let max_streams = ((h - y - bottom_reserve) / 52).max(1) as usize;
         if sys.sink_inputs.is_empty() && sys.source_outputs.is_empty() {
-            fill_rounded_rect(buf, w, h, 14, y, w - 28, 44, 9, [18, 24, 42, 180]);
+            fill_rounded_rect(buf, w, h, 14, y, w - 28, 42, 9, [18, 24, 42, 180]);
             self.painter.draw_text(
                 buf,
                 w,
                 h,
                 26,
-                y + 15,
+                y + 14,
                 w - 52,
                 "No active audio streams (play audio or join Discord call).",
-                11.5,
+                11.0,
                 [146, 160, 192, 225],
             );
         } else {
@@ -4889,6 +9675,7 @@ impl ShellUi {
                     false,
                     &dev_desc,
                     accent,
+                    max_vol_pct,
                 );
                 rendered += 1;
             }
@@ -4914,12 +9701,13 @@ impl ShellUi {
                     true,
                     &dev_desc,
                     [147, 94, 247],
+                    max_vol_pct,
                 );
                 rendered += 1;
             }
         }
 
-        let by = h - 48;
+        let by = h - 46;
         fill_rounded_rect(buf, w, h, 14, by, w - 28, 36, 9, [20, 26, 44, 215]);
         let bri_lbl = format!("Brightness {}%", sys.brightness_pct);
         self.painter
@@ -4956,6 +9744,7 @@ impl ShellUi {
         is_input: bool,
         dev_desc: &str,
         accent: [u8; 3],
+        max_vol_pct: i32,
     ) {
         fill_rounded_rect(buf, w, h, 14, *y, w - 28, 50, 8, [18, 24, 42, 200]);
 
@@ -5066,7 +9855,7 @@ impl ShellUi {
             w - 44,
             st.volume_pct as i32,
             0,
-            150,
+            max_vol_pct,
             accent,
             SliderTarget::Stream {
                 is_input,
@@ -5489,7 +10278,9 @@ impl ShellUi {
                 );
             }
             SettingsTab::Audio => {
+                let max_vol_pct = config.max_hardware_volume_pct() as i32;
                 let (ov, om) = sys.default_output_vol();
+                let active_hw_name = sys.hardware_output_sink().map(|s| s.name.clone());
                 self.draw_cc_slider(
                     buf,
                     w,
@@ -5503,18 +10294,20 @@ impl ShellUi {
                     &format!("Master Output ({}%{})", ov, if om { " Muted" } else { "" }),
                     ov as i32,
                     0,
-                    150,
+                    max_vol_pct,
                     accent,
                     SliderTarget::MasterSink {
                         name: "@DEFAULT_SINK@".to_string(),
                     },
                 );
-                for sink in sys.sinks.iter().filter(|s| !s.disabled).take(3) {
+                for sink in sys.visible_sinks().take(3) {
                     let lbl = format!(
                         "Out: {} ({}%)",
                         sink.description.chars().take(30).collect::<String>(),
                         sink.volume_pct
                     );
+                    let is_active =
+                        active_hw_name.as_deref() == Some(sink.name.as_str()) || sink.is_default;
                     self.draw_cc_toggle(
                         buf,
                         w,
@@ -5526,7 +10319,7 @@ impl ShellUi {
                         &mut y,
                         &mut hit_id,
                         &lbl,
-                        sink.is_default,
+                        is_active,
                         accent,
                         UiAction::SetDefaultSink(sink.name.clone()),
                     );
@@ -5546,13 +10339,13 @@ impl ShellUi {
                     &format!("Mic Input ({}%{})", iv, if im { " Muted" } else { "" }),
                     iv as i32,
                     0,
-                    150,
+                    max_vol_pct,
                     [147, 94, 247],
                     SliderTarget::MasterSource {
                         name: "@DEFAULT_SOURCE@".to_string(),
                     },
                 );
-                for src in sys.sources.iter().filter(|s| !s.disabled).take(2) {
+                for src in sys.visible_sources().take(2) {
                     let lbl = format!(
                         "Mic: {} ({}%)",
                         src.description.chars().take(30).collect::<String>(),
@@ -5575,6 +10368,21 @@ impl ShellUi {
                     );
                 }
 
+                self.draw_cc_choice(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    "Audiophile EQ, Bass, Treble & Safety (Settings Only)",
+                    "Open Audio Studio ->",
+                    accent,
+                    UiAction::LaunchAudioStudioSettings,
+                );
                 self.draw_cc_toggle(
                     buf,
                     w,
@@ -5593,7 +10401,7 @@ impl ShellUi {
                 let comms_name = sys
                     .comms_sink
                     .as_deref()
-                    .and_then(|n| sys.sinks.iter().find(|s| !s.disabled && s.name == n))
+                    .and_then(|n| sys.visible_sinks().find(|s| s.name == n))
                     .map(|s| s.description.chars().take(14).collect::<String>())
                     .unwrap_or_else(|| "Default".to_string());
                 self.draw_cc_choice(
@@ -5614,7 +10422,7 @@ impl ShellUi {
                 let media_name = sys
                     .media_sink
                     .as_deref()
-                    .and_then(|n| sys.sinks.iter().find(|s| !s.disabled && s.name == n))
+                    .and_then(|n| sys.visible_sinks().find(|s| s.name == n))
                     .map(|s| s.description.chars().take(14).collect::<String>())
                     .unwrap_or_else(|| "Default".to_string());
                 self.draw_cc_choice(
@@ -5682,6 +10490,55 @@ impl ShellUi {
                 }
                 y += 42;
 
+                self.draw_cc_choice(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    &format!(
+                        "OLED Dynamic Brightness (Save ~{}% · APL {}%)",
+                        self.display_telemetry.dynamic_power_saved_pct,
+                        self.display_telemetry.dynamic_scene_apl_pct
+                    ),
+                    config.dynamic_brightness_mode.label(),
+                    accent,
+                    UiAction::CycleDynamicBrightnessMode,
+                );
+                self.draw_cc_toggle(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    "VA Anti-Burnout Guard (3-Stage Dim + Pixel Shift)",
+                    config.va_burnin_guard,
+                    accent,
+                    UiAction::ToggleVaBurnInGuard,
+                );
+                self.draw_cc_toggle(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    "Auto Backlight Power Sync (Sysfs / DDC)",
+                    config.dynamic_power_backlight_sync,
+                    accent,
+                    UiAction::ToggleDynamicBacklightSync,
+                );
                 self.draw_cc_toggle(
                     buf,
                     w,
@@ -6194,6 +11051,260 @@ impl ShellUi {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_unresponsive_app(
+        &mut self,
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        ox: i32,
+        oy: i32,
+        config: &Config,
+    ) {
+        let accent = config.accent_rgb();
+        let mut hit_id = 9920usize;
+        let info = self.unresponsive_app.clone();
+        let app_label = info
+            .as_ref()
+            .map(|i| {
+                let name = if !i.app_id.trim().is_empty() {
+                    i.app_id.trim()
+                } else {
+                    i.title.trim()
+                };
+                if name.is_empty() {
+                    "Application".to_string()
+                } else {
+                    name.chars().take(36).collect::<String>()
+                }
+            })
+            .unwrap_or_else(|| "Application".to_string());
+
+        // Crisp warning badge top-right + high-contrast readable title
+        fill_rounded_rect(buf, w, h, w - 134, 18, 112, 22, 6, [180, 74, 48, 220]);
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            w - 124,
+            23,
+            96,
+            "Not Responding",
+            10.5,
+            [255, 246, 244, 255],
+        );
+
+        let heading = format!("{app_label} is not responding");
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            24,
+            20,
+            w - 166,
+            &heading,
+            16.5,
+            [246, 249, 255, 255],
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            24,
+            49,
+            w - 48,
+            "You can force-kill it now or wait longer to see if it recovers.",
+            11.8,
+            [184, 200, 228, 245],
+        );
+        fill_rounded_rect(buf, w, h, 24, 74, w - 48, 1, 0, [74, 92, 134, 130]);
+
+        fill_rounded_rect(buf, w, h, 24, 86, w - 48, 72, 10, [18, 24, 42, 225]);
+        let title_line = info
+            .as_ref()
+            .map(|i| {
+                let t = i.title.trim();
+                if t.is_empty() {
+                    "(Untitled window)".to_string()
+                } else {
+                    t.chars().take(54).collect::<String>()
+                }
+            })
+            .unwrap_or_else(|| "(Window)".to_string());
+        let meta_line = if let Some(ref i) = info {
+            let pid_str = i.pid.map(|p| format!("PID {p}")).unwrap_or_else(|| "PID unknown".to_string());
+            let cursor_note = if i.is_fullscreen_game {
+                " • Cursor unlocked"
+            } else {
+                ""
+            };
+            format!("Unresponsive for {}s • {pid_str}{cursor_note}", i.frozen_secs)
+        } else {
+            "Waiting for application response...".to_string()
+        };
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            36,
+            98,
+            w - 72,
+            &title_line,
+            12.5,
+            [236, 242, 255, 255],
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            36,
+            124,
+            w - 72,
+            &meta_line,
+            11.2,
+            [242, 198, 112, 250],
+        );
+
+        let btn_y = h - 56;
+        let btn_h = 36;
+        let gap = 12;
+        let bw = (w - 48 - gap) / 2;
+        let buttons: [(&str, UiAction, [u8; 4]); 2] = [
+            (
+                "Wait Longer",
+                UiAction::WaitUnresponsiveApp,
+                if self.hovered_hit_id == Some(hit_id) {
+                    [56, 72, 112, 242]
+                } else {
+                    [34, 44, 72, 230]
+                },
+            ),
+            (
+                "Force Kill App",
+                UiAction::KillUnresponsiveApp,
+                if self.hovered_hit_id == Some(hit_id + 1) {
+                    [225, 62, 80, 250]
+                } else {
+                    [188, 48, 66, 235]
+                },
+            ),
+        ];
+        for (i, (lbl, act, bg)) in buttons.into_iter().enumerate() {
+            let bx = 24 + i as i32 * (bw + gap);
+            fill_rounded_rect(buf, w, h, bx, btn_y, bw, btn_h, 9, bg);
+            stroke_rounded_rect(
+                buf,
+                w,
+                h,
+                bx,
+                btn_y,
+                bw,
+                btn_h,
+                9,
+                1,
+                if i == 0 {
+                    [accent[0], accent[1], accent[2], 140]
+                } else {
+                    [246, 120, 134, 180]
+                },
+            );
+            let tx = bx + (bw - self.painter.measure_text(lbl, 12.5)) / 2;
+            self.painter
+                .draw_text(buf, w, h, tx, btn_y + 11, bw - 12, lbl, 12.5, [248, 250, 255, 255]);
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + bx, oy + btn_y).into(), (bw, btn_h).into()),
+                action: act,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+            hit_id += 1;
+        }
+    }
+
+    fn draw_update_available(
+        &mut self,
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        ox: i32,
+        oy: i32,
+        config: &Config,
+        updates: &UpdateStatus,
+    ) {
+        let accent = config.accent_rgb();
+        let mut hit_id = 9870usize;
+        let tag = updates.github_latest_tag.clone().unwrap_or_default();
+        self.painter
+            .draw_text(buf, w, h, 24, 20, w - 48, "Update available", 17.0, [246, 249, 255, 255]);
+        let head = format!("Velox {} is ready (you have v{})", tag, updates.current_version);
+        self.painter
+            .draw_text(buf, w, h, 24, 46, w - 48, &head, 12.0, [accent[0], accent[1], accent[2], 255]);
+        fill_rounded_rect(buf, w, h, 24, 70, w - 48, 1, 0, [68, 88, 132, 120]);
+
+        let notes = if updates.github_release_notes.is_empty() {
+            "No release notes provided.".to_string()
+        } else {
+            updates.github_release_notes.chars().take(190).collect::<String>()
+        };
+        self.painter
+            .draw_text(buf, w, h, 24, 82, w - 48, &notes, 11.0, [176, 192, 222, 235]);
+
+        let (status, col) = if let Some(err) = &updates.install_error {
+            (err.clone(), [236, 120, 120, 255])
+        } else if updates.downloading {
+            ("Downloading and verifying...".to_string(), [244, 212, 100, 255])
+        } else if updates.download_verified {
+            let sha = updates.download_sha256.clone().unwrap_or_default();
+            (format!("Downloaded & verified (SHA-256 {}...)", &sha[..sha.len().min(12)]), [72, 224, 152, 255])
+        } else {
+            (
+                "A verified rollback snapshot is created before anything is installed.".to_string(),
+                [140, 158, 192, 230],
+            )
+        };
+        self.painter.draw_text(buf, w, h, 24, 150, w - 48, &status, 11.2, col);
+
+        let busy = updates.downloading || updates.install_in_progress;
+        let btn_h = 36;
+        let by = h - 56;
+        let gap = 10;
+        let bw = (w - 48 - gap * 2) / 3;
+        let buttons: [(&str, UiAction, bool); 3] = [
+            ("Download & Install", UiAction::UpdateDownloadInstall, true),
+            ("Just Download", UiAction::UpdateDownloadOnly, false),
+            ("Not Now", UiAction::UpdateNotNow, false),
+        ];
+        for (i, (label, act, primary)) in buttons.into_iter().enumerate() {
+            let bx = 24 + i as i32 * (bw + gap);
+            let hov = self.hovered_hit_id == Some(hit_id);
+            let dim = busy && i < 2;
+            let bg = if dim {
+                [30, 38, 58, 160]
+            } else if primary {
+                [accent[0], accent[1], accent[2], if hov { 250 } else { 225 }]
+            } else if hov {
+                [52, 66, 100, 240]
+            } else {
+                [34, 44, 70, 225]
+            };
+            fill_rounded_rect(buf, w, h, bx, by, bw, btn_h, 9, bg);
+            let tx = bx + (bw - self.painter.measure_text(label, 12.0)) / 2;
+            self.painter
+                .draw_text(buf, w, h, tx, by + 11, bw - 8, label, 12.0, [246, 250, 255, 255]);
+            if !dim {
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + bx, oy + by).into(), (bw, btn_h).into()),
+                    action: act,
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+            }
+            hit_id += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_reload_confirm(
         &mut self,
         buf: &mut [u8],
@@ -6207,40 +11318,53 @@ impl ShellUi {
         let accent = config.accent_rgb();
         let mut hit_id = 9850usize;
 
-        fill_rounded_rect(buf, w, h, 20, 18, w - 40, 38, 9, [48, 36, 18, 225]);
-        stroke_rounded_rect(buf, w, h, 20, 18, w - 40, 38, 9, 1, [242, 184, 72, 185]);
         self.painter.draw_text(
-            buf,
-            w,
-            h,
-            32,
-            29,
-            w - 64,
-            "Confirm Seamless Compositor Reload",
-            15.5,
-            [255, 240, 206, 255],
+            buf, w, h, 24, 20, w - 48, "Reload Velox", 17.0, [246, 249, 255, 255],
         );
-
         let sub = if reason.trim().is_empty() {
-            "Snapshot & Session Reload Notice".to_string()
+            "Restarts the compositor in place. Your window layout is restored.".to_string()
         } else {
             reason.to_string()
         };
         self.painter
-            .draw_text(buf, w, h, 22, 66, w - 44, &sub, 12.0, [accent[0], accent[1], accent[2], 255]);
+            .draw_text(buf, w, h, 24, 46, w - 48, &sub, 11.5, [152, 170, 204, 240]);
+        fill_rounded_rect(buf, w, h, 24, 70, w - 48, 1, 0, [68, 88, 132, 120]);
 
-        let lines = [
-            ("1. Open apps will briefly close & relaunch as Velox restarts in place.", [232, 240, 255, 250]),
-            ("2. SAVE your unsaved work / files / games first to prevent data loss!", [255, 198, 120, 255]),
-            ("3. A session snapshot will save your workspaces, multitasking tiling,", [194, 212, 242, 245]),
-            ("   window snap zones, monitor positions, and notifications.", [194, 212, 242, 245]),
-            ("4. Window placement & multitasking layout restore automatically,", [176, 230, 205, 245]),
-            ("   but you will need to resume your active work inside apps manually.", [176, 230, 205, 245]),
-        ];
-        let mut ly = 92;
-        for (txt, col) in lines {
-            self.painter.draw_text(buf, w, h, 22, ly, w - 44, txt, 11.8, col);
-            ly += 24;
+        let mut ly = 82;
+        let report = self.reload_report.clone();
+        let row = |ui: &mut Self, buf: &mut [u8], dot: [u8; 4], title: &str, detail: &str, ly: &mut i32| {
+            fill_circle(buf, w, h, 32, *ly + 9, 4, dot);
+            ui.painter.draw_text(buf, w, h, 46, *ly, w - 70, title, 12.2, [236, 242, 255, 255]);
+            if !detail.is_empty() {
+                ui.painter.draw_text(buf, w, h, 46, *ly + 15, w - 70, detail, 10.2, [140, 158, 192, 230]);
+            }
+            *ly += 30;
+        };
+        let checks_ok = report.as_ref().is_none_or(|r| r.all_checks_ok);
+        if let Some(rep) = report {
+            if let Some(snap) = &rep.latest_verified_snapshot {
+                row(self, buf, [72, 224, 152, 255], "Verified rollback snapshot will be saved first", snap, &mut ly);
+            } else {
+                row(self, buf, [72, 224, 152, 255], "Verified rollback snapshot will be saved first", "", &mut ly);
+            }
+            if !rep.all_checks_ok {
+                for c in rep.checks.iter().filter(|c| !c.ok) {
+                    row(self, buf, [236, 96, 96, 255], &format!("{} failed", c.label), &c.detail, &mut ly);
+                }
+            }
+            if !rep.running_games.is_empty() {
+                row(
+                    self, buf, [236, 168, 64, 255],
+                    "Game detected — reopen it manually after reload succeeds",
+                    &rep.running_games.join(", "), &mut ly,
+                );
+            }
+            for wn in rep.unsaved_warnings.iter().take(3) {
+                row(self, buf, [244, 212, 100, 255], &format!("Save first: {}", wn.window_title), &wn.reason, &mut ly);
+            }
+            if rep.unsaved_warnings.is_empty() && rep.running_games.is_empty() && rep.all_checks_ok {
+                row(self, buf, [72, 224, 152, 255], "No unsaved work or games detected", "", &mut ly);
+            }
         }
 
         let bw = (w - 58) / 2;
@@ -6255,19 +11379,31 @@ impl ShellUi {
             bw,
             36,
             9,
-            if h0 { [48, 198, 134, 250] } else { [36, 168, 114, 230] },
+            if !checks_ok {
+                [88, 42, 52, 220]
+            } else if h0 {
+                [accent[0], accent[1], accent[2], 250]
+            } else {
+                [accent[0], accent[1], accent[2], 222]
+            },
         );
-        let l0 = "Create Snapshot & Reload";
-        let t0 = 22 + (bw - self.painter.measure_text(l0, 12.2)) / 2;
+        let l0 = if checks_ok {
+            "Snapshot & Reload"
+        } else {
+            "Reload Blocked (Verify Failed)"
+        };
+        let t0 = 22 + (bw - self.painter.measure_text(l0, 12.0)) / 2;
         self.painter
-            .draw_text(buf, w, h, t0, by + 11, bw - 8, l0, 12.2, [246, 255, 250, 255]);
-        self.popup_hits.push(HitRegion {
-            rect: Rectangle::new((ox + 22, oy + by).into(), (bw, 36).into()),
-            action: UiAction::SeamlessReloadWm,
-            right_action: None,
-            scroll_action: None,
-            id: hit_id,
-        });
+            .draw_text(buf, w, h, t0, by + 11, bw - 8, l0, 12.0, [246, 255, 250, 255]);
+        if checks_ok {
+            self.popup_hits.push(HitRegion {
+                rect: Rectangle::new((ox + 22, oy + by).into(), (bw, 36).into()),
+                action: UiAction::SeamlessReloadWm,
+                right_action: None,
+                scroll_action: None,
+                id: hit_id,
+            });
+        }
         hit_id += 1;
 
         let bx1 = 22 + bw + 14;
@@ -6868,7 +12004,8 @@ impl ShellUi {
     ) -> bool {
         let accent = config.accent_rgb();
         let editing_reply = self.notif_reply_target == Some(n.id);
-        let has_chips = !n.actions.is_empty() || !n.suggested_actions.is_empty();
+        let expanded = n.expandable && !n.options.is_empty() && self.expanded_notifs.contains(&n.id);
+        let has_chips = !n.actions.is_empty() || !n.suggested_actions.is_empty() || (n.expandable && !n.options.is_empty());
         let has_recap = config.notification_summaries_enabled && n.summary_recap.is_some();
         let mut card_h = 54;
         if !n.body.is_empty() || has_recap {
@@ -6876,6 +12013,9 @@ impl ShellUi {
         }
         if has_recap {
             card_h += 12;
+        }
+        if expanded {
+            card_h += (n.options.len() as i32) * 26 + 6;
         }
         if editing_reply {
             card_h += 32;
@@ -7060,10 +12200,102 @@ impl ShellUi {
             *hit_id += 1;
         }
 
+        if expanded {
+            let mut opt_y = *y + if has_recap { 70 } else if !n.body.is_empty() { 60 } else { 44 };
+            for opt in &n.options {
+                let hov = self.hovered_hit_id == Some(*hit_id);
+                let row_bg = if !opt.available {
+                    [20, 26, 40, 150]
+                } else if opt.checked {
+                    [accent[0], accent[1], accent[2], if hov { 245 } else { 215 }]
+                } else if hov {
+                    [44, 58, 92, 232]
+                } else {
+                    [26, 36, 58, 220]
+                };
+                fill_rounded_rect(buf, w, h, 24, opt_y, w - 48, 22, 6, row_bg);
+                let mark = if !opt.available {
+                    "○"
+                } else if opt.checked {
+                    "✓\u{FE0E}"
+                } else {
+                    "☐\u{FE0E}"
+                };
+                let line = if opt.available {
+                    format!("{mark}  {}", opt.label)
+                } else {
+                    format!("{mark}  {} (unavailable)", opt.label)
+                };
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    32,
+                    opt_y + 5,
+                    w - 64,
+                    &line,
+                    10.5,
+                    if opt.available {
+                        [244, 248, 255, 255]
+                    } else {
+                        [126, 138, 166, 185]
+                    },
+                );
+                if opt.available {
+                    self.popup_hits.push(HitRegion {
+                        rect: Rectangle::new((ox + 24, oy + opt_y).into(), (w - 48, 22).into()),
+                        action: UiAction::SelectNotifOption {
+                            notif_id: n.id,
+                            key: opt.key.clone(),
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: *hit_id,
+                    });
+                }
+                *hit_id += 1;
+                opt_y += 26;
+            }
+        }
+
         // Action + Smart Suggested Chips row
         if has_chips {
             let mut ax = 26;
             let row_y = *y + card_h - 27;
+            if n.expandable && !n.options.is_empty() {
+                let exp_lbl = if expanded { "▴ Hide" } else { "▾ Expand" };
+                let ew = (self.painter.measure_text(exp_lbl, 10.5) + 14).clamp(64, 96);
+                let hov = self.hovered_hit_id == Some(*hit_id);
+                fill_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    ax,
+                    row_y,
+                    ew,
+                    21,
+                    6,
+                    if expanded {
+                        [accent[0], accent[1], accent[2], 215]
+                    } else if hov {
+                        [48, 64, 98, 235]
+                    } else {
+                        [34, 46, 74, 225]
+                    },
+                );
+                let etx = ax + (ew - self.painter.measure_text(exp_lbl, 10.5)) / 2;
+                self.painter
+                    .draw_text(buf, w, h, etx, row_y + 4, ew - 6, exp_lbl, 10.5, [244, 248, 255, 255]);
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + ax, oy + row_y).into(), (ew, 21).into()),
+                    action: UiAction::ToggleNotifExpanded(n.id),
+                    right_action: None,
+                    scroll_action: None,
+                    id: *hit_id,
+                });
+                *hit_id += 1;
+                ax += ew + 6;
+            }
             for act in n.actions.iter().take(2) {
                 let aw = (self.painter.measure_text(&act.label, 10.5) + 16).clamp(56, 134);
                 if ax + aw > w - 20 { break; }
@@ -7154,10 +12386,20 @@ impl ShellUi {
             return;
         };
 
-        let tw = 356.min(output_geo.size.w - 24).max(250);
+        let tw = 368.min(output_geo.size.w - 24).max(268);
         let first_sug = item.suggested_actions.first();
-        let has_act = !item.actions.is_empty() || updates.local_update_ready || first_sug.is_some();
-        let th = if has_act { 98 } else { 76 };
+        let expanded =
+            item.expandable && !item.options.is_empty() && self.expanded_notifs.contains(&item.id);
+        let has_act = !item.actions.is_empty()
+            || updates.local_update_ready
+            || first_sug.is_some()
+            || (item.expandable && !item.options.is_empty());
+        let opt_h = if expanded {
+            (item.options.len() as i32) * 26 + 6
+        } else {
+            0
+        };
+        let th = (if has_act { 98 } else { 76 }) + opt_h;
         let ph = config.panel_height.clamp(34, 56);
         let pad = if config.shelf_style == ShelfStyle::Floating { 16 } else { 10 };
         let tx = output_geo.loc.x + (output_geo.size.w - tw - 14).max(10);
@@ -7169,7 +12411,7 @@ impl ShellUi {
         self.toast_rect = Rectangle::new((tx, ty).into(), (tw, th).into());
 
         let sig = format!(
-            "{}x{}@{},{}:{}:{}:{}:{}:{}",
+            "{}x{}@{},{}:{}:{}:{}:{}:{}:{}",
             tw,
             th,
             tx,
@@ -7178,7 +12420,8 @@ impl ShellUi {
             notifs.version,
             self.hovered_hit_id.unwrap_or(usize::MAX),
             updates.local_update_ready,
-            config.allow_notification_snooze
+            config.allow_notification_snooze,
+            expanded,
         );
         let accent = config.accent_rgb();
         if sig != self.toast_signature || self.toast_buffer.is_none() {
@@ -7215,21 +12458,114 @@ impl ShellUi {
             }
             fill_rounded_rect(&mut buf, tw, th, tw - 30, 8, 22, 20, 6, [34, 44, 70, 220]);
             self.painter.draw_text(&mut buf, tw, th, tw - 23, 12, 16, "x", 11.0, [238, 244, 255, 255]);
+
+            if expanded {
+                let mut oy_opt = 64;
+                for (oi, opt) in item.options.iter().enumerate() {
+                    let hid = 9980 + oi;
+                    let hov = self.hovered_hit_id == Some(hid);
+                    let row_bg = if !opt.available {
+                        [22, 28, 44, 155]
+                    } else if opt.checked {
+                        [accent[0], accent[1], accent[2], if hov { 245 } else { 220 }]
+                    } else if hov {
+                        [44, 58, 92, 235]
+                    } else {
+                        [28, 38, 62, 225]
+                    };
+                    fill_rounded_rect(&mut buf, tw, th, 14, oy_opt, tw - 28, 22, 6, row_bg);
+                    let mark = if !opt.available {
+                        "○"
+                    } else if opt.checked {
+                        "✓\u{FE0E}"
+                    } else {
+                        "☐\u{FE0E}"
+                    };
+                    let txt = if opt.available {
+                        format!("{mark}  {}", opt.label)
+                    } else {
+                        format!("{mark}  {} (N/A)", opt.label)
+                    };
+                    self.painter.draw_text(
+                        &mut buf,
+                        tw,
+                        th,
+                        22,
+                        oy_opt + 5,
+                        tw - 44,
+                        &txt,
+                        10.5,
+                        if opt.available {
+                            [244, 248, 255, 255]
+                        } else {
+                            [130, 142, 170, 185]
+                        },
+                    );
+                    oy_opt += 26;
+                }
+            }
+
             if has_act {
-                let lbl = item
-                    .actions
-                    .first()
-                    .map(|a| a.label.as_str())
-                    .or_else(|| first_sug.map(|s| s.label.as_str()))
-                    .unwrap_or("Reload WM Now");
-                fill_rounded_rect(&mut buf, tw, th, 14, th - 30, 146, 22, 6, [accent[0], accent[1], accent[2], 225]);
-                let atx = 14 + (146 - self.painter.measure_text(lbl, 11.0)) / 2;
-                self.painter.draw_text(&mut buf, tw, th, atx, th - 25, 138, lbl, 11.0, [246, 250, 255, 255]);
+                let mut ax = 14;
+                if item.expandable && !item.options.is_empty() {
+                    let exp_lbl = if expanded { "▴ Hide" } else { "▾ Expand" };
+                    let ew = 76;
+                    fill_rounded_rect(
+                        &mut buf,
+                        tw,
+                        th,
+                        ax,
+                        th - 30,
+                        ew,
+                        22,
+                        6,
+                        if expanded {
+                            [accent[0], accent[1], accent[2], 220]
+                        } else {
+                            [38, 50, 82, 230]
+                        },
+                    );
+                    let etx = ax + (ew - self.painter.measure_text(exp_lbl, 11.0)) / 2;
+                    self.painter.draw_text(&mut buf, tw, th, etx, th - 25, ew - 6, exp_lbl, 11.0, [246, 250, 255, 255]);
+                    ax += ew + 6;
+                }
+                if !item.actions.is_empty() || updates.local_update_ready || first_sug.is_some() {
+                    let lbl = item
+                        .actions
+                        .first()
+                        .map(|a| a.label.as_str())
+                        .or_else(|| first_sug.map(|s| s.label.as_str()))
+                        .unwrap_or("Reload WM Now");
+                    let bw = (tw - ax - 14).min(156);
+                    if bw >= 70 {
+                        fill_rounded_rect(&mut buf, tw, th, ax, th - 30, bw, 22, 6, [accent[0], accent[1], accent[2], 225]);
+                        let atx = ax + (bw - self.painter.measure_text(lbl, 11.0)) / 2;
+                        self.painter.draw_text(&mut buf, tw, th, atx, th - 25, bw - 8, lbl, 11.0, [246, 250, 255, 255]);
+                    }
+                }
             }
             update_memory_buffer(&mut self.toast_buffer, &mut self.toast_buf_size, (tw, th), &buf);
             self.toast_pixels = buf;
         }
 
+        if expanded {
+            let mut oy_opt = 64;
+            for (oi, opt) in item.options.iter().enumerate() {
+                if opt.available {
+                    self.toast_hits.push(HitRegion {
+                        rect: Rectangle::new((tx + 14, ty + oy_opt).into(), (tw - 28, 22).into()),
+                        action: UiAction::SelectNotifOption {
+                            notif_id: item.id,
+                            key: opt.key.clone(),
+                        },
+                        right_action: None,
+                        scroll_action: None,
+                        id: 9980 + oi,
+                    });
+                }
+                oy_opt += 26;
+            }
+        }
         self.toast_hits.push(HitRegion {
             rect: Rectangle::new((tx, ty).into(), (tw, th).into()),
             action: UiAction::ToggleNotifications,
@@ -7238,27 +12574,44 @@ impl ShellUi {
             id: 9990,
         });
         if has_act {
-            let act = if let Some(first) = item.actions.first() {
-                UiAction::InvokeNotificationAction {
-                    id: item.id,
-                    key: first.key.clone(),
+            let mut ax = 14;
+            if item.expandable && !item.options.is_empty() {
+                let ew = 76;
+                self.toast_hits.push(HitRegion {
+                    rect: Rectangle::new((tx + ax, ty + th - 30).into(), (ew, 22).into()),
+                    action: UiAction::ToggleNotifExpanded(item.id),
+                    right_action: None,
+                    scroll_action: None,
+                    id: 9994,
+                });
+                ax += ew + 6;
+            }
+            if !item.actions.is_empty() || updates.local_update_ready || first_sug.is_some() {
+                let act = if let Some(first) = item.actions.first() {
+                    UiAction::InvokeNotificationAction {
+                        id: item.id,
+                        key: first.key.clone(),
+                    }
+                } else if let Some(sug) = first_sug {
+                    UiAction::RunSuggestedAction {
+                        id: item.id,
+                        kind: sug.kind,
+                        payload: sug.payload.clone(),
+                    }
+                } else {
+                    UiAction::PromptReloadConfirm("New compositor update ready to reload".to_string())
+                };
+                let bw = (tw - ax - 14).min(156);
+                if bw >= 70 {
+                    self.toast_hits.push(HitRegion {
+                        rect: Rectangle::new((tx + ax, ty + th - 30).into(), (bw, 22).into()),
+                        action: act,
+                        right_action: None,
+                        scroll_action: None,
+                        id: 9991,
+                    });
                 }
-            } else if let Some(sug) = first_sug {
-                UiAction::RunSuggestedAction {
-                    id: item.id,
-                    kind: sug.kind,
-                    payload: sug.payload.clone(),
-                }
-            } else {
-                UiAction::PromptReloadConfirm("New compositor update ready to reload".to_string())
-            };
-            self.toast_hits.push(HitRegion {
-                rect: Rectangle::new((tx + 14, ty + th - 30).into(), (146, 22).into()),
-                action: act,
-                right_action: None,
-                scroll_action: None,
-                id: 9991,
-            });
+            }
         }
         if config.allow_notification_snooze {
             self.toast_hits.push(HitRegion {
@@ -7278,6 +12631,350 @@ impl ShellUi {
             right_action: None,
             scroll_action: None,
             id: 9992,
+        });
+    }
+
+    fn short_split_label(raw: &str, max_chars: usize) -> String {
+        let trimmed = raw.trim();
+        let source = if trimmed.is_empty() { "Window" } else { trimmed };
+        let count = source.chars().count();
+        if count <= max_chars {
+            source.to_string()
+        } else {
+            let take = max_chars.saturating_sub(2).max(1);
+            let mut out: String = source.chars().take(take).collect();
+            out.push_str("..");
+            out
+        }
+    }
+
+    pub fn ensure_multitask_bar(&mut self, current_output_geo: Rectangle<i32, Logical>, config: &Config) {
+        if self.active_popup != ActivePopup::None {
+            self.multitask_hits.clear();
+            self.multitask_buffer = None;
+            self.multitask_signature.clear();
+            self.multitask_rect = Rectangle::default();
+            return;
+        }
+        let Some(ref sug) = self.multitask_suggestion else {
+            self.multitask_hits.clear();
+            self.multitask_buffer = None;
+            self.multitask_signature.clear();
+            self.multitask_rect = Rectangle::default();
+            return;
+        };
+        if !current_output_geo.overlaps(sug.output_geo) {
+            return;
+        }
+
+        self.multitask_hits.clear();
+        let out_geo = sug.output_geo;
+        let tw = 492.min(out_geo.size.w - 32).max(336);
+        let th = 98;
+        let ph = config.panel_height.clamp(34, 56);
+        let pad = if config.shelf_style == ShelfStyle::Floating { 16 } else { 10 };
+        let tx = out_geo.loc.x + ((out_geo.size.w - tw) / 2).max(12);
+        let ty = out_geo.loc.y
+            + match config.panel_position {
+                PanelPosition::Top => ph + pad,
+                PanelPosition::Bottom => (out_geo.size.h - ph - th - pad).max(12),
+            };
+        self.multitask_rect = Rectangle::new((tx, ty).into(), (tw, th).into());
+
+        let has_video = sug.primary_is_video || sug.companion_is_video;
+        let hovered = self.hovered_hit_id.unwrap_or(usize::MAX);
+        let sig = format!(
+            "{}x{}@{},{}:{}:{}:{}:{}:{}:{}:{},{},{},{}:{},{},{},{}",
+            tw,
+            th,
+            tx,
+            ty,
+            sug.primary_id,
+            sug.companion_id,
+            sug.primary_title,
+            sug.companion_title,
+            has_video,
+            hovered,
+            sug.primary_rect.loc.x,
+            sug.primary_rect.loc.y,
+            sug.primary_rect.size.w,
+            sug.primary_rect.size.h,
+            sug.companion_rect.loc.x,
+            sug.companion_rect.loc.y,
+            sug.companion_rect.size.w,
+            sug.companion_rect.size.h,
+        );
+        let accent = config.accent_rgb();
+        if sig != self.multitask_signature || self.multitask_buffer.is_none() {
+            self.multitask_signature = sig;
+            let needed = (tw * th * 4) as usize;
+            if self.multitask_pixels.len() != needed {
+                self.multitask_pixels.resize(needed, 0);
+            } else {
+                self.multitask_pixels.fill(0);
+            }
+            let mut buf = std::mem::take(&mut self.multitask_pixels);
+            fill_rounded_rect(&mut buf, tw, th, 0, 0, tw, th, 13, [14, 19, 34, 246]);
+            stroke_rounded_rect(
+                &mut buf,
+                tw,
+                th,
+                0,
+                0,
+                tw,
+                th,
+                13,
+                1,
+                [accent[0], accent[1], accent[2], 188],
+            );
+
+            // Live proportional mini wireframe showing how both apps will look side by side
+            let px = 12;
+            let py = 13;
+            let pw = 110;
+            let ph_box = 72;
+            fill_rounded_rect(&mut buf, tw, th, px, py, pw, ph_box, 8, [9, 13, 25, 245]);
+            stroke_rounded_rect(
+                &mut buf,
+                tw,
+                th,
+                px,
+                py,
+                pw,
+                ph_box,
+                8,
+                1,
+                [66, 86, 126, 175],
+            );
+
+            let out_w = out_geo.size.w.max(1) as f32;
+            let out_h = out_geo.size.h.max(1) as f32;
+            let fx = px + 4;
+            let fy = py + 4;
+            let fw = pw - 8;
+            let fh = ph_box - 8;
+
+            let c_area = (sug.companion_rect.size.w.max(1) as i64 * sug.companion_rect.size.h.max(1) as i64) as f32;
+            let p_area = (sug.primary_rect.size.w.max(1) as i64 * sug.primary_rect.size.h.max(1) as i64) as f32;
+            let total_area = (c_area + p_area).max(1.0);
+            let c_pct = ((c_area / total_area) * 100.0).round() as i32;
+            let p_pct = 100 - c_pct;
+
+            let mut panes = [
+                (
+                    false,
+                    sug.companion_rect,
+                    sug.companion_title.as_str(),
+                    sug.companion_is_video,
+                    c_pct,
+                ),
+                (
+                    true,
+                    sug.primary_rect,
+                    sug.primary_title.as_str(),
+                    sug.primary_is_video,
+                    p_pct,
+                ),
+            ];
+            panes.sort_by_key(|p| (p.1.loc.x, p.1.loc.y));
+
+            for (is_prim, r, title, is_vid, pct) in panes {
+                let mut rx = fx
+                    + (((r.loc.x - out_geo.loc.x) as f32 / out_w) * fw as f32).round() as i32
+                    + 1;
+                let mut ry = fy
+                    + (((r.loc.y - out_geo.loc.y) as f32 / out_h) * fh as f32).round() as i32
+                    + 1;
+                let min_rw = 18.min(fw.max(1));
+                let min_rh = 18.min(fh.max(1));
+                let rw = (((r.size.w as f32 / out_w) * fw as f32).round() as i32 - 2)
+                    .clamp(min_rw, fw.max(min_rw));
+                let rh = (((r.size.h as f32 / out_h) * fh as f32).round() as i32 - 2)
+                    .clamp(min_rh, fh.max(min_rh));
+                let max_rx = (fx + fw - rw).max(fx);
+                let max_ry = (fy + fh - rh).max(fy);
+                rx = rx.clamp(fx, max_rx);
+                ry = ry.clamp(fy, max_ry);
+                let (fill, edge, hdr) = if is_prim {
+                    (
+                        [accent[0], accent[1], accent[2], 74],
+                        [accent[0], accent[1], accent[2], 235],
+                        [accent[0], accent[1], accent[2], 145],
+                    )
+                } else {
+                    ([46, 152, 210, 62], [104, 212, 248, 220], [82, 186, 234, 130])
+                };
+                fill_rounded_rect(&mut buf, tw, th, rx, ry, rw, rh, 5, fill);
+                stroke_rounded_rect(&mut buf, tw, th, rx, ry, rw, rh, 5, 1, edge);
+                fill_rounded_rect(&mut buf, tw, th, rx + 2, ry + 2, (rw - 4).max(8), 7, 3, hdr);
+                let tag = if is_vid {
+                    format!("{}%", pct)
+                } else {
+                    Self::short_split_label(title, 7)
+                };
+                self.painter.draw_text(
+                    &mut buf,
+                    tw,
+                    th,
+                    rx + 4,
+                    ry + 14,
+                    (rw - 8).max(12),
+                    &tag,
+                    8.5,
+                    [240, 246, 255, 245],
+                );
+                let sub = if is_vid { "VIDEO" } else { "APP" };
+                self.painter.draw_text(
+                    &mut buf,
+                    tw,
+                    th,
+                    rx + 4,
+                    ry + 28,
+                    (rw - 8).max(12),
+                    sub,
+                    8.0,
+                    [196, 216, 244, 220],
+                );
+            }
+
+            let cx = px + pw + 12;
+            let max_text_w = (tw - cx - 34).max(120);
+            let eyebrow = if has_video {
+                "MULTITASKING • VIDEO PRIORITY SPLIT"
+            } else {
+                "MULTITASKING • SPLIT LAYOUT AVAILABLE"
+            };
+            self.painter.draw_text(
+                &mut buf,
+                tw,
+                th,
+                cx,
+                12,
+                max_text_w,
+                eyebrow,
+                10.0,
+                [
+                    accent[0].max(115),
+                    accent[1].max(165),
+                    accent[2].max(230),
+                    255,
+                ],
+            );
+
+            let left_name = Self::short_split_label(panes[0].2, 15);
+            let right_name = Self::short_split_label(panes[1].2, 15);
+            let summary = format!(
+                "{} ({}%)  +  {} ({}%)",
+                left_name, panes[0].4, right_name, panes[1].4
+            );
+            self.painter.draw_text(
+                &mut buf,
+                tw,
+                th,
+                cx,
+                29,
+                max_text_w + 16,
+                &summary,
+                12.5,
+                [244, 248, 255, 255],
+            );
+
+            let btn_y = th - 36;
+            let accept_w = 136.min((tw - cx - 98).max(108));
+            let dismiss_w = 80;
+            let accept_bg = if hovered == 9995 {
+                [
+                    accent[0].saturating_add(24),
+                    accent[1].saturating_add(24),
+                    accent[2].saturating_add(24),
+                    245,
+                ]
+            } else {
+                [accent[0], accent[1], accent[2], 222]
+            };
+            fill_rounded_rect(&mut buf, tw, th, cx, btn_y, accept_w, 26, 7, accept_bg);
+            let accept_lbl = "Enter Split View";
+            let atx = cx + ((accept_w - self.painter.measure_text(accept_lbl, 11.5)) / 2).max(6);
+            self.painter.draw_text(
+                &mut buf,
+                tw,
+                th,
+                atx,
+                btn_y + 7,
+                accept_w - 10,
+                accept_lbl,
+                11.5,
+                [250, 252, 255, 255],
+            );
+
+            let dx = cx + accept_w + 8;
+            let dismiss_bg = if hovered == 9996 {
+                [48, 62, 96, 240]
+            } else {
+                [34, 44, 70, 224]
+            };
+            fill_rounded_rect(&mut buf, tw, th, dx, btn_y, dismiss_w, 26, 7, dismiss_bg);
+            let dtx = dx + ((dismiss_w - self.painter.measure_text("Not Now", 11.0)) / 2).max(6);
+            self.painter.draw_text(
+                &mut buf,
+                tw,
+                th,
+                dtx,
+                btn_y + 7,
+                dismiss_w - 8,
+                "Not Now",
+                11.0,
+                [218, 230, 250, 255],
+            );
+
+            let close_bg = if hovered == 9997 {
+                [56, 70, 104, 240]
+            } else {
+                [32, 42, 66, 215]
+            };
+            fill_rounded_rect(&mut buf, tw, th, tw - 28, 10, 20, 20, 6, close_bg);
+            self.painter
+                .draw_text(&mut buf, tw, th, tw - 21, 14, 14, "x", 10.5, [232, 240, 255, 255]);
+
+            update_memory_buffer(
+                &mut self.multitask_buffer,
+                &mut self.multitask_buf_size,
+                (tw, th),
+                &buf,
+            );
+            self.multitask_pixels = buf;
+        }
+
+        // Clicking the mini live preview diagram OR the primary button enters split view
+        self.multitask_hits.push(HitRegion {
+            rect: Rectangle::new((tx + 12, ty + 13).into(), (110, 72).into()),
+            action: UiAction::AcceptMultitaskSuggestion,
+            right_action: Some(UiAction::DismissMultitaskSuggestion),
+            scroll_action: None,
+            id: 9994,
+        });
+        let cx = 12 + 110 + 12;
+        let accept_w = 136.min((tw - cx - 98).max(108));
+        self.multitask_hits.push(HitRegion {
+            rect: Rectangle::new((tx + cx, ty + th - 36).into(), (accept_w, 26).into()),
+            action: UiAction::AcceptMultitaskSuggestion,
+            right_action: None,
+            scroll_action: None,
+            id: 9995,
+        });
+        self.multitask_hits.push(HitRegion {
+            rect: Rectangle::new((tx + cx + accept_w + 8, ty + th - 36).into(), (80, 26).into()),
+            action: UiAction::DismissMultitaskSuggestion,
+            right_action: None,
+            scroll_action: None,
+            id: 9996,
+        });
+        self.multitask_hits.push(HitRegion {
+            rect: Rectangle::new((tx + tw - 28, ty + 10).into(), (20, 20).into()),
+            action: UiAction::DismissMultitaskSuggestion,
+            right_action: None,
+            scroll_action: None,
+            id: 9997,
         });
     }
 
@@ -7868,7 +13565,9 @@ impl ShellUi {
 
         if in_filtered_category && !self.search_query.trim().is_empty() && all_match_count > 0 {
             let btn_lbl = format!("Search in All Categories ({all_match_count})");
-            let bw = (self.painter.measure_text(&btn_lbl, 11.5) + 22).clamp(170, w - 32);
+            let max_bw = (w - 32).max(1);
+            let bw = (self.painter.measure_text(&btn_lbl, 11.5) + 22)
+                .clamp(170.min(max_bw), max_bw);
             let hov = self.hovered_hit_id == Some(hit_id);
             fill_rounded_rect(
                 buf,
@@ -8040,6 +13739,32 @@ impl ShellUi {
                     10.5,
                     [172, 188, 220, 235],
                 );
+                if self.newly_installed_app_ids.contains(&app.id) {
+                    let nw = self.painter.measure_text("NEW", 10.0) + 12;
+                    let nx = w - 26 - tw - 6 - nw;
+                    fill_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        nx,
+                        ry + 11,
+                        nw,
+                        18,
+                        5,
+                        [accent[0], accent[1], accent[2], 235],
+                    );
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        nx + 6,
+                        ry + 14,
+                        nw,
+                        "NEW",
+                        10.0,
+                        [248, 252, 255, 255],
+                    );
+                }
 
                 self.popup_hits.push(HitRegion {
                     rect: Rectangle::new((ox + 16, oy + ry).into(), (w - 32, row_h - 4).into()),
@@ -8108,8 +13833,12 @@ impl ShellUi {
     ) {
         let accent = config.accent_rgb();
         let mut y = 14;
+        let lock_lbl = match config.lock_screen_mode {
+            crate::config::LockScreenMode::LightDm => "Lock via LightDM (Win+L)",
+            crate::config::LockScreenMode::BuiltInLegacy => "Lock Screen (Win+L)",
+        };
         let items = [
-            ("Lock Screen (Win+L)", UiAction::LockScreen, [40, 60, 100, 230]),
+            (lock_lbl, UiAction::LockScreen, [40, 60, 100, 230]),
             ("Exit to LightDM", UiAction::QuitSession, [52, 64, 96, 220]),
             ("Reload Config & Apps", UiAction::ReloadConfig, [30, 40, 66, 220]),
             ("Suspend", UiAction::SystemSuspend, [30, 40, 66, 220]),
@@ -8663,6 +14392,9 @@ mod tests {
             maximized: false,
             is_terminal: true,
             minimal_view: false,
+            app_id: "Alacritty".into(),
+            icon_name: String::new(),
+            ..Default::default()
         }];
         let globals = vec![GlobalWindowInfo {
             workspace: 0,
@@ -8675,6 +14407,7 @@ mod tests {
             maximized: false,
             is_terminal: true,
             minimal_view: false,
+            output_name: String::new(),
         }];
 
         let notifs = NotificationSnapshot::default();
@@ -8874,6 +14607,62 @@ mod tests {
         cfg.show_refresh_overlay = false;
         ui.ensure_saver_overlay(primary_geo, &cfg, true);
         assert!(ui.saver_overlay_buffer.is_none());
+
+        // Floating Smart Multitasking card renders live side-by-side layout preview & responds to Accept/Dismiss.
+        let vid_split_left = Rectangle::new((1928, 8).into(), (1620, 1424).into());
+        let side_split_right = Rectangle::new((3556, 8).into(), (916, 1424).into());
+        ui.multitask_suggestion = Some(MultitaskSuggestion {
+            primary_id: 42,
+            companion_id: 7,
+            primary_title: "Alacritty".to_string(),
+            companion_title: "Zen".to_string(),
+            primary_zone: SnapZone::RightHalf,
+            companion_zone: SnapZone::LeftHalf,
+            primary_rect: side_split_right,
+            companion_rect: vid_split_left,
+            primary_is_video: false,
+            companion_is_video: true,
+            output_name: "DisplayPort-3".to_string(),
+            output_geo: secondary_geo,
+            expires_at: Instant::now() + std::time::Duration::from_secs(10),
+        });
+        ui.ensure_multitask_bar(secondary_geo, &cfg);
+        assert!(ui.multitask_buffer.is_some());
+        assert!(secondary_geo.overlaps(ui.multitask_rect));
+        let acc_hit = ui
+            .multitask_hits
+            .iter()
+            .find(|h| h.action == UiAction::AcceptMultitaskSuggestion && h.id == 9995)
+            .expect("accept split button");
+        let dis_hit = ui
+            .multitask_hits
+            .iter()
+            .find(|h| h.action == UiAction::DismissMultitaskSuggestion && h.id == 9996)
+            .expect("dismiss split button");
+        let acc_pt: Point<f64, Logical> =
+            ((acc_hit.rect.loc.x + 8) as f64, (acc_hit.rect.loc.y + 8) as f64).into();
+        let dis_pt: Point<f64, Logical> =
+            ((dis_hit.rect.loc.x + 8) as f64, (dis_hit.rect.loc.y + 8) as f64).into();
+        assert!(ui.captures_pointer(acc_pt));
+        assert_eq!(ui.click_at(acc_pt, false), Some(UiAction::AcceptMultitaskSuggestion));
+        assert_eq!(ui.click_at(dis_pt, false), Some(UiAction::DismissMultitaskSuggestion));
+        assert_eq!(ui.click_at(acc_pt, true), Some(UiAction::DismissMultitaskSuggestion));
+        ui.open_popup(ActivePopup::StartMenu);
+        ui.ensure_multitask_bar(secondary_geo, &cfg);
+        assert!(ui.multitask_buffer.is_none());
+        ui.close_popup();
+
+        // Taskbar-only OLED dim scales pixel brightness while keeping floating rounded corners transparent.
+        ui.panel_idle_dim_alpha = 0.0;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let bright_center = ui.panel_pixels[((19 * ui.panel_buf_size.0 as usize) + (ui.panel_buf_size.0 as usize / 2)) * 4];
+        ui.panel_idle_dim_alpha = 0.45;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let dimmed_center = ui.panel_pixels[((19 * ui.panel_buf_size.0 as usize) + (ui.panel_buf_size.0 as usize / 2)) * 4];
+        let top_left_corner_alpha = ui.panel_pixels[3];
+        assert!(dimmed_center <= bright_center);
+        assert_eq!(top_left_corner_alpha, 0);
+        ui.panel_idle_dim_alpha = 0.0;
     }
 
     #[test]
@@ -8946,7 +14735,7 @@ mod tests {
         assert!(orig_vol < orig_notif);
 
         // Move Volume rightward past Notif and hide Brightness pill.
-        for _ in 0..5 {
+        for _ in 0..6 {
             assert!(cfg.move_taskbar_tile("vol", 1));
         }
         assert!(cfg.toggle_taskbar_tile_visible("bright"));
@@ -8959,5 +14748,1156 @@ mod tests {
         ui.ensure_popup(primary_geo, primary_geo, &cfg, &ws_counts, &tasks, &globals, &apps, &sys, &notifs, &updates, "14:30:00");
         assert!(ui.popup_hits.iter().any(|h| matches!(h.action, UiAction::MoveTaskbarQuickTile(_, -1))));
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ResetTaskbarQuickTiles));
+    }
+
+    #[test]
+    fn taskbar_right_click_unlock_dnd_media_bt_and_alignment_work() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        let apps = sample_apps();
+        let mut sys = SystemSnapshot::default();
+        sys.bluetooth_on = true;
+        sys.bluetooth_connected_device = "Sony WH-1000XM5".to_string();
+        sys.media_players.push(crate::system_ctrl::MediaPlayerInfo {
+            bus_name: "org.mpris.MediaPlayer2.spotify".to_string(),
+            identity: "Spotify".to_string(),
+            playback_status: "Playing".to_string(),
+            title: "Chopin Nocturne".to_string(),
+            artist: "Rubinstein".to_string(),
+        });
+        let ws_counts = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let tasks = vec![TaskWindowInfo {
+            title: "Alacritty".into(),
+            focused: true,
+            floating: false,
+            always_on_top: false,
+            minimized: false,
+            maximized: false,
+            is_terminal: true,
+            minimal_view: false,
+            app_id: "Alacritty".into(),
+            icon_name: String::new(),
+            ..Default::default()
+        }];
+        let globals = Vec::new();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let primary_geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+
+        // 1. Window alignment Left vs Center vs Right shifts window button X coordinates
+        cfg.taskbar_dynamic_width = false;
+        cfg.taskbar_app_alignment = TaskbarAppAlignment::Left;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let left_win_x = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::FocusWindow(0))
+            .expect("left aligned window hit")
+            .rect
+            .loc
+            .x;
+
+        cfg.taskbar_app_alignment = TaskbarAppAlignment::Center;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let center_win_x = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::FocusWindow(0))
+            .expect("center aligned window hit")
+            .rect
+            .loc
+            .x;
+
+        cfg.taskbar_app_alignment = TaskbarAppAlignment::Right;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let right_win_x = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::FocusWindow(0))
+            .expect("right aligned window hit")
+            .rect
+            .loc
+            .x;
+        assert!(left_win_x < center_win_x && center_win_x < right_win_x);
+        cfg.taskbar_dynamic_width = true;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+
+        // 2. Separate Wi-Fi, Bluetooth, and Media Player tiles exist and open their own popups
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleNetworkPopup));
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleBluetoothPopup));
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleMediaPopup));
+
+        ui.toggle_media_popup();
+        ui.ensure_popup(primary_geo, primary_geo, &cfg, &ws_counts, &tasks, &globals, &apps, &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::MediaPlayPause));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::MediaNext));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::MediaPrev));
+        ui.close_popup();
+
+        // 3. Right-click anywhere on empty taskbar opens ContextTarget::TaskbarPanel with Unlock option
+        let empty_panel_pt: Point<f64, Logical> = (
+            (ui.panel_rect.loc.x + 620) as f64,
+            (ui.panel_rect.loc.y + 12) as f64,
+        )
+            .into();
+        let right_click_act = ui.click_at(empty_panel_pt, true);
+        assert!(matches!(
+            right_click_act,
+            Some(UiAction::OpenContextMenu {
+                target: ContextTarget::TaskbarPanel { .. },
+                ..
+            })
+        ));
+
+        // 4. Unlocking taskbar edit mode enables direct Drag-and-Drop reordering of tiles
+        ui.taskbar_edit_mode = true;
+        ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert!(ui
+            .panel_hits
+            .iter()
+            .any(|h| h.action == UiAction::BeginTaskbarTileDrag("media".to_string())));
+        ui.begin_taskbar_tile_drag("media".to_string());
+        let notif_slot = ui
+            .taskbar_tile_slots
+            .iter()
+            .find(|(id, _)| id == "notif")
+            .map(|(_, r)| r)
+            .copied()
+            .expect("notif slot");
+        ui.update_taskbar_tile_drag(((notif_slot.loc.x + 10) as f64, (notif_slot.loc.y + 10) as f64).into());
+        let (dragged_id, target_idx) = ui.end_taskbar_tile_drag().expect("finished tile drag");
+        assert_eq!(dragged_id, "media");
+        assert!(cfg.move_taskbar_tile_to_index(&dragged_id, target_idx));
+        assert_eq!(cfg.effective_taskbar_tiles().last().map(String::as_str), Some("media"));
+    }
+
+    #[test]
+    fn compact_animated_tiles_media_visibility_workspaces_and_dynamic_classic_work() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        let mut sys = SystemSnapshot::default();
+        sys.wifi_enabled = true;
+        sys.network_label = "HomeFiber-5G".to_string();
+        sys.bluetooth_on = true;
+        sys.bluetooth_connected_device = "WH-1000XM5".to_string();
+        sys.media_players.push(crate::system_ctrl::MediaPlayerInfo {
+            bus_name: "org.mpris.MediaPlayer2.firefox.instance123".to_string(),
+            identity: "Mozilla Firefox".to_string(),
+            playback_status: "Playing".to_string(),
+            title: "Cyberpunk OST Mix".to_string(),
+            artist: "Various".to_string(),
+        });
+
+        let ws_counts = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let updates = UpdateStatus::default();
+        let notifs = NotificationSnapshot::default();
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+
+        // 1. Dynamic workspaces default to 5 + '+' expander up to 9, and power uses monochrome icon only
+        let hidden_player_tasks = vec![TaskWindowInfo {
+            title: "Velox WM — nvim".into(),
+            focused: true,
+            floating: false,
+            always_on_top: false,
+            minimized: false,
+            maximized: false,
+            is_terminal: true,
+            minimal_view: false,
+            app_id: "Alacritty".into(),
+            icon_name: String::new(),
+            ..Default::default()
+        }];
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &hidden_player_tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let ws_hits = ui
+            .panel_hits
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::SwitchWorkspace(_)))
+            .count();
+        assert_eq!(ws_hits, 5);
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ExpandWorkspaceSlot));
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::TogglePowerMenu));
+        // Media player is on another workspace -> tile IS shown
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleMediaPopup));
+
+        // 2. When the user is actively watching that playing video in Firefox, media tile hides
+        let watching_tasks = vec![TaskWindowInfo {
+            title: "Cyberpunk OST Mix - YouTube — Mozilla Firefox".into(),
+            focused: true,
+            floating: false,
+            always_on_top: false,
+            minimized: false,
+            maximized: false,
+            is_terminal: false,
+            minimal_view: false,
+            app_id: "firefox".into(),
+            icon_name: String::new(),
+            ..Default::default()
+        }];
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &watching_tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleMediaPopup));
+
+        // 3. When user switches to a different Firefox tab while audio still plays, media tile returns
+        let other_tab_tasks = vec![TaskWindowInfo {
+            title: "GitHub Pull Requests — Mozilla Firefox".into(),
+            focused: true,
+            floating: false,
+            always_on_top: false,
+            minimized: false,
+            maximized: false,
+            is_terminal: false,
+            minimal_view: false,
+            app_id: "firefox".into(),
+            icon_name: String::new(),
+            ..Default::default()
+        }];
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &other_tab_tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleMediaPopup));
+
+        // 4. Hovering a compact tray icon eases tile_hover_anim > 0 and widens the pill smoothly
+        let wifi_rest = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .expect("wifi hit at rest")
+            .rect;
+        assert!(wifi_rest.size.w <= 40, "expected compact icon-only pill at rest, got {}", wifi_rest.size.w);
+        assert!(ui.update_hover(((wifi_rest.loc.x + 8) as f64, (wifi_rest.loc.y + 8) as f64).into()));
+        for _ in 0..8 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        assert!(ui.is_animating());
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &other_tab_tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let wifi_expanded = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .expect("wifi hit when hovering")
+            .rect;
+        assert!(wifi_expanded.size.w > wifi_rest.size.w);
+
+        // 5. Dynamic Classic Anti-Burn-In drops floating panel margins to full 0..1920 edge-to-edge width
+        cfg.shelf_style = ShelfStyle::Floating;
+        ui.dynamic_classic_active = false;
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &other_tab_tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert!(ui.panel_rect.size.w < geo.size.w);
+        ui.dynamic_classic_active = true;
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &other_tab_tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert_eq!(ui.panel_rect.size.w, geo.size.w);
+        assert_eq!(ui.panel_rect.loc.x, 0);
+    }
+
+    #[test]
+    fn multi_monitor_spanned_and_filtered_panels_route_hits_and_ws_indices() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.multi_monitor_taskbar = crate::config::MultiMonitorTaskbarMode::SpannedAcross;
+        cfg.taskbar_per_monitor_windows = true;
+        let geo_left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let geo_right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let ws_counts = [2, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let tasks = vec![
+            TaskWindowInfo {
+                title: "Left App".into(),
+                focused: false,
+                ws_index: 0,
+                output_name: "DP-1".into(),
+                ..Default::default()
+            },
+            TaskWindowInfo {
+                title: "Right App".into(),
+                focused: true,
+                ws_index: 1,
+                output_name: "DP-2".into(),
+                ..Default::default()
+            },
+        ];
+
+        ui.ensure_panel_inner(
+            geo_left,
+            "",
+            PanelSpanRole::SpanLeft,
+            1,
+            &cfg,
+            0,
+            &ws_counts,
+            &tasks[..1],
+            2,
+            &sys,
+            &notifs,
+            &updates,
+            "14:30",
+            "Thu 26 Nov",
+        );
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleStartMenu));
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::TogglePowerMenu));
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::FocusWindow(0)));
+
+        let mut cache_right = PanelSurfaceCache::default();
+        ui.swap_extra_panel_fields(&mut cache_right);
+        ui.ensure_panel_inner(
+            geo_right,
+            "1920@0",
+            PanelSpanRole::SpanRight,
+            21000,
+            &cfg,
+            0,
+            &ws_counts,
+            &tasks[1..],
+            2,
+            &sys,
+            &notifs,
+            &updates,
+            "14:30",
+            "Thu 26 Nov",
+        );
+        cache_right.visible = true;
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleStartMenu));
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::TogglePowerMenu));
+        assert!(
+            ui.panel_hits.iter().any(|h| h.action == UiAction::FocusWindow(1)),
+            "filtered right monitor tile must keep global workspace index 1"
+        );
+        ui.swap_extra_panel_fields(&mut cache_right);
+        ui.extra_panels.insert("1920@0".into(), cache_right);
+
+        // Right monitor hit test routes clicks cleanly without clobbering primary panel hits.
+        let pwr_rect = ui.extra_panels["1920@0"]
+            .hits
+            .iter()
+            .find(|h| h.action == UiAction::TogglePowerMenu)
+            .expect("power button on right spanned panel")
+            .rect;
+        let act = ui.click_at(((pwr_rect.loc.x + 6) as f64, (pwr_rect.loc.y + 6) as f64).into(), false);
+        assert_eq!(act, Some(UiAction::TogglePowerMenu));
+        assert!(ui.panel_hit_at_panel_geo(((pwr_rect.loc.x + 6) as f64, (pwr_rect.loc.y + 6) as f64).into()).is_some());
+    }
+
+    #[test]
+    fn compact_smart_app_tiles_animate_open_and_drag_reorder_routes_slots() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.taskbar_app_tile_style = TaskbarAppTileStyle::CompactSmart;
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let ws_counts = [2, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let tasks = vec![
+            TaskWindowInfo {
+                title: "Discord".into(),
+                focused: false,
+                ws_index: 0,
+                ..Default::default()
+            },
+            TaskWindowInfo {
+                title: "Firefox".into(),
+                focused: true,
+                ws_index: 1,
+                ..Default::default()
+            },
+        ];
+
+        ui.app_focus_mask = vec![(0, false), (1, true)];
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let slot0_rest = ui.app_tile_slots[0].1;
+        let slot1_rest = ui.app_tile_slots[1].1;
+        assert!(
+            slot0_rest.size.w <= 42 && slot1_rest.size.w >= 112,
+            "unfocused app must start compact (w={}) while focused is expanded (w={})",
+            slot0_rest.size.w,
+            slot1_rest.size.w
+        );
+
+        // Hovering compact unfocused app 0 animates it wider without disturbing tile order
+        assert!(ui.update_hover(((slot0_rest.loc.x + 12) as f64, (slot0_rest.loc.y + 12) as f64).into()));
+        for _ in 0..8 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert!(ui.app_tile_slots[0].1.size.w > slot0_rest.size.w);
+
+        // Dragging tile 0 across center of tile 1 emits (0, 1) swap
+        ui.begin_app_tile_press(0, ((slot0_rest.loc.x + 10) as f64, (slot0_rest.loc.y + 12) as f64).into());
+        assert_eq!(ui.update_app_tile_drag(((slot0_rest.loc.x + 12) as f64, (slot0_rest.loc.y + 12) as f64).into()), None);
+        let slot1_cur = ui.app_tile_slots[1].1;
+        let swap = ui.update_app_tile_drag(((slot1_cur.loc.x + slot1_cur.size.w - 16) as f64, (slot1_cur.loc.y + 12) as f64).into());
+        assert_eq!(swap, Some((0, 1)));
+        assert_eq!(ui.finish_app_tile_press_or_drag(), None);
+    }
+
+    #[test]
+    fn independent_all_uses_single_right_tray_isolates_hover_and_hides_paused_media() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.multi_monitor_taskbar = crate::config::MultiMonitorTaskbarMode::IndependentAll;
+        cfg.taskbar_single_tray = true;
+        let geo_left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let geo_right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let ws_counts = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let updates = UpdateStatus::default();
+        let notifs = NotificationSnapshot::default();
+        let mut sys = SystemSnapshot::default();
+        // Paused player must NOT show media tile on panel
+        sys.media_players.push(crate::system_ctrl::MediaPlayerInfo {
+            bus_name: "org.mpris.MediaPlayer2.spotify".into(),
+            identity: "Spotify".into(),
+            playback_status: "Paused".into(),
+            title: "Paused Track".into(),
+            artist: "Artist".into(),
+        });
+        let tasks = vec![TaskWindowInfo {
+            title: "Editor".into(),
+            focused: false,
+            ws_index: 0,
+            ..Default::default()
+        }];
+
+        // 1. Secondary/left monitor gets AppsOnlyLeft (Apps+Workspaces+Windows, no tray)
+        ui.ensure_panel_inner(
+            geo_left,
+            "",
+            PanelSpanRole::AppsOnlyLeft,
+            1,
+            &cfg,
+            0,
+            &ws_counts,
+            &tasks,
+            1,
+            &sys,
+            &notifs,
+            &updates,
+            "14:30",
+            "Thu 26 Nov",
+        );
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleStartMenu));
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::TogglePowerMenu));
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleNetworkPopup));
+
+        // 2. Rightmost monitor gets Full (Apps + Tray + Clock + Power) and paused media stays hidden
+        let mut cache_right = PanelSurfaceCache::default();
+        ui.swap_extra_panel_fields(&mut cache_right);
+        ui.ensure_panel_inner(
+            geo_right,
+            "1920@0",
+            PanelSpanRole::Full,
+            21000,
+            &cfg,
+            0,
+            &ws_counts,
+            &tasks,
+            1,
+            &sys,
+            &notifs,
+            &updates,
+            "14:30",
+            "Thu 26 Nov",
+        );
+        cache_right.visible = true;
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleStartMenu));
+        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::TogglePowerMenu));
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleMediaPopup));
+        let right_wifi_rect = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .expect("wifi on rightmost monitor")
+            .rect;
+        ui.swap_extra_panel_fields(&mut cache_right);
+        ui.extra_panels.insert("1920@0".into(), cache_right);
+
+        // 3. With single_tray = false (duplicated full trays), hovering monitor 1 wifi NEVER expands monitor 2 wifi
+        cfg.taskbar_single_tray = false;
+        ui.ensure_panel(geo_left, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let left_wifi_rest = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .expect("wifi on left full panel")
+            .rect;
+        assert!(ui.update_hover(((left_wifi_rest.loc.x + 8) as f64, (left_wifi_rest.loc.y + 8) as f64).into()));
+        for _ in 0..8 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        assert!(
+            ui.tile_hover_anim.get("wifi").copied().unwrap_or(0.0) > 0.2,
+            "hovered primary panel wifi anim should grow"
+        );
+        assert_eq!(
+            ui.extra_panels["1920@0"]
+                .tile_hover_anim
+                .get("wifi")
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "non-hovered monitor panel must NOT mirror tile hover animation"
+        );
+        assert_eq!(right_wifi_rect.size.w, left_wifi_rest.size.w);
+    }
+
+    #[test]
+    fn new_app_dot_renders_accent_badge_and_clears_when_start_menu_opens() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.accent_theme = "Emerald".to_string();
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let ws_counts = [0; 9];
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &[], 0, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let sig_before = ui.panel_signature.clone();
+
+        ui.mark_apps_updated(&["brand-new.desktop".to_string()]);
+        assert!(ui.has_new_apps_dot);
+        assert!(ui.newly_installed_app_ids.contains("brand-new.desktop"));
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &[], 0, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert_ne!(ui.panel_signature, sig_before);
+        let accent = cfg.accent_rgb();
+        assert!(
+            ui.panel_pixels
+                .chunks_exact(4)
+                .any(|px| px[0] == accent[0] && px[1] == accent[1] && px[2] == accent[2] && px[3] == 255),
+            "expected selected accent badge dot rendered on Apps button"
+        );
+
+        ui.toggle_start_menu();
+        assert!(!ui.has_new_apps_dot);
+        assert!(ui.newly_installed_app_ids.contains("brand-new.desktop"));
+        ui.close_popup();
+        assert!(ui.newly_installed_app_ids.is_empty());
+    }
+
+    #[test]
+    fn dynamic_width_floating_taskbar_adapts_centered_to_open_windows() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.shelf_style = ShelfStyle::Floating;
+        cfg.taskbar_dynamic_width = true;
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let ws_counts = [3, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+
+        // 0 open windows -> slim centered floating dock
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &[], 0, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let w0 = ui.panel_rect.size.w;
+        let x0 = ui.panel_rect.loc.x;
+        assert!(w0 < 900 && w0 > 350, "expected compact empty dock width, got {w0}");
+        assert!((x0 + w0 / 2 - 960).abs() <= 2, "expected centered dock at x={x0}, w={w0}");
+
+        // Opening 3 windows sets wider target and smoothly animates panel wider while staying centered
+        let three_tasks: Vec<TaskWindowInfo> = (0..3)
+            .map(|i| TaskWindowInfo {
+                title: format!("App Window {i}"),
+                focused: i == 0,
+                ws_index: i,
+                ..Default::default()
+            })
+            .collect();
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &three_tasks, 3, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert!(ui.is_animating(), "changing window count should animate dynamic width");
+        for _ in 0..24 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &three_tasks, 3, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let w3 = ui.panel_rect.size.w;
+        let x3 = ui.panel_rect.loc.x;
+        assert!(w3 > w0 + 300 && w3 < 1892, "expected expanded window-matched width, got {w3}");
+        assert!((x3 + w3 / 2 - 960).abs() <= 2, "expected centered 3-win dock at x={x3}, w={w3}");
+
+        // Disabling dynamic width restores full-width floating bar
+        cfg.taskbar_dynamic_width = false;
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &three_tasks, 3, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        assert_eq!(ui.panel_rect.size.w, 1920 - 28);
+        assert_eq!(ui.panel_rect.loc.x, 14);
+    }
+
+    #[test]
+    fn smooth_top_to_bottom_flip_and_fullscreen_shelf_transitions_progress_cleanly() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.animations_enabled = true;
+        cfg.panel_position = PanelPosition::Top;
+
+        // First settle at Top
+        let (pos0, off0, a0) = ui.step_current_shelf_transitions(true, 0.016, &cfg);
+        assert_eq!(pos0, PanelPosition::Top);
+        assert_eq!(off0, 0);
+        assert!((a0 - 1.0).abs() < 0.001);
+        assert!(!ui.is_animating());
+
+        // Switch target to Bottom -> phase 1 slides UP off Top edge before flipping to Bottom
+        cfg.panel_position = PanelPosition::Bottom;
+        let (pos_mid, off_mid, a_mid) = ui.step_current_shelf_transitions(true, 0.05, &cfg);
+        assert_eq!(pos_mid, PanelPosition::Top);
+        assert!(off_mid < 0 && a_mid < 1.0, "exiting Top edge must slide upward with reduced alpha");
+        assert!(ui.is_animating());
+
+        // Finish exit + enter on Bottom
+        for _ in 0..30 {
+            ui.step_current_shelf_transitions(true, 0.016, &cfg);
+        }
+        let (pos_done, off_done, a_done) = ui.step_current_shelf_transitions(true, 0.016, &cfg);
+        assert_eq!(pos_done, PanelPosition::Bottom);
+        assert_eq!(off_done, 0);
+        assert!((a_done - 1.0).abs() < 0.001);
+        assert!(!ui.is_animating());
+
+        // Initialize scrim on desktop (no fullscreen), then enter fullscreen -> slides down and fades in
+        assert_eq!(ui.step_fullscreen_scrim("DP-1", false, 0.016, &cfg), 0.0);
+        let (fs_pos, fs_off, fs_alpha) = ui.step_current_shelf_transitions(false, 0.04, &cfg);
+        assert_eq!(fs_pos, PanelPosition::Bottom);
+        assert!(fs_off > 0 && fs_alpha < 1.0);
+        let scrim_mid = ui.step_fullscreen_scrim("DP-1", true, 0.06, &cfg);
+        assert!(scrim_mid > 0.05 && scrim_mid < 1.0);
+        assert!(ui.is_animating());
+    }
+
+    #[test]
+    fn chromeos_wifi_popup_lists_networks_prompts_password_and_connects() {
+        let mut ui = ShellUi::new();
+        let cfg = Config::default();
+        let mut sys = SystemSnapshot::default();
+        sys.wifi_enabled = true;
+        sys.network_label = "HomeFiber-5G".to_string();
+        sys.wifi_networks = vec![
+            crate::system_ctrl::WifiNetwork {
+                ssid: "HomeFiber-5G".into(),
+                signal: 88,
+                security: "WPA2".into(),
+                in_use: true,
+                saved: true,
+            },
+            crate::system_ctrl::WifiNetwork {
+                ssid: "Office-Secure".into(),
+                signal: 71,
+                security: "WPA2".into(),
+                in_use: false,
+                saved: false,
+            },
+            crate::system_ctrl::WifiNetwork {
+                ssid: "CafeGuest".into(),
+                signal: 49,
+                security: "Open".into(),
+                in_use: false,
+                saved: false,
+            },
+        ];
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let ws_counts = [0; 9];
+        let updates = UpdateStatus::default();
+        let notifs = NotificationSnapshot::default();
+
+        ui.toggle_network_popup();
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ScanWifi));
+        assert!(
+            ui.popup_hits
+                .iter()
+                .any(|h| h.action == UiAction::DisconnectWifi("HomeFiber-5G".into()))
+        );
+        let office_rect = ui
+            .popup_hits
+            .iter()
+            .find(|h| h.action == UiAction::SelectWifiNetwork("Office-Secure".into()))
+            .expect("available network hit")
+            .rect;
+        assert_eq!(
+            ui.click_at(((office_rect.loc.x + 12) as f64, (office_rect.loc.y + 12) as f64).into(), false),
+            Some(UiAction::SelectWifiNetwork("Office-Secure".into()))
+        );
+
+        ui.wifi_password_target = Some("Office-Secure".into());
+        ui.wifi_password_draft = "secret123".into();
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::SubmitWifiPassword));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::CancelWifiPassword));
+    }
+
+    #[test]
+    fn audio_mixer_popup_omits_dsp_controls_refreshes_on_disconnect_and_updates_popup_renders() {
+        let mut ui = ShellUi::new();
+        let cfg = Config::default();
+        let mut sys = SystemSnapshot::default();
+        sys.dsp_active = true;
+        sys.dsp_using_ladspa = true;
+        sys.dsp_target_sink = Some("alsa_output.pci".into());
+        sys.sinks.push(crate::system_ctrl::AudioDevice {
+            index: 1,
+            name: "alsa_output.pci".into(),
+            description: "Studio DAC".into(),
+            volume_pct: 72,
+            muted: false,
+            is_default: true,
+            disabled: false,
+            is_virtual_role: false,
+        });
+        sys.sinks.push(crate::system_ctrl::AudioDevice {
+            index: 2,
+            name: "bluez_output.AA_BB_CC_DD_EE_FF.1".into(),
+            description: "Buds Pro".into(),
+            volume_pct: 80,
+            muted: false,
+            is_default: false,
+            disabled: false,
+            is_virtual_role: false,
+        });
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let ws_counts = [0; 9];
+        let mut updates = UpdateStatus::default();
+        updates.github_latest_tag = Some("v9.9.9".to_string());
+        updates.github_release_url = Some("https://github.com/example/velox/releases/tag/v9.9.9".to_string());
+        let notifs = NotificationSnapshot::default();
+
+        ui.toggle_audio_mixer();
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        let sig_before = ui.popup_signature.clone();
+
+        // Quick Panel must keep audiophile tuning strictly inside velox-settings.
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::LaunchAudioStudioSettings));
+        assert!(ui.popup_hits.iter().all(|h| matches!(
+            h.action,
+            UiAction::LaunchAudioStudioSettings
+                | UiAction::ClosePopup
+                | UiAction::ToggleSinkMute(_)
+                | UiAction::ToggleSourceMute(_)
+                | UiAction::SetDefaultSink(_)
+                | UiAction::SetDefaultSource(_)
+                | UiAction::CycleRoleRouting { .. }
+                | UiAction::CycleInputRoleRouting { .. }
+                | UiAction::StartSliderDrag {
+                    target: SliderTarget::MasterSink { .. }
+                        | SliderTarget::MasterSource { .. }
+                        | SliderTarget::Brightness,
+                    ..
+                }
+        )));
+        // Anti-clipping locks master slider range to 0..=100 by default
+        assert!(ui.popup_hits.iter().any(|h| matches!(
+            h.action,
+            UiAction::StartSliderDrag {
+                target: SliderTarget::MasterSink { .. },
+                min: 0,
+                max: 100,
+                ..
+            }
+        )));
+
+        // Disconnecting an audio sink must immediately change popup signature so the UI refreshes.
+        sys.sinks.pop();
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert_ne!(sig_before, ui.popup_signature);
+
+        // GitHub Update Available modal exposes Download & Install / Just Download / Not Now.
+        ui.active_popup = ActivePopup::UpdateAvailable;
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::UpdateDownloadInstall));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::UpdateDownloadOnly));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::UpdateNotNow));
+    }
+
+    #[test]
+    fn centered_app_tiles_stay_at_display_center_with_asymmetric_trays_and_multi_monitor() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        assert_eq!(cfg.taskbar_app_alignment, TaskbarAppAlignment::Center);
+        cfg.shelf_style = ShelfStyle::Full;
+        cfg.taskbar_dynamic_width = false;
+
+        let geo_left = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let geo_right = Rectangle::new((1920, 0).into(), (1920, 1080).into());
+        let ws_counts = [2, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut sys = SystemSnapshot::default();
+        sys.wifi_enabled = true;
+        sys.network_label = "UltraFast-5GHz-Home".to_string();
+        sys.bluetooth_on = true;
+        sys.bluetooth_connected_device = "WH-1000XM5".to_string();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let tasks = vec![
+            TaskWindowInfo {
+                title: "Firefox".into(),
+                focused: true,
+                ws_index: 0,
+                ..Default::default()
+            },
+            TaskWindowInfo {
+                title: "Discord".into(),
+                focused: false,
+                ws_index: 1,
+                ..Default::default()
+            },
+        ];
+
+        ui.ensure_panel(geo_left, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let app0 = ui.app_tile_slots[0].1;
+        let app1 = ui.app_tile_slots[1].1;
+        let group_mid = (app0.loc.x + app1.loc.x + app1.size.w) / 2;
+        assert!(
+            (group_mid - 960).abs() <= 2,
+            "expected centered app tiles around display center 960, got {group_mid}"
+        );
+
+        // Hovering a right quick tile (Wi-Fi) must NOT nudge centered app tiles off center
+        let wifi_r = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .unwrap()
+            .rect;
+        ui.update_hover(((wifi_r.loc.x + 6) as f64, (wifi_r.loc.y + 6) as f64).into());
+        for _ in 0..8 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        ui.ensure_panel(geo_left, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let app0_after = ui.app_tile_slots[0].1;
+        let app1_after = ui.app_tile_slots[1].1;
+        let group_mid_after = (app0_after.loc.x + app1_after.loc.x + app1_after.size.w) / 2;
+        assert!((group_mid_after - 960).abs() <= 2);
+
+        // Left-only tray panel and Right-only tray panel each center app tiles at their own monitor mid
+        ui.ensure_panel_inner(geo_left, "l", PanelSpanRole::AppsOnlyLeft, 20000, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let l_mid = (ui.app_tile_slots[0].1.loc.x + ui.app_tile_slots[1].1.loc.x + ui.app_tile_slots[1].1.size.w) / 2;
+        assert!((l_mid - 960).abs() <= 2, "AppsOnlyLeft display center got {l_mid}");
+
+        ui.ensure_panel_inner(geo_right, "r", PanelSpanRole::SpanRight, 21000, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let r_mid = (ui.app_tile_slots[0].1.loc.x + ui.app_tile_slots[1].1.loc.x + ui.app_tile_slots[1].1.size.w) / 2;
+        assert!((r_mid - 2880).abs() <= 2, "SpanRight display center got {r_mid}");
+
+        // Floating dynamic-width dock ALSO keeps app window tiles dead center on 960
+        cfg.shelf_style = ShelfStyle::Floating;
+        cfg.taskbar_dynamic_width = true;
+        cfg.animations_enabled = false;
+        ui.ensure_panel(geo_left, &cfg, 0, &ws_counts, &tasks, 2, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let float_mid = (ui.app_tile_slots[0].1.loc.x + ui.app_tile_slots[1].1.loc.x + ui.app_tile_slots[1].1.size.w) / 2;
+        assert!((float_mid - 960).abs() <= 2, "Floating dynamic-width display center got {float_mid}");
+    }
+
+    #[test]
+    fn bluetooth_popup_and_quick_settings_expose_devices_scan_connect_and_disconnect() {
+        let mut ui = ShellUi::new();
+        let cfg = Config::default();
+        let mut sys = SystemSnapshot::default();
+        sys.bluetooth_on = true;
+        sys.bluetooth_connected_device = "WH-1000XM5".into();
+        sys.bt_devices = vec![
+            crate::system_ctrl::BluetoothDevice {
+                mac: "AA:BB:CC:DD:EE:01".into(),
+                name: "WH-1000XM5".into(),
+                paired: true,
+                connected: true,
+                has_audio: true,
+                has_mic: true,
+                rssi: Some(-46),
+            },
+            crate::system_ctrl::BluetoothDevice {
+                mac: "AA:BB:CC:DD:EE:02".into(),
+                name: "Keychron K8".into(),
+                paired: true,
+                connected: false,
+                has_audio: false,
+                has_mic: false,
+                rssi: Some(-62),
+            },
+        ];
+        sys.bt_audio_devices.push(crate::system_ctrl::BluetoothAudioDevice {
+            mac: "AA:BB:CC:DD:EE:01".into(),
+            name: "WH-1000XM5".into(),
+            has_audio: true,
+            has_mic: true,
+            active_mode: "audio_only".into(),
+            ..Default::default()
+        });
+        sys.bt_pairing_prompt = Some(crate::system_ctrl::BtPairingPrompt {
+            id: 7,
+            mac: "AA:BB:CC:DD:EE:02".into(),
+            device_name: "Keychron K8".into(),
+            kind: crate::system_ctrl::BtPairingPromptKind::ConfirmPasskey("654321".into()),
+        });
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        let ws_counts = [0; 9];
+        let updates = UpdateStatus::default();
+        let notifs = NotificationSnapshot::default();
+
+        ui.toggle_bluetooth_popup();
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleBluetooth));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ScanBluetooth));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::DisconnectBluetooth("AA:BB:CC:DD:EE:01".into())));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ConnectBluetooth("AA:BB:CC:DD:EE:02".into())));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ForgetBluetooth("AA:BB:CC:DD:EE:02".into())));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::RespondBluetoothPairing {
+            prompt_id: 7,
+            accepted: true,
+            input: None,
+        }));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::RespondBluetoothPairing {
+            prompt_id: 7,
+            accepted: false,
+            input: None,
+        }));
+
+        ui.open_popup(ActivePopup::QuickSettings);
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ScanBluetooth));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleBluetoothPopup));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ConnectBluetooth("AA:BB:CC:DD:EE:02".into())));
+    }
+
+    #[test]
+    fn extra_workspace_tile_expands_close_button_on_hover_and_keeps_compact_hits_stable() {
+        let mut ui = ShellUi::new();
+        let mut cfg = Config::default();
+        cfg.taskbar_app_tile_style = TaskbarAppTileStyle::CompactSmart;
+        cfg.initial_visible_workspaces = 5;
+        ui.visible_workspace_count = 6; // e.g. user opened Desktop 6 via '+'
+
+        let geo = Rectangle::new((0, 0).into(), (1366, 768).into());
+        let ws_counts = [4, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let tasks: Vec<TaskWindowInfo> = (0..16)
+            .map(|i| TaskWindowInfo {
+                title: format!("App {i}"),
+                focused: i == 3,
+                ws_index: i,
+                ..Default::default()
+            })
+            .collect();
+
+        ui.app_focus_mask = tasks.iter().map(|t| (t.ws_index, t.focused)).collect();
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &tasks, 16, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+
+        // All 16 app tiles must remain visible (never truncated off-screen on compression)
+        let focus_hits_before: Vec<_> = ui
+            .panel_hits
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::FocusWindow(_)))
+            .collect();
+        assert_eq!(focus_hits_before.len(), 16);
+        let net_id_before = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .expect("wifi hit before")
+            .id;
+
+        // No CloseWorkspace(5) visible before hovering desktop 6
+        assert!(!ui.panel_hits.iter().any(|h| h.action == UiAction::CloseWorkspace(5)));
+        let ws6_rect = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::SwitchWorkspace(5))
+            .expect("desktop 6 tile")
+            .rect;
+
+        // Hover desktop 6 -> expands dynamically and reveals CloseWorkspace(5)
+        assert!(ui.update_hover(((ws6_rect.loc.x + 8) as f64, (ws6_rect.loc.y + 8) as f64).into()));
+        for _ in 0..10 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &tasks, 16, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let close_ws6 = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::CloseWorkspace(5))
+            .expect("close x button next to desktop 6")
+            .rect;
+        assert!(ui.update_hover(((close_ws6.loc.x + 6) as f64, (close_ws6.loc.y + 8) as f64).into()));
+        for _ in 0..4 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        assert!(ui.tile_hover_anim.get("ws_5").copied().unwrap_or(0.0) > 0.5);
+
+        // Hover app tile 0 until expanded (>= 112px) and confirm downstream tray hit ID stays invariant
+        let app0 = ui.app_tile_slots[0].1;
+        assert!(ui.update_hover(((app0.loc.x + 8) as f64, (app0.loc.y + 8) as f64).into()));
+        for _ in 0..16 {
+            ui.step_tile_animations(0.016, &cfg);
+        }
+        ui.ensure_panel(geo, &cfg, 0, &ws_counts, &tasks, 16, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let focus_hits_after = ui
+            .panel_hits
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::FocusWindow(_)))
+            .count();
+        assert_eq!(focus_hits_after, 16);
+        let net_id_after = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleNetworkPopup)
+            .expect("wifi hit after")
+            .id;
+        assert_eq!(net_id_before, net_id_after, "app hover expansion must not shift tray hit IDs");
+    }
+
+    #[test]
+    fn unresponsive_app_popup_renders_centered_wait_and_kill_actions() {
+        let mut ui = ShellUi::new();
+        let cfg = Config::default();
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        ui.unresponsive_app = Some(UnresponsiveAppInfo {
+            win_id: 42,
+            pid: Some(12345),
+            title: "Hung Game".into(),
+            app_id: "steam_app_1234".into(),
+            output_name: "DP-1".into(),
+            frozen_secs: 37,
+            is_fullscreen_game: true,
+        });
+        ui.open_popup(ActivePopup::UnresponsiveApp);
+        ui.ensure_popup(geo, geo, &cfg, &[1, 0, 0, 0, 0, 0, 0, 0, 0], &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::WaitUnresponsiveApp));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::KillUnresponsiveApp));
+        let cx = ui.popup_rect.loc.x + ui.popup_rect.size.w / 2;
+        let cy = ui.popup_rect.loc.y + ui.popup_rect.size.h / 2;
+        assert!((cx - 960).abs() <= 4 && (cy - 540).abs() <= 4);
+    }
+
+    #[test]
+    fn brightness_and_quick_settings_expose_oled_dynamic_and_va_guard_controls() {
+        let mut ui = ShellUi::new();
+        let cfg = Config::default();
+        let sys = SystemSnapshot::default();
+        let notifs = NotificationSnapshot::default();
+        let updates = UpdateStatus::default();
+        let geo = Rectangle::new((0, 0).into(), (1920, 1080).into());
+
+        ui.open_popup(ActivePopup::Brightness);
+        ui.ensure_popup(geo, geo, &cfg, &[1; 9], &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::CycleDynamicBrightnessMode));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleVaBurnInGuard));
+
+        ui.open_popup(ActivePopup::QuickSettings);
+        ui.ensure_popup(geo, geo, &cfg, &[1; 9], &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::CycleDynamicBrightnessMode));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleVaBurnInGuard));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleDynamicBacklightSync));
+
+        ui.open_popup(ActivePopup::ControlCenter);
+        ui.settings_tab = SettingsTab::DisplayPower;
+        ui.ensure_popup(geo, geo, &cfg, &[1; 9], &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::CycleDynamicBrightnessMode));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleVaBurnInGuard));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleDynamicBacklightSync));
+    }
+}
+
+fn is_media_player_window_visible(
+    player: &crate::system_ctrl::MediaPlayerInfo,
+    tasks: &[TaskWindowInfo],
+) -> bool {
+    let has_covering_max = tasks.iter().any(|t| !t.minimized && t.maximized);
+    let id_low = player.identity.trim().to_ascii_lowercase();
+    let bus_short = player
+        .bus_name
+        .strip_prefix("org.mpris.MediaPlayer2.")
+        .unwrap_or(&player.bus_name)
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let title_low = player.title.trim().to_ascii_lowercase();
+    let is_browser_source = ["firefox", "chrom", "brave", "vivaldi", "opera", "edge", "zen", "librewolf", "floorp"]
+        .iter()
+        .any(|b| id_low.contains(b) || bus_short.contains(b));
+
+    for t in tasks {
+        if t.minimized {
+            continue;
+        }
+        if has_covering_max && !t.focused && !t.always_on_top {
+            continue;
+        }
+        let win_title = t.title.to_ascii_lowercase();
+        let win_app = t.app_id.to_ascii_lowercase();
+        let matches_identity =
+            !id_low.is_empty() && (win_app.contains(&id_low) || win_title.contains(&id_low));
+        let matches_bus =
+            !bus_short.is_empty() && (win_app.contains(&bus_short) || win_title.contains(&bus_short));
+        let matches_title = title_low.len() >= 3 && win_title.contains(&title_low);
+        if is_browser_source && title_low.len() >= 3 {
+            if matches_title && (matches_identity || matches_bus || t.focused) {
+                return true;
+            }
+        } else if matches_identity || matches_bus || matches_title {
+            return true;
+        }
+    }
+    false
+}
+
+fn advice_for_tasks(
+    tasks: &[TaskWindowInfo],
+    monitor_width: i32,
+    current_mode: LayoutMode,
+) -> LayoutAdvice {
+    let summaries: Vec<WindowTelemetrySummary> = tasks
+        .iter()
+        .map(|t| WindowTelemetrySummary {
+            app_id: t.app_id.clone(),
+            title: t.title.clone(),
+            is_terminal: t.is_terminal,
+            is_comms: crate::system_ctrl::classify_auto_comms_stream(
+                &t.app_id, &t.app_id, &t.title, "",
+            ),
+            is_game: false,
+            floating: t.floating,
+            snapped: false,
+            maximized: t.maximized,
+            fullscreen: false,
+            minimized: t.minimized,
+            output_name: String::new(),
+        })
+        .collect();
+    recommend_layout_mode(&summaries, monitor_width, current_mode)
+}
+
+fn blit_rgba_icon(
+    dst: &mut [u8],
+    dst_w: i32,
+    dst_h: i32,
+    x: i32,
+    y: i32,
+    icon_w: i32,
+    icon_h: i32,
+    icon_rgba: &[u8],
+) {
+    if icon_rgba.len() < (icon_w * icon_h * 4) as usize {
+        return;
+    }
+    for iy in 0..icon_h {
+        let dy = y + iy;
+        if dy < 0 || dy >= dst_h {
+            continue;
+        }
+        for ix in 0..icon_w {
+            let dx = x + ix;
+            if dx < 0 || dx >= dst_w {
+                continue;
+            }
+            let s_idx = ((iy * icon_w + ix) * 4) as usize;
+            let sa = icon_rgba[s_idx + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let d_idx = ((dy * dst_w + dx) * 4) as usize;
+            let inv = 255 - sa;
+            dst[d_idx] = ((icon_rgba[s_idx] as u32 * sa + dst[d_idx] as u32 * inv) / 255) as u8;
+            dst[d_idx + 1] =
+                ((icon_rgba[s_idx + 1] as u32 * sa + dst[d_idx + 1] as u32 * inv) / 255) as u8;
+            dst[d_idx + 2] =
+                ((icon_rgba[s_idx + 2] as u32 * sa + dst[d_idx + 2] as u32 * inv) / 255) as u8;
+            dst[d_idx + 3] = dst[d_idx + 3].max(sa as u8);
+        }
     }
 }

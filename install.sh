@@ -43,15 +43,16 @@ run_cargo() {
     fi
 }
 
-echo "==> Building velox-wm and velox-settings (release)..."
-if ! run_cargo build --release --offline; then
-    echo "==> Offline crate cache miss; retrying release build online..."
-    run_cargo build --release
+echo "==> Building velox-wm, velox-settings, and velox-dsp (release)..."
+if ! run_cargo build --release --workspace --offline; then
+    echo "==> Offline crate cache miss; retrying release workspace build online..."
+    run_cargo build --release --workspace
 fi
 
-echo "==> Installing binaries, desktop entries, and LightDM Wayland session (requires sudo)..."
+echo "==> Installing binaries, LADSPA DSP plugin, desktop entries, and LightDM Wayland session (requires sudo)..."
 $SUDO install -Dm755 target/release/velox-wm /usr/local/bin/velox-wm
 $SUDO install -Dm755 target/release/velox-settings /usr/local/bin/velox-settings
+$SUDO install -Dm755 target/release/libvelox_dsp.so /usr/local/lib/ladspa/libvelox_dsp.so
 $SUDO install -Dm755 assets/velox-session /usr/local/bin/velox-session
 $SUDO install -Dm644 assets/velox-wm.desktop /usr/share/wayland-sessions/velox-wm.desktop
 $SUDO install -Dm644 assets/velox-settings.desktop /usr/share/applications/velox-settings.desktop

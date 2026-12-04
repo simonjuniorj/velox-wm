@@ -112,6 +112,15 @@ pub struct SuggestedAction {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct NotificationOption {
+    pub key: String,
+    pub label: String,
+    pub available: bool,
+    pub checked: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationAction {
     pub key: String,
     pub label: String,
@@ -142,6 +151,8 @@ pub struct NotificationItem {
     pub suggested_actions: Vec<SuggestedAction>,
     pub snooze_until_epoch: u64,
     pub supports_inline_reply: bool,
+    pub expandable: bool,
+    pub options: Vec<NotificationOption>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +659,72 @@ impl NotificationService {
         };
         ingest_item(&mut state, raw_item, now, true);
         id
+    }
+
+    pub fn push_internal_with_options(
+        &self,
+        app_name: &str,
+        summary: &str,
+        body: &str,
+        urgency: NotificationUrgency,
+        actions: Vec<NotificationAction>,
+        expandable: bool,
+        options: Vec<NotificationOption>,
+        timeout_ms: i32,
+    ) -> u32 {
+        let now = unix_now_secs();
+        let Ok(mut state) = self.inner.lock() else {
+            return 0;
+        };
+        let id = state.next_internal_id;
+        state.next_internal_id = state.next_internal_id.saturating_add(1);
+        let raw_item = NotificationItem {
+            id,
+            app_name: app_name.to_string(),
+            desktop_entry: normalize_app_key(app_name),
+            raw_category_hint: "device.bluetooth".to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            urgency,
+            actions,
+            timestamp_epoch: now,
+            expire_at_epoch: compute_expire_epoch(now, timeout_ms),
+            read: false,
+            is_update_notice: false,
+            supports_inline_reply: false,
+            expandable,
+            options,
+            ..NotificationItem::default()
+        };
+        ingest_item(&mut state, raw_item, now, true);
+        id
+    }
+
+    pub fn update_notification_options(
+        &self,
+        id: u32,
+        selected_key: &str,
+        new_body: Option<&str>,
+    ) {
+        let now = unix_now_secs();
+        let Ok(mut state) = self.inner.lock() else {
+            return;
+        };
+        if let Some(item) = state.snapshot.items.iter_mut().find(|n| n.id == id) {
+            for opt in &mut item.options {
+                if opt.available {
+                    opt.checked = opt.key == selected_key;
+                }
+            }
+            if let Some(body) = new_body {
+                item.body = body.to_string();
+            }
+            item.read = false;
+            if item.expire_at_epoch > 0 {
+                item.expire_at_epoch = (now + 7).max(item.expire_at_epoch);
+            }
+        }
+        recompute_and_bump(&mut state, now);
     }
 
     pub fn mark_reloaded(&self, new_version: &str, restored_count: usize) {
@@ -1551,6 +1628,15 @@ fn load_persisted_store() -> PersistedNotificationStore {
     serde_json::from_str::<PersistedNotificationStore>(&raw).unwrap_or_default()
 }
 
+pub fn notification_store_modified_nanos() -> u128 {
+    store_path()
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
 pub fn load_notification_store() -> (Vec<NotificationHistoryEntry>, Vec<String>) {
     let store = load_persisted_store();
     (store.history, store.seen_apps)
@@ -1758,5 +1844,48 @@ mod tests {
         assert!(snap.items.is_empty());
         assert!(snap.seen_apps.iter().any(|a| a == "NoisyMail"));
         assert_eq!(snap.history.first().map(|h| h.status.as_str()), Some("Blocked"));
+    }
+
+    #[test]
+    fn expandable_notification_options_update_checked_state() {
+        let svc = NotificationService::start(false);
+        let cfg = Config::default();
+        svc.apply_config(&cfg);
+        let id = svc.push_internal_with_options(
+            "Bluetooth Audio",
+            "WH-1000XM5 connected",
+            "Switch audio source?",
+            NotificationUrgency::Normal,
+            vec![],
+            true,
+            vec![
+                NotificationOption {
+                    key: "bt:AA:mic_audio".into(),
+                    label: "Mic + Audio".into(),
+                    available: true,
+                    checked: false,
+                },
+                NotificationOption {
+                    key: "bt:AA:audio_only".into(),
+                    label: "Audio Only".into(),
+                    available: true,
+                    checked: false,
+                },
+                NotificationOption {
+                    key: "bt:AA:keep".into(),
+                    label: "Keep Current".into(),
+                    available: true,
+                    checked: true,
+                },
+            ],
+            12000,
+        );
+        svc.update_notification_options(id, "bt:AA:audio_only", Some("Using WH-1000XM5 Audio Only"));
+        let snap = svc.snapshot();
+        let item = snap.items.iter().find(|n| n.id == id).unwrap();
+        assert!(item.expandable);
+        assert!(item.options.iter().find(|o| o.key == "bt:AA:audio_only").unwrap().checked);
+        assert!(!item.options.iter().find(|o| o.key == "bt:AA:keep").unwrap().checked);
+        assert_eq!(item.body, "Using WH-1000XM5 Audio Only");
     }
 }

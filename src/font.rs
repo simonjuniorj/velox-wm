@@ -1,6 +1,91 @@
-use std::{collections::HashMap, fs};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    ops::Deref,
+    os::fd::AsRawFd,
+    sync::{Arc, OnceLock},
+};
 
 use fontdue::{Font, FontSettings, Metrics};
+
+struct FontBytes {
+    inner: FontBytesInner,
+}
+
+enum FontBytesInner {
+    Mmap { ptr: *const u8, len: usize },
+    Owned(Vec<u8>),
+}
+
+// Safety: `Mmap` points to an immutable shared read-only file mapping valid until `Drop` (`munmap`).
+unsafe impl Send for FontBytesInner {}
+unsafe impl Sync for FontBytesInner {}
+
+impl Drop for FontBytesInner {
+    fn drop(&mut self) {
+        if let Self::Mmap { ptr, len } = self {
+            if *len > 0 && !ptr.is_null() {
+                unsafe {
+                    libc::munmap((*ptr) as *mut libc::c_void, *len);
+                }
+            }
+        }
+    }
+}
+
+impl Deref for FontBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match &self.inner {
+            FontBytesInner::Mmap { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            FontBytesInner::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl FontBytes {
+    fn from_path(path: &str) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if let Ok(map_len) = usize::try_from(len) {
+            if map_len > 0 {
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        map_len,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if ptr != libc::MAP_FAILED && !ptr.is_null() {
+                    unsafe {
+                        // Avoid reading ahead MBs of color emoji/CJK tables on sparse lookups.
+                        libc::madvise(ptr, map_len, libc::MADV_RANDOM);
+                    }
+                    return Some(Self {
+                        inner: FontBytesInner::Mmap {
+                            ptr: ptr as *const u8,
+                            len: map_len,
+                        },
+                    });
+                }
+            }
+        }
+        let bytes = fs::read(path).ok()?;
+        Some(Self {
+            inner: FontBytesInner::Owned(bytes),
+        })
+    }
+
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        Self {
+            inner: FontBytesInner::Owned(bytes),
+        }
+    }
+}
 
 const FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/TTF/FiraSans-Regular.ttf",
@@ -42,6 +127,7 @@ struct ColorGlyph {
     xmin: f32,
     top_from_baseline: f32,
     rgba: Vec<u8>,
+    mono_alpha: Vec<u8>,
 }
 
 struct CmapRange {
@@ -84,7 +170,7 @@ enum IndexSubtable {
 }
 
 struct ColorEmojiFont {
-    data: Vec<u8>,
+    data: FontBytes,
     cmap_ranges: Vec<CmapRange>,
     cbdt_offset: usize,
     ppem: u8,
@@ -93,11 +179,16 @@ struct ColorEmojiFont {
 
 impl ColorEmojiFont {
     fn load(path: &str) -> Option<Self> {
-        let data = fs::read(path).ok()?;
-        Self::from_bytes(data)
+        let data = FontBytes::from_path(path)?;
+        Self::from_font_bytes(data)
     }
 
+    #[allow(dead_code)]
     fn from_bytes(data: Vec<u8>) -> Option<Self> {
+        Self::from_font_bytes(FontBytes::from_vec(data))
+    }
+
+    fn from_font_bytes(data: FontBytes) -> Option<Self> {
         let num_tables = read_u16(&data, 4)? as usize;
         let mut cmap_table = None;
         let mut cblc_table = None;
@@ -233,6 +324,7 @@ impl ColorEmojiFont {
         let dst_w = ((src_w as f32 * scale).round() as usize).clamp(4, 160);
         let dst_h = ((src_h as f32 * scale).round() as usize).clamp(4, 160);
         let scaled = downsample_rgba_area(rgba_img.as_raw(), src_w, src_h, dst_w, dst_h);
+        let mono_alpha = rgba_to_monochrome_alpha(&scaled);
         let adv_base = if metrics.advance > 0 {
             metrics.advance as f32
         } else {
@@ -250,6 +342,7 @@ impl ColorEmojiFont {
             xmin: metrics.bearing_x as f32 * scale,
             top_from_baseline: top_base * scale,
             rgba: scaled,
+            mono_alpha,
         })
     }
 }
@@ -473,6 +566,38 @@ fn downsample_rgba_area(
     out
 }
 
+/// Converts a color emoji RGBA buffer into a single-channel monochrome coverage mask
+/// so monochrome (`\u{FE0E}`) icons retain crisp interior contrast while tinting cleanly.
+fn rgba_to_monochrome_alpha(rgba: &[u8]) -> Vec<u8> {
+    let mut min_lum = 255.0f32;
+    let mut max_lum = 0.0f32;
+    let mut saw_opaque = false;
+    for px in rgba.chunks_exact(4) {
+        if px[3] > 24 {
+            let lum = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+            min_lum = min_lum.min(lum);
+            max_lum = max_lum.max(lum);
+            saw_opaque = true;
+        }
+    }
+    let range = if saw_opaque { max_lum - min_lum } else { 0.0 };
+    let mut mono = Vec::with_capacity(rgba.len() / 4);
+    for px in rgba.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            mono.push(0);
+        } else if range > 90.0 {
+            let lum = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+            let norm = ((lum - min_lum) / range).clamp(0.0, 1.0);
+            let shade = 0.45 + 0.55 * norm;
+            mono.push(((a as f32) * shade).round().clamp(0.0, 255.0) as u8);
+        } else {
+            mono.push(a);
+        }
+    }
+    mono
+}
+
 #[inline]
 fn is_ignored_codepoint(ch: char) -> bool {
     matches!(
@@ -483,6 +608,9 @@ fn is_ignored_codepoint(ch: char) -> bool {
 
 #[inline]
 fn is_emoji_preferred(ch: char, next_ch: Option<char>) -> bool {
+    if next_ch == Some('\u{FE0E}') {
+        return false;
+    }
     if next_ch == Some('\u{FE0F}') {
         return true;
     }
@@ -502,29 +630,29 @@ fn is_emoji_preferred(ch: char, next_ch: Option<char>) -> bool {
 enum ResolvedGlyph<'a> {
     Mono(&'a (Metrics, Vec<u8>)),
     Color(&'a ColorGlyph),
+    MonochromeMask(&'a ColorGlyph),
 }
 
-/// Fast, cached TrueType + Color Emoji font rasterizer and 2D RGBA UI primitives.
-pub struct UiPainter {
-    font: Option<Font>,
-    fallback_fonts: Vec<Font>,
-    emoji_font: Option<ColorEmojiFont>,
-    glyphs: HashMap<(char, u16), (Metrics, Vec<u8>)>,
-    emoji_glyphs: HashMap<(char, u16), Option<ColorGlyph>>,
+struct SharedFontAssets {
+    font: Option<Arc<Font>>,
+    fallback_fonts: Arc<Vec<Font>>,
+    emoji_font: Option<Arc<ColorEmojiFont>>,
 }
 
-impl UiPainter {
-    pub fn new() -> Self {
+static SHARED_FONT_ASSETS: OnceLock<SharedFontAssets> = OnceLock::new();
+
+fn load_shared_font_assets() -> &'static SharedFontAssets {
+    SHARED_FONT_ASSETS.get_or_init(|| {
         let mut loaded_primary = None;
         let mut primary_path = None;
         for path in FONT_CANDIDATES {
-            let Ok(bytes) = fs::read(path) else {
+            let Some(bytes) = FontBytes::from_path(path) else {
                 continue;
             };
-            match Font::from_bytes(bytes, FontSettings::default()) {
+            match Font::from_bytes(&bytes[..], FontSettings::default()) {
                 Ok(f) => {
                     tracing::info!(font = path, "Loaded UI system font");
-                    loaded_primary = Some(f);
+                    loaded_primary = Some(Arc::new(f));
                     primary_path = Some(*path);
                     break;
                 }
@@ -539,30 +667,50 @@ impl UiPainter {
             if primary_path == Some(*path) && *collection_index == 0 {
                 continue;
             }
-            let Ok(bytes) = fs::read(path) else {
+            let Some(bytes) = FontBytes::from_path(path) else {
                 continue;
             };
             let settings = FontSettings {
                 collection_index: *collection_index,
                 ..FontSettings::default()
             };
-            if let Ok(f) = Font::from_bytes(bytes, settings) {
+            if let Ok(f) = Font::from_bytes(&bytes[..], settings) {
                 fallback_fonts.push(f);
             }
         }
 
         let emoji_font = EMOJI_FONT_CANDIDATES.iter().find_map(|path| {
-            let font = ColorEmojiFont::load(path);
+            let font = ColorEmojiFont::load(path).map(Arc::new);
             if font.is_some() {
-                tracing::info!(font = path, "Loaded color emoji font");
+                tracing::info!(font = path, "Loaded color emoji font via shared mmap");
             }
             font
         });
 
-        Self {
+        SharedFontAssets {
             font: loaded_primary,
-            fallback_fonts,
+            fallback_fonts: Arc::new(fallback_fonts),
             emoji_font,
+        }
+    })
+}
+
+/// Fast, cached TrueType + Color Emoji font rasterizer and 2D RGBA UI primitives.
+pub struct UiPainter {
+    font: Option<Arc<Font>>,
+    fallback_fonts: Arc<Vec<Font>>,
+    emoji_font: Option<Arc<ColorEmojiFont>>,
+    glyphs: HashMap<(char, u16), (Metrics, Vec<u8>)>,
+    emoji_glyphs: HashMap<(char, u16), Option<ColorGlyph>>,
+}
+
+impl UiPainter {
+    pub fn new() -> Self {
+        let shared = load_shared_font_assets();
+        Self {
+            font: shared.font.clone(),
+            fallback_fonts: shared.fallback_fonts.clone(),
+            emoji_font: shared.emoji_font.clone(),
             glyphs: HashMap::new(),
             emoji_glyphs: HashMap::new(),
         }
@@ -571,20 +719,20 @@ impl UiPainter {
     fn mono_glyph(&mut self, ch: char, px: f32) -> Option<&(Metrics, Vec<u8>)> {
         let key = (ch, (px * 10.0).round() as u16);
         if !self.glyphs.contains_key(&key) {
-            if self.glyphs.len() >= 2048 {
+            if self.glyphs.len() >= 1280 {
                 self.glyphs.clear();
-                self.glyphs.shrink_to(256);
+                self.glyphs.shrink_to(128);
             }
             let selected = self
                 .font
-                .as_ref()
+                .as_deref()
                 .filter(|f| f.lookup_glyph_index(ch) != 0)
                 .or_else(|| {
                     self.fallback_fonts
                         .iter()
                         .find(|f| f.lookup_glyph_index(ch) != 0)
                 })
-                .or(self.font.as_ref())?;
+                .or(self.font.as_deref())?;
             let entry = selected.rasterize(ch, px);
             self.glyphs.insert(key, entry);
         }
@@ -598,9 +746,9 @@ impl UiPainter {
         }
         let key = (ch, (px * 10.0).round() as u16);
         if !self.emoji_glyphs.contains_key(&key) {
-            if self.emoji_glyphs.len() >= 1024 {
+            if self.emoji_glyphs.len() >= 384 {
                 self.emoji_glyphs.clear();
-                self.emoji_glyphs.shrink_to(128);
+                self.emoji_glyphs.shrink_to(64);
             }
             let entry = emoji_font.rasterize(ch, px);
             self.emoji_glyphs.insert(key, entry);
@@ -608,8 +756,15 @@ impl UiPainter {
         self.emoji_glyphs.get(&key).and_then(|o| o.as_ref())
     }
 
-    fn resolve_char(&mut self, ch: char, next_ch: Option<char>, px: f32) -> Option<ResolvedGlyph<'_>> {
-        let prefer_emoji = is_emoji_preferred(ch, next_ch);
+    fn resolve_char(
+        &mut self,
+        ch: char,
+        next_ch: Option<char>,
+        px: f32,
+        force_monochrome: bool,
+    ) -> Option<ResolvedGlyph<'_>> {
+        let mono_requested = force_monochrome || next_ch == Some('\u{FE0E}');
+        let prefer_emoji = !mono_requested && is_emoji_preferred(ch, next_ch);
         let primary_has = self
             .font
             .as_ref()
@@ -626,6 +781,12 @@ impl UiPainter {
                 .iter()
                 .any(|f| f.lookup_glyph_index(ch) != 0);
 
+        // In monochrome mode (`\u{FE0E}` or `draw_text_monochrome`), always prefer crisp vector
+        // symbol outlines first; fall back to tinted monochrome emoji silhouette if unavailable.
+        if mono_requested && (primary_has || fallback_has) {
+            return self.mono_glyph(ch, px).map(ResolvedGlyph::Mono);
+        }
+
         let use_emoji = emoji_has && (prefer_emoji || (!primary_has && !fallback_has));
         if use_emoji && self.emoji_glyph(ch, px).is_some() {
             let key = (ch, (px * 10.0).round() as u16);
@@ -633,20 +794,38 @@ impl UiPainter {
                 .emoji_glyphs
                 .get(&key)
                 .and_then(|o| o.as_ref())
-                .map(ResolvedGlyph::Color);
+                .map(|g| {
+                    if mono_requested {
+                        ResolvedGlyph::MonochromeMask(g)
+                    } else {
+                        ResolvedGlyph::Color(g)
+                    }
+                });
         }
         self.mono_glyph(ch, px).map(ResolvedGlyph::Mono)
     }
 
     pub fn trim_glyph_cache(&mut self, max_entries: usize) {
+        if max_entries == 0 {
+            self.glyphs.clear();
+            self.glyphs.shrink_to(0);
+            self.emoji_glyphs.clear();
+            self.emoji_glyphs.shrink_to(0);
+            return;
+        }
         if self.glyphs.len() > max_entries {
             self.glyphs.clear();
-            self.glyphs.shrink_to(256);
+            self.glyphs.shrink_to((max_entries / 4).min(128));
         }
-        if self.emoji_glyphs.len() > max_entries / 2 {
+        let max_emoji = (max_entries / 3).max(32);
+        if self.emoji_glyphs.len() > max_emoji {
             self.emoji_glyphs.clear();
-            self.emoji_glyphs.shrink_to(128);
+            self.emoji_glyphs.shrink_to(32);
         }
+    }
+
+    pub fn cached_glyph_counts(&self) -> (usize, usize) {
+        (self.glyphs.len(), self.emoji_glyphs.len())
     }
 
     pub fn measure_text(&mut self, text: &str, px: f32) -> i32 {
@@ -657,16 +836,19 @@ impl UiPainter {
                 continue;
             }
             let next_ch = chars.peek().copied();
-            match self.resolve_char(ch, next_ch, px) {
+            match self.resolve_char(ch, next_ch, px, false) {
                 Some(ResolvedGlyph::Mono((m, _))) => width += m.advance_width,
-                Some(ResolvedGlyph::Color(g)) => width += g.advance,
+                Some(ResolvedGlyph::Color(g)) | Some(ResolvedGlyph::MonochromeMask(g)) => {
+                    width += g.advance
+                }
                 None => width += px * 0.55,
             }
         }
         width.ceil() as i32
     }
 
-    /// Draws anti-aliased text and color emojis with `top_y` as the visual line top.
+    /// Draws anti-aliased text and color (or `\u{FE0E}` monochrome) emojis with `top_y` as the visual line top.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,
         buf: &mut [u8],
@@ -678,6 +860,40 @@ impl UiPainter {
         text: &str,
         px: f32,
         color: [u8; 4],
+    ) {
+        self.draw_text_impl(buf, buf_w, buf_h, x, top_y, max_width, text, px, color, false);
+    }
+
+    /// Draws anti-aliased text forcing ALL glyphs/emojis into pure monochrome tinted with `color`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_monochrome(
+        &mut self,
+        buf: &mut [u8],
+        buf_w: i32,
+        buf_h: i32,
+        x: i32,
+        top_y: i32,
+        max_width: i32,
+        text: &str,
+        px: f32,
+        color: [u8; 4],
+    ) {
+        self.draw_text_impl(buf, buf_w, buf_h, x, top_y, max_width, text, px, color, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_impl(
+        &mut self,
+        buf: &mut [u8],
+        buf_w: i32,
+        buf_h: i32,
+        x: i32,
+        top_y: i32,
+        max_width: i32,
+        text: &str,
+        px: f32,
+        color: [u8; 4],
+        force_monochrome: bool,
     ) {
         if max_width <= 0 || (self.font.is_none() && self.emoji_font.is_none()) {
             return;
@@ -694,7 +910,7 @@ impl UiPainter {
             }
             let first_glyph = cursor_x == x as f32;
             let next_ch = chars.peek().copied();
-            match self.resolve_char(ch, next_ch, px) {
+            match self.resolve_char(ch, next_ch, px, force_monochrome) {
                 Some(ResolvedGlyph::Color(g)) => {
                     if !first_glyph && cursor_x + g.advance > limit_x {
                         break;
@@ -723,6 +939,35 @@ impl UiPainter {
                                 py,
                                 [g.rgba[idx], g.rgba[idx + 1], g.rgba[idx + 2], a],
                             );
+                        }
+                    }
+                    cursor_x += g.advance;
+                }
+                Some(ResolvedGlyph::MonochromeMask(g)) => {
+                    if !first_glyph && cursor_x + g.advance > limit_x {
+                        break;
+                    }
+                    let gx0 = (cursor_x + g.xmin).round() as i32;
+                    let gy0 = (baseline - g.top_from_baseline).round() as i32;
+                    for row in 0..g.height {
+                        let py = gy0 + row as i32;
+                        if py < 0 || py >= buf_h {
+                            continue;
+                        }
+                        for col in 0..g.width {
+                            let px_x = gx0 + col as i32;
+                            if px_x < 0 || px_x >= clip_right {
+                                continue;
+                            }
+                            let cov = g.mono_alpha[row * g.width + col];
+                            if cov == 0 {
+                                continue;
+                            }
+                            let a = ((cov as u32 * color[3] as u32) / 255) as u8;
+                            if a == 0 {
+                                continue;
+                            }
+                            blend_pixel(buf, buf_w, px_x, py, [color[0], color[1], color[2], a]);
                         }
                     }
                     cursor_x += g.advance;
@@ -1003,5 +1248,59 @@ mod tests {
         painter.draw_text(&mut badge_buf, 22, 22, 2, 4, 18, "︱", 11.5, [255, 255, 255, 255]);
         let badge_pixels = badge_buf.chunks_exact(4).filter(|px| px[3] > 0).count();
         assert!(badge_pixels > 0, "expected U+FE31 vertical bar glyph to render in badge");
+    }
+
+    #[test]
+    fn renders_monochrome_emojis_without_color_bleed() {
+        let mut painter = UiPainter::new();
+        let mut buf = vec![0u8; 160 * 32 * 4];
+        painter.draw_text(
+            &mut buf,
+            160,
+            32,
+            4,
+            4,
+            152,
+            "\u{1F50A}\u{FE0E} \u{2699}\u{FE0E} \u{23FB}\u{FE0E}",
+            14.0,
+            [240, 240, 240, 255],
+        );
+        let painted: Vec<&[u8]> = buf.chunks_exact(4).filter(|px| px[3] > 0).collect();
+        if painter.emoji_font.is_some() || painter.font.is_some() {
+            assert!(!painted.is_empty(), "expected monochrome icon pixels");
+        }
+        // Every painted pixel over transparent black must stay grayscale (R == G == B)
+        for px in painted {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+        }
+
+        let mut buf2 = vec![0u8; 64 * 32 * 4];
+        painter.draw_text_monochrome(&mut buf2, 64, 32, 4, 4, 56, "🔥", 14.0, [200, 200, 200, 255]);
+        for px in buf2.chunks_exact(4).filter(|px| px[3] > 0) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+        }
+    }
+
+    #[test]
+    fn font_bytes_mmap_and_glyph_trim_release_memory() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!("velox_font_mmap_test_{nanos}.bin"));
+        let _ = fs::write(&tmp, b"velox-mmap-sample");
+        let mapped = FontBytes::from_path(&tmp.to_string_lossy()).expect("mmap reads file");
+        assert_eq!(&mapped[..], b"velox-mmap-sample");
+        drop(mapped);
+        let _ = fs::remove_file(&tmp);
+
+        let mut painter = UiPainter::new();
+        let _ = painter.measure_text("ABCDEFGH12345678 🔥🚀", 13.0);
+        let (mono_before, _) = painter.cached_glyph_counts();
+        assert!(mono_before > 0);
+        painter.trim_glyph_cache(0);
+        assert_eq!(painter.cached_glyph_counts(), (0, 0));
     }
 }

@@ -23,7 +23,7 @@ use smithay::{
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
-        xwm::{Reorder, ResizeEdge as X11ResizeEdge, XwmId},
+        xwm::{Reorder, ResizeEdge as X11ResizeEdge, WmWindowProperty, XwmId},
         X11Surface, X11Wm, XwmHandler,
     },
 };
@@ -88,21 +88,80 @@ impl XwmHandler for VeloxState {
         let count = self.active_space().elements().count() as i32;
         let offset = 40 + (count % 8) * 28;
         let usable = self.usable_workspace_rect();
+        let spawn_loc: Point<i32, Logical> = (usable.loc.x + offset, usable.loc.y + offset).into();
         self.active_space_mut()
-            .map_element(win.clone(), (usable.loc.x + offset, usable.loc.y + offset), true);
+            .map_element(win.clone(), spawn_loc, true);
+        let target_out = self.output_for_window(&win);
+        let out_size = target_out
+            .as_ref()
+            .and_then(|o| self.active_space().output_geometry(o))
+            .map(|g| g.size)
+            .unwrap_or_default();
+        let init_sz = window.geometry().size;
+        let is_game = self.is_game_window(&win);
+        let starts_fullscreen = window.is_fullscreen()
+            || (is_game
+                && out_size.w > 0
+                && (init_sz.w - out_size.w).abs() <= 4
+                && (init_sz.h - out_size.h).abs() <= 4);
+        if starts_fullscreen {
+            VeloxState::window_meta_mut(&win).fullscreen = true;
+            let _ = window.set_fullscreen(true);
+        } else if is_game {
+            // Keep Wine/Proton launchers and windowed games floating at native swapchain size
+            // rather than forcing MasterStack tile resizes before fullscreen handoff.
+            VeloxState::window_meta_mut(&win).floating = true;
+            if init_sz.w > 0 && init_sz.h > 0 && usable.size.w > 0 && usable.size.h > 0 {
+                let cx = usable.loc.x + (usable.size.w - init_sz.w).max(0) / 2;
+                let cy = usable.loc.y + (usable.size.h - init_sz.h).max(0) / 2;
+                self.active_space_mut().map_element(win.clone(), (cx, cy), false);
+            }
+        } else {
+            self.promote_full_sized_windows_for_multitasking(target_out);
+            self.smart_place_new_window(&win);
+        }
         self.relayout_active_workspace();
-        self.focus_window(Some(win));
+        // Ensure X11 server window root coordinates match compositor Space location when floating.
+        if let Some(actual_loc) = self.active_space().element_location(&win) {
+            let sz = win.geometry().size;
+            if sz.w > 0 && sz.h > 0 && VeloxState::window_meta(&win).last_configured_rect.is_none()
+            {
+                let rect = Rectangle::new(actual_loc, sz);
+                VeloxState::window_meta_mut(&win).last_configured_rect = Some(rect);
+                let _ = window.configure(rect);
+            }
+        }
+        if !self.should_block_background_focus_steal(&win) {
+            if is_game && self.ui.active_popup == crate::shell_ui::ActivePopup::UnresponsiveApp {
+                self.ui.unresponsive_app = None;
+                self.ui.close_popup();
+            }
+            self.focus_window(Some(win.clone()));
+            if starts_fullscreen || is_game {
+                self.clamp_pointer_to_active_game_bounds();
+                self.sync_focused_pointer_constraint();
+            }
+        }
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let loc = window.geometry().loc;
-        let win = Window::new_x11_window(window);
+        let win = Window::new_x11_window(window.clone());
         {
             let mut meta = VeloxState::window_meta_mut(&win);
             meta.floating = true;
             meta.override_redirect = true;
         }
         self.active_space_mut().map_element(win, loc, true);
+        if self.is_focusable_x11_override_redirect_in_state(&window)
+            && !self.ui.is_popup_open()
+            && !self.screen_locked
+            && self
+                .focused_window()
+                .is_some_and(|fw| self.is_game_window(&fw) || fw.x11_surface().is_some())
+        {
+            self.focus_override_redirect_x11(&window);
+        }
         self.needs_redraw = true;
     }
 
@@ -150,8 +209,30 @@ impl XwmHandler for VeloxState {
             .elements()
             .find(|win| win.x11_surface() == Some(&window))
             .cloned();
-        // For managed tiled windows, enforce compositor geometry instead of letting apps self-reposition.
+        // For managed tiled windows, enforce compositor geometry instead of letting apps self-reposition,
+        // except X11 games requesting fullscreen or exact output-covering borderless dimensions.
         if let Some(ref win) = managed_win {
+            let out_size = self
+                .output_for_window(win)
+                .and_then(|o| self.active_space().output_geometry(&o))
+                .map(|g| g.size)
+                .unwrap_or_default();
+            let is_game = self.is_game_window(win);
+            let wants_output_fs = window.is_fullscreen()
+                || (is_game
+                    && out_size.w > 0
+                    && w.is_some_and(|rw| (rw as i32 - out_size.w).abs() <= 4)
+                    && h.is_some_and(|rh| (rh as i32 - out_size.h).abs() <= 4));
+            if wants_output_fs && !VeloxState::window_meta(win).fullscreen {
+                self.set_fullscreen_for(win, true);
+                return;
+            }
+            if is_game {
+                let mut meta = VeloxState::window_meta_mut(win);
+                if !meta.floating && !meta.fullscreen && !meta.maximized && meta.snapped.is_none() {
+                    meta.floating = true;
+                }
+            }
             let (is_tiled, was_fullscreen, last_rect) = {
                 let meta = VeloxState::window_meta(win);
                 (
@@ -176,14 +257,34 @@ impl XwmHandler for VeloxState {
         }
 
         let mut geo = window.geometry();
+        let mut preserve_snap_loc: Option<Point<i32, Logical>> = None;
         if let Some(ref win) = managed_win {
-            let (clamp_commits, is_fs, last_rect) = {
+            let (clamp_commits, is_fs, last_rect, snapped) = {
                 let meta = VeloxState::window_meta(win);
-                (meta.restore_clamp_commits, meta.fullscreen, meta.last_configured_rect)
+                (
+                    meta.restore_clamp_commits,
+                    meta.fullscreen,
+                    meta.last_configured_rect,
+                    meta.snapped,
+                )
             };
-            if !is_fs && clamp_commits > 0 {
+            if !is_fs {
                 if let Some(lr) = last_rect {
-                    if w.is_none() || h.is_none() {
+                    if snapped.is_some() {
+                        preserve_snap_loc = Some(lr.loc);
+                        if x.is_none() {
+                            geo.loc.x = lr.loc.x;
+                        }
+                        if y.is_none() {
+                            geo.loc.y = lr.loc.y;
+                        }
+                        if w.is_none() {
+                            geo.size.w = lr.size.w;
+                        }
+                        if h.is_none() {
+                            geo.size.h = lr.size.h;
+                        }
+                    } else if clamp_commits > 0 && (w.is_none() || h.is_none()) {
                         geo = lr;
                     }
                 }
@@ -200,6 +301,9 @@ impl XwmHandler for VeloxState {
         }
         if let Some(nh) = h {
             geo.size.h = nh as i32;
+        }
+        if let Some(snap_loc) = preserve_snap_loc {
+            geo.loc = snap_loc;
         }
         if !window.is_override_redirect() {
             if let Some(ref win) = managed_win {
@@ -223,7 +327,10 @@ impl XwmHandler for VeloxState {
             .find(|w| w.x11_surface() == Some(&window))
             .cloned();
         if let Some(win) = found {
-            let (meta_floating, is_fullscreen, is_or, last_rect, clamp_commits, hold_until) = {
+            if window.is_fullscreen() && !VeloxState::window_meta(&win).fullscreen {
+                self.set_fullscreen_for(&win, true);
+            }
+            let (meta_floating, is_fullscreen, is_or, last_rect, clamp_commits, hold_until, snapped) = {
                 let meta = VeloxState::window_meta(&win);
                 (
                     !self.config.auto_tile || meta.floating || meta.override_redirect,
@@ -232,6 +339,7 @@ impl XwmHandler for VeloxState {
                     meta.last_configured_rect,
                     meta.restore_clamp_commits,
                     meta.unfullscreen_hold_until,
+                    meta.snapped,
                 )
             };
             if meta_floating {
@@ -249,8 +357,15 @@ impl XwmHandler for VeloxState {
                 if stale_fs_notify {
                     return;
                 }
+                // Drop stale pre-snap X11 ConfigureNotify packets that lag behind a snap configure.
+                if let Some(lr) = last_rect {
+                    if snapped.is_some() && geometry.loc != lr.loc && geometry.size != lr.size {
+                        let _ = window.configure(lr);
+                        return;
+                    }
+                }
                 let win_id = (win.user_data() as *const _) as usize as u64;
-                let clamped = if is_or || self.pointer.is_grabbed() {
+                let clamped = if is_or || self.is_pointer_grabbed() {
                     geometry
                 } else {
                     self.clamp_rect_to_best_output(&win, geometry, is_fullscreen)
@@ -261,9 +376,72 @@ impl XwmHandler for VeloxState {
                     VeloxState::window_meta_mut(&win).last_configured_rect = Some(clamped);
                     let _ = window.configure(clamped);
                 }
-                if self.pointer.is_grabbed() {
+                if self.is_pointer_grabbed() {
                     self.animator.snap(win_id, clamped);
                 }
+            }
+            if self.focused_window().as_ref() == Some(&win)
+                && (self.is_window_fullscreen_or_borderless_game(&win)
+                    || self.has_pointer_constraint_on_window(&win))
+            {
+                self.clamp_pointer_to_active_game_bounds();
+                self.sync_focused_pointer_constraint();
+            }
+        }
+    }
+
+    fn property_notify(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        property: WmWindowProperty,
+    ) {
+        let found = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.elements())
+            .find(|w| w.x11_surface() == Some(&window))
+            .cloned();
+        let Some(win) = found else {
+            return;
+        };
+        let is_or = VeloxState::window_meta(&win).override_redirect;
+        if is_or {
+            if matches!(
+                property,
+                WmWindowProperty::WindowType | WmWindowProperty::Hints | WmWindowProperty::Protocols
+            ) && self.is_focusable_x11_override_redirect_in_state(&window)
+                && !self.ui.is_popup_open()
+                && !self.screen_locked
+                && self.keyboard.current_focus().as_ref() != Some(&FocusTarget::X11(window.clone()))
+                && self
+                    .focused_window()
+                    .is_some_and(|fw| self.is_game_window(&fw) || fw.x11_surface().is_some())
+            {
+                self.focus_override_redirect_x11(&window);
+            }
+            return;
+        }
+        if matches!(
+            property,
+            WmWindowProperty::Class
+                | WmWindowProperty::Title
+                | WmWindowProperty::TransientFor
+                | WmWindowProperty::WindowType
+        ) && self.is_game_window(&win)
+        {
+            let became_floating = {
+                let mut m = VeloxState::window_meta_mut(&win);
+                if !m.fullscreen && !m.floating && !m.maximized && m.snapped.is_none() {
+                    m.floating = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if became_floating {
+                self.relayout_active_workspace();
+                self.needs_redraw = true;
             }
         }
     }
@@ -287,7 +465,6 @@ impl XwmHandler for VeloxState {
             return;
         };
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-        VeloxState::window_meta_mut(&win).floating = true;
         let loc = self.active_space().element_location(&win).unwrap_or_default();
         let size: Size<i32, Logical> = win.geometry().size;
         let edge = match resize_edge {
@@ -300,10 +477,8 @@ impl XwmHandler for VeloxState {
             X11ResizeEdge::BottomLeft => ResizeEdge::BOTTOM_LEFT,
             _ => ResizeEdge::BOTTOM_RIGHT,
         };
-        let grab = ResizeSurfaceGrab::start(start_data, win, edge, Rectangle::new(loc, size));
-        self.pointer
-            .clone()
-            .set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+        let grab = ResizeSurfaceGrab::start(self, start_data, win, edge, Rectangle::new(loc, size));
+        self.pointer_set_grab(grab, serial, smithay::input::pointer::Focus::Clear);
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
@@ -322,10 +497,8 @@ impl XwmHandler for VeloxState {
         self.prepare_move_grab(&win, start_data.location);
         let loc: Point<i32, Logical> = self.active_space().element_location(&win).unwrap_or_default();
         let usable = self.usable_rect_for_window(&win);
-        let grab = crate::grabs::MoveSurfaceGrab::start(start_data, win, loc, usable);
-        self.pointer
-            .clone()
-            .set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+        let grab = crate::grabs::MoveSurfaceGrab::start(self, start_data, win, loc, usable);
+        self.pointer_set_grab(grab, serial, smithay::input::pointer::Focus::Clear);
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -564,6 +737,15 @@ macro_rules! delegate_app_xwayland {
                 above: Option<u32>,
             ) {
                 self.state.configure_notify(xwm, window, geometry, above);
+            }
+
+            fn property_notify(
+                &mut self,
+                xwm: smithay::xwayland::xwm::XwmId,
+                window: smithay::xwayland::X11Surface,
+                property: smithay::xwayland::xwm::WmWindowProperty,
+            ) {
+                self.state.property_notify(xwm, window, property);
             }
 
             fn resize_request(

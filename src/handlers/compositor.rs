@@ -96,9 +96,12 @@ impl CompositorHandler for VeloxState {
                 || geom_empty
                 || self.is_window_visible_anywhere(ws_idx, &window);
 
+            let now = std::time::Instant::now();
+            self.note_window_commit_alive(&window, now);
+
             if visible {
                 self.needs_redraw = true;
-                self.last_visible_commit_at = std::time::Instant::now();
+                self.last_visible_commit_at = now;
                 if commit_area > 0 {
                     let mut hasher = DefaultHasher::new();
                     VeloxState::root_wl_surface(surface).id().hash(&mut hasher);
@@ -106,23 +109,57 @@ impl CompositorHandler for VeloxState {
                     let animating = self.animator.any_active() || self.ui.is_animating();
                     let is_game = self.is_game_window(&window);
                     self.cadence.record_commit(sid, commit_area, animating, is_game);
+                    let slot_fps = if !is_game {
+                        self.cadence.window_video_fps_for_surface(sid, commit_area)
+                    } else {
+                        0
+                    };
+                    let prev_video_fps = VeloxState::window_meta(&window).detected_video_fps;
+                    if slot_fps > 0 {
+                        let mut meta = VeloxState::window_meta_mut(&window);
+                        meta.detected_video_fps = slot_fps;
+                        meta.last_video_commit_at = Some(now);
+                        drop(meta);
+                        if prev_video_fps == 0
+                            && ws_idx == self.active_workspace
+                            && !self.is_pointer_grabbed()
+                            && self.active_space().elements().count() >= 2
+                        {
+                            self.relayout_active_workspace();
+                        }
+                    } else if prev_video_fps > 0 {
+                        let mut meta = VeloxState::window_meta_mut(&window);
+                        if meta
+                            .last_video_commit_at
+                            .is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(6))
+                        {
+                            meta.detected_video_fps = 0;
+                        }
+                    }
                 }
             }
 
             window.on_commit();
             self.sync_fractional_scale_for_surface(surface, &window);
-            let check_count = {
+            let (check_count, check_multitask) = {
                 let mut meta = VeloxState::window_meta_mut(&window);
                 if meta.restore_fallback_checks < 4 {
                     meta.restore_fallback_checks += 1;
                     if meta.restore_fallback_checks <= 2 && meta.is_game == Some(false) {
                         meta.is_game = None;
                     }
-                    meta.restore_fallback_checks
-                } else {
-                    4
                 }
+                let do_mt = commit_area > 0
+                    && ws_idx == self.active_workspace
+                    && !meta.multitask_checked;
+                if do_mt {
+                    meta.multitask_checked = true;
+                }
+                (meta.restore_fallback_checks.min(4), do_mt)
             };
+            if check_multitask && !self.is_pointer_grabbed() {
+                self.maybe_suggest_multitasking(&window);
+            }
             if !self.pending_restores.is_empty()
                 && check_count <= 4
                 && VeloxState::window_meta(&window).order_hint.is_none()
@@ -148,7 +185,7 @@ impl CompositorHandler for VeloxState {
                         let win_id = (window.user_data() as *const _) as usize as u64;
                         self.animator.snap(win_id, rect);
                     }
-                } else if !self.pointer.is_grabbed() {
+                } else if !self.is_pointer_grabbed() {
                     self.clamp_committed_window_after_restore(&window);
                 }
             }
