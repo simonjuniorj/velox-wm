@@ -20,6 +20,7 @@
 
 <p align="center">
   <a href="#-news--updates-aktualno%C5%9Bci">News &amp; Updates</a> &nbsp;&middot;&nbsp;
+  <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;
   <a href="#-known-bugs--current-limitations">Known Bugs</a> &nbsp;&middot;&nbsp;
   <a href="#-resource-usage-ram-vs-vram">RAM &amp; VRAM</a> &nbsp;&middot;&nbsp;
   <a href="#-key-features">Features</a> &nbsp;&middot;&nbsp;
@@ -33,24 +34,27 @@
 
 ---
 
-> [!WARNING]
-> **Not a Finished Product — Active Early Development Notice**
-> **Velox WM (`v0.6.0`)** is **under active development** (the project started just yesterday, on **2026-11-26**). Expect rapid changes, rough edges, and occasional bugs, glitches, or stutters.
+> [!NOTE]
+> **Active Development Notice (`v0.6.0-dev`)**
+> **Velox WM** is **under active rapid development** (started **2026-11-26**). Expect frequent updates, rough edges, and occasional bugs or glitches.
 > Please **report any bugs, visual glitches, memory spikes, XWayland issues, or frame stutters** in [GitHub Issues](../../issues) using the [Bug / Glitch / Stutter Report template](.github/ISSUE_TEMPLATE/bug_report.md) and attach `~/.local/state/velox-wm/velox.log`.
 
 ---
 
 ## 📰 News & Updates (Aktualności)
 
+- **2026-12-05** 🎧 **Audiophile DSP Crate, 5.1/7.1 Spatial Audio (DTS:X / THX / Atmos) & Security Hardening**:
+  - Built [`velox-dsp`](velox-dsp) (`libvelox_dsp.so` LADSPA plugin + lock-free SHM telemetry) integrated directly into native PipeWire `libpipewire-module-filter-chain` graphs.
+  - Added **2.0 / 5.1 / 7.1 virtual surround** with **DTS:X Headphone**, **THX Spatial**, and **Dolby Atmos** binaural virtualization, **deep tactile sub-bass** (`28 Hz` shelf + 32 ms peak-held servo membrane excursion guard), and **102 calibrated device profiles** (including **Logitech PRO X Lightspeed DTS:X 7.1**, **Z623**, and **Philips TAK5500AL**).
+  - Hardened the built-in lock screen fallback in `src/state.rs` to fail closed on missing account/helper resolution, resolve UID via `getpwuid_r`, disallow empty/`"nullok"` verification, and volatile-zeroize password buffers (full details in [CHANGELOG.md](CHANGELOG.md)).
+- **2026-12-04** 🖥️ **OLED/VA Dynamic Brightness, 1:1 Sharp Shaders & XWayland/Proton Focus Fixes**:
+  - Added content-adaptive GLES post-processing (**Eco Save**, **Samsung Dynamic**, **True OLED Contrast**) with 1:1 physical damage tracking (no blurry fractional-scale text), hardware backlight/`ddcutil` VCP sync, and multi-stage VA/OLED burn-in protection.
+  - Expanded tiling to **6 layouts**, added system XKB keyboard layout + **Custom Shortcut Remapper**, interactive Bluetooth PTY pairing, Wi-Fi manager, and fixed fullscreen game cursor lock + XWayland/Proton WebView focus restoration on `Alt+Tab`.
 - **2026-11-27** 🚀 **First Public GitHub Push Prep, Transparency Pass & Shell Polish (`v0.6.0`)**:
-  - Updated repository documentation with honest real-world RAM/VRAM metrics, a **Known Bugs** tracker, **GNU GPL-3.0** licensing, and links uniting **Velox WM** with our wider GitHub project ecosystem (`Cloudi`, `Yukki-Bot`, `SheepBot`, `srednia`).
-  - Shipped **Minimal View** cards for overly narrow/cramped or underscaled windows (`< 340×220` or below client `min_size`, with double-click / right-click expand).
-  - Added customizable Quick Access tile ordering and visibility (`notif`, `bg_processes`, `control`, `wifi`, `bright`, `vol`, `float`), `wp_fractional_scale_manager_v1` support, scaled pointer alignment fixes in `velox-settings`, Nerd/Powerline/CJK (`︱`) fallback fonts, `>_` terminal taskbar badges (including Alacritty), fullscreen-exit bounds fixes, and multi-surface `24/60fps` cadence detection for Video Battery Saver.
-- **2026-11-27** 🔔 **Pixel-Inspired Notifications, Idle Power & Editable App Library (`v0.6.0`)**:
-  - Added on-device Notification Organizer categories, conversation recaps, burst Cooldown audio ducking, snooze, priority conversations, and per-app mute/disable toggles.
-  - Added right-click App Library quick editing, custom keyword category rules, idle screen dimming, DPMS display sleep, and integrated Lock Screen (`Super+L`).
-- **2026-11-26** 🌱 **Project Born — Joining the `simonjuniorj` Ecosystem (`v0.6.0`)**:
-  - **Velox WM was created yesterday (`2026-11-26`)!** Expanding beyond our earlier Discord bots and C# utilities into low-level Linux desktop engineering: built a Rust/Smithay Wayland compositor with ChromeOS-inspired shelf, Start Menu, zero-toolkit `velox-settings` GUI, PipeWire audio role routing, Game Focus pointer confinement, and LightDM snapshot reload (`exit 42`).
+  - Shipped **Minimal View** cards, customizable Quick Access tile ordering, `wp_fractional_scale_manager_v1`, Nerd/Powerline/CJK (`︱`) fallback fonts, `>_` terminal badges, and `24/60fps` Video Battery Saver cadence detection.
+  - Added Pixel-inspired Notification Organizer, App Library right-click editor, idle sleep/lock screen (`Super+L`), and LightDM reload snapshots (`exit 42`).
+
+See the complete history in **[CHANGELOG.md](CHANGELOG.md)**.
 
 ---
 
@@ -76,21 +80,23 @@ We believe in being completely upfront about what works cleanly and what still n
 Instead of pretending Velox uses an unrealistic 20 MB while bundling a full desktop shell, launcher, notifications, lock screen, and settings GUI in-process, here is the real footprint observed on actual hardware:
 
 - **Lightweight on VRAM:** No heavy blur passes, reflection shaders, Chromium/Electron renderers, or bloated toolkit GPU textures—compositing sticks to lean DRM/KMS/EGL buffers and direct surface composition, keeping **VRAM usage minimal** across high-res and multi-monitor setups (great for gaming and integrated GPUs).
-- **Unified Process Footprint (No Daemon Soup):** Replaces separate compositor + panel (`waybar`/`eww`) + launcher (`rofi`/`fuzzel`) + notification daemon (`dunst`/`mako`) + lock screen + GTK/Qt settings apps with two binaries (`velox-wm` & on-demand `velox-settings`).
+- **Unified Process Footprint (No Daemon Soup):** Replaces separate compositor + panel (`waybar`/`eww`) + launcher (`rofi`/`fuzzel`) + notification daemon (`dunst`/`mako`) + lock screen + standalone EQ/DSP + GTK/Qt settings apps with compact native artifacts (`velox-wm`, on-demand `velox-settings`, and `libvelox_dsp.so`).
 - **Active Memory Hygiene (`src/mem_cache.rs`):** Built-in `/proc/self/status` `VmRSS` tracking, automatic glyph/pixel cache trimming, `libc::malloc_trim(0)` heap release, and commit throttling for minimized/hidden/occluded windows (`freeze_hidden_windows`).
 
-| Component | Binary Size (`release`) | Observed Resource Footprint |
+| Component | Target Artifact | Purpose & Footprint |
 | --- | --- | --- |
-| `velox-wm` (Compositor + Shell + XWayland) | `16.6 MiB` (`17,384,304` bytes) | **VRAM:** Very low / minimal compositor overhead &bull; **RAM:** `~280–350 MB` RSS typical (known creep bug can reach `~800 MB` — see [Known Bugs](#-known-bugs--current-limitations)) |
-| `velox-settings` (Zero-Toolkit GUI) | `4.2 MiB` (`4,418,512` bytes) | On-demand only; software `wl_shm` UI linking just `libc`, `libgcc_s`, and `libxkbcommon` (zero GTK/Qt/Electron) |
-| `velox-session` (Reload supervisor) | `612` bytes | POSIX shell wrapper supervising LightDM seamless reload (`exit 42`) |
+| `velox-wm` (Compositor + Shell + XWayland) | `/usr/local/bin/velox-wm` | **VRAM:** Lightweight DRM/KMS/GLES pipeline (`OledPostProcessElement` + direct surface composition) &bull; **RAM:** `~280–350 MB` RSS typical (active `mem_cache` trimming; known long-session growth tracked in [Known Bugs](#-known-bugs--current-limitations)) |
+| `velox-settings` (Zero-Toolkit GUI) | `/usr/local/bin/velox-settings` | On-demand software `wl_shm` UI linking just `libc`, `libgcc_s`, and `libxkbcommon` (zero GTK/Qt/Electron) |
+| `velox-dsp` (Real-Time Audio Engine) | `/usr/local/lib/ladspa/libvelox_dsp.so` | Zero-allocation RT C-ABI LADSPA plugin (`velox_audiophile_dsp`, `velox_spatial_51`, `velox_spatial_71`) hosted in PipeWire with lock-free SHM telemetry |
+| `velox-session` (Reload supervisor) | `/usr/local/bin/velox-session` | POSIX shell wrapper supervising LightDM seamless reload (`exit 42`) |
 
 ---
 
 ## 🚀 Key Features
 
-### Window Management & Adaptive Display Refresh
-- **Three Layout Modes:** Switch live between **Master-Stack (`Tile`)**, **Columns (`Cols`)**, and **Floating (`Float`)** across 9 virtual workspaces (`Super+1..9`).
+### Window Management, Dynamic OLED/VA Contrast & Refresh
+- **Six Adaptive Layout Modes:** Switch live between **Master-Stack (`Tile`)**, **Columns (`Cols`)**, **Smart Grid (`Grid`)**, **Focus Center (`3-Col`)**, **Focus Stack (`Stack`)**, and **Floating (`Float`)** across 9 virtual workspaces (`Super+1..9`), guided by live layout recommendations.
+- **Content-Adaptive OLED/VA Dynamic Brightness (`Samsung Dynamic` / `True OLED Contrast` / `Eco Save`):** Custom 1:1 physical GLES post-process shader (`OledPostProcessElement`) + 8×4 zone luma analysis deepens black floors without text blur, syncs hardware backlights (`/sys/class/backlight` + `ddcutil`), and runs multi-stage pixel-shift VA/OLED burn-in protection (`va_burnin_guard`).
 - **Any Refresh Rate + VRR (`60Hz`–`240Hz+`):** Not locked to a single rate—configure resolution, exact target Hz (`60`, `75`, `120`, `144`, `165`, etc.), fractional scaling (`0.75`–`3.0`), primary output, and VRR (`Auto` / `AlwaysOn` / `Off`) per monitor with a 15-second keep-or-revert safety modal.
 - **Zero-Black-Screen Video & Idle Battery Saver:** Multi-surface `CommitCadenceTracker` detects `24/25/30/50/60 fps` video playback (including `60fps` streams on higher-refresh panels while excluding games) alongside idle refresh reduction and an optional pass-through Refresh & Battery Saver HUD overlay.
 - **Minimal View for Compact / Underscaled Windows:** Cramped windows (`< 340×220` or smaller than client `min_size`, or toggled via taskbar context menu) cleanly switch into an interactive Minimal Card instead of breaking client layouts; double-click or right-click to expand back.
@@ -110,9 +116,10 @@ Instead of pretending Velox uses an unrealistic 20 MB while bundling a full desk
 - **Built-in D-Bus Notification Center:** Toast alerts + Notification Drawer (`Super+U`) with inline reply drafts, suggested actions (OTP copy, URL launch), snooze, burst **Cooldown** audio ducking (up to 1 minute), priority conversations, per-app Mute/Disable toggles, and persistent history (`~/.local/share/velox-wm/notification-history.json`).
 - **On-Device Organizer & Recaps:** Local keyword bundling and quick conversation recaps processed completely on-device without external telemetry.
 
-### Gaming Focus, Audio Roles, Idle Power & Seamless Reload
-- **Game Focus Mode:** Automatically confines pointers inside focused games across multi-monitor setups (`Alt+Tab` to switch windows cleanly) plus optional fullscreen taskbar locking.
-- **Audio & Roles (`pactl`):** Default output/mic controls, device disable toggles, per-stream sliders/mute/device routing, and automatic **Comms vs Media** device routing.
+### Gaming Focus, Audiophile Spatial DSP, Wireless, Power & Seamless Reload
+- **Game Focus Mode & XWayland/Proton Polish:** Automatically confines pointers inside focused games across multi-monitor setups (`Alt+Tab` cleanly flushes forwarded modifiers), adapts smoothly to snapped multitasking layouts, and preserves keyboard focus across Wine/Proton web verification overlays.
+- **Audiophile DSP Studio & 5.1 / 7.1 Spatial Audio (`velox-dsp` + PipeWire):** Multi-descriptor LADSPA engine (`2.0 Stereo`, `5.1 Surround`, `7.1 Surround`) featuring **DTS:X Headphone**, **THX Spatial**, and **Dolby Atmos** binaural HRTF virtualization, **tactile deep sub-bass (`28 Hz` shelf + 32 ms servo excursion guard)**, 10-band EQ, Bauer crossfeed, lookahead true-peak limiter, Comms vs Playback role routing, and **102 calibrated device profiles** (including **Logitech PRO X Lightspeed DTS:X 7.1**).
+- **Custom Shortcuts, Dynamic XKB, Wi-Fi & Bluetooth Pairing:** Graphical keybind remapper in `velox-settings`, OS XKB layout catalog (`Ctrl+Super+Space` cycling), `nmcli` Wi-Fi switcher, and interactive `bluetoothctl` PTY pairing prompts (PIN/passkey/numeric confirm + A2DP/HFP switching).
 - **Idle Screen Dim, Sleep & Lock Screen:** Automatic inactivity dimming and DPMS/display sleep timers (with video-playback inhibit & lock-on-sleep) plus built-in PAM/`unix_chkpwd` Lock Screen (`Super+L` / `Ctrl+Alt+L`).
 - **Seamless Reload Without Losing Layout Placement:** `install.sh --reload` or `Super+Ctrl+Shift+R` opens an informative confirmation dialog, saves a workspace/window/notification snapshot, re-execs `velox-wm` cleanly (`exit 42`), and notifies on resume.
 
@@ -168,7 +175,7 @@ sudo pacman -S --needed rust mesa libdrm libinput libseat libxkbcommon systemd-l
 
 ### Runtime Companions (Optional / Recommended)
 - **XWayland apps & Steam/Proton games:** `xorg-xwayland`
-- **Audio mixer & Comms/Media roles:** `pipewire-pulse` / `pulseaudio` (`pactl`)
+- **Audio DSP, spatial surround & Comms/Playback routing:** `pipewire` (`libpipewire-module-filter-chain` + `pipewire-pulse` / `pactl`)
 - **Wi-Fi & Bluetooth toggles:** `networkmanager` (`nmcli`), `bluez-utils` (`bluetoothctl`)
 - **D-Bus notifications & clipboard:** `python`, `python-gobject`, `wl-clipboard` (`wl-copy`)
 - **Brightness & power:** built-in `/sys/class/backlight` + optional `ddcutil`, `power-profiles-daemon` (`powerprofilesctl`), `polkit-gnome`, `xdg-utils`, `curl`
@@ -191,6 +198,7 @@ sudo pacman -S --needed rust mesa libdrm libinput libseat libxkbcommon systemd-l
    This builds release binaries (`--offline` first with automatic online fallback) and installs:
    - `/usr/local/bin/velox-wm`
    - `/usr/local/bin/velox-settings`
+   - `/usr/local/lib/ladspa/libvelox_dsp.so`
    - `/usr/local/bin/velox-session`
    - `/usr/share/wayland-sessions/velox-wm.desktop`
    - `/usr/share/applications/velox-settings.desktop`
@@ -225,6 +233,7 @@ Or remove manually:
 sudo rm -f \
   /usr/local/bin/velox-wm \
   /usr/local/bin/velox-settings \
+  /usr/local/lib/ladspa/libvelox_dsp.so \
   /usr/local/bin/velox-session \
   /usr/share/wayland-sessions/velox-wm.desktop \
   /usr/share/applications/velox-settings.desktop
@@ -246,9 +255,10 @@ sudo rm -f \
 
 ## 🗺️ Roadmap & To-Do
 
+- [x] **Graphical Keybind Remapper:** Custom shortcut editor implemented inside **Velox Settings → Multitasking & Keys**.
+- [ ] **Trackpad Gestures:** 3/4-finger libinput swipe gestures for Task View, workspaces, and Show Desktop.
 - [ ] **Fix RAM Creep Bug (`~350 MB` → `~800 MB`):** Profile buffer/texture/XWayland retention over long sessions and lock idle memory strictly down.
 - [ ] **Per-Monitor Independent Workspaces & Hotplug Profiles:** Switch workspaces per physical monitor independently and save docked/undocked display profiles.
-- [ ] **Full Keybind Remapper & Trackpad Gestures:** Graphical shortcut editor in `velox-settings` + 3/4-finger libinput swipe gestures for Task View, workspaces, and Show Desktop.
 - [ ] **`xdg-desktop-portal-velox` & Screen Sharing / Screenshots:** PipeWire screen capture for OBS, Discord, and browsers plus built-in region screenshots/recording.
 - [ ] **Pure-Rust Notification D-Bus Bridge (`zbus`):** Replace the `python3`/PyGObject helper with an in-process Rust D-Bus server to shave memory & startup overhead.
 - [ ] **System Tray (`StatusNotifierItem` / AppIndicator):** Native third-party app tray icons inside the Quick Access panel.
@@ -294,11 +304,12 @@ Licensed under the **GNU General Public License v3.0** — see the [LICENSE](LIC
 **Velox WM** to płynny, adaptacyjny kompozytor **Wayland** oraz zintegrowane środowisko pulpitu napisane w języku **Rust** (`smithay`), działające na dowolnym odświeżaniu monitora (**60Hz, 75Hz, 120Hz, 144Hz, 240Hz+** oraz **VRR**). Zamiast łączyć kilkanaście osobnych programów, łączy pasek, launcher, powiadomienia, ekran blokady i ustawienia w jednej spójnej całości przy bardzo niskim zużyciu pamięci **VRAM**.
 
 > ⚠️ **Wczesny etap rozwoju / Produkt nieukończony:**  
-> Projekt powstał **wczoraj (2026-11-26)** i znajduje się we wczesnej fazie rozwoju (`v0.6.0`). Mogą zdarzać się błędy, artefakty graficzne, przycięcia lub wycieki pamięci. Jeśli coś nie działa jak należy — **zgłoś błąd, glitch lub stutter w zakładce [Issues](../../issues)** i dołącz log `~/.local/state/velox-wm/velox.log`.
+> Projekt powstał **2026-11-26** i znajduje się w aktywnym rozwoju (`v0.6.0-dev`). Mogą zdarzać się błędy, artefakty graficzne, przycięcia lub wycieki pamięci. Jeśli coś nie działa jak należy — **zgłoś błąd, glitch lub stutter w zakładce [Issues](../../issues)** i dołącz log `~/.local/state/velox-wm/velox.log`.
 
 ### 📰 Aktualności
-- **2026-11-27** 🚀 **Publikacja i rozbudowa dokumentacji, sekcja Znanych Błędów, GPL-3.0 oraz polskie poprawki (`v0.6.0`)**: Dodano **Minimal View** dla zbyt małych okien, personalizację kafelków na pasku zadań, `wp_fractional_scale_manager_v1`, naprawę pozycji kursora przy skalowaniu w `velox-settings`, obsługę symboli `︱`/Nerd/Emoji, badge `>_` dla terminali (w tym Alacritty), poprawki powrotu z pełnego ekranu oraz wykrywanie wideo 24/60fps w Video Battery Saver.
-- **2026-11-27** 🔔 **Powiadomienia Pixel, tryb bezczynności i reguły App Library (`v0.6.0`)**: Dodano lokalny organizer i podsumowania powiadomień, tryb Cooldown, Snooze, menu kontekstowe pod PPM w bibliotece aplikacji, przyciemnianie/usypianie ekranu oraz ekran blokady (`Super+L`).
+- **2026-12-05** 🎧 **Silnik Audio DSP (`velox-dsp`), Dźwięk Przestrzenny 5.1/7.1 (DTS:X / THX / Atmos) i Bezpieczeństwo**: Dodano plugin LADSPA `libvelox_dsp.so` w PipeWire z trybami **2.0 / 5.1 / 7.1**, wirtualizacją **DTS:X Headphone**, **THX Spatial** i **Dolby Atmos**, głębokim basem dotykowym z ochroną membran (od `28 Hz`), **102 profilami urządzeń** (w tym **Logitech PRO X Lightspeed DTS:X 7.1**, **Z623**, **Philips TAK5500AL**) oraz utwardzoną weryfikacją hasła ekranu blokady (pełna historia w [CHANGELOG.md](CHANGELOG.md)).
+- **2026-12-04** 🖥️ **Dynamiczna Jasność OLED/VA, Ostry Shader 1:1 i Gry XWayland/Proton**: Dodano adaptacyjny shader kontrastu (**Eco**, **Samsung Dynamic**, **True OLED Contrast**) z mapowaniem 1:1 bez rozmycia tekstu, synchronizację podświetlenia/`ddcutil`, ochronę VA przed wypaleniem, **6 układów okien**, remapper skrótów, pełną obsługę układów klawiatury XKB, parowanie Bluetooth PTY, menedżer Wi-Fi oraz poprawki fokusu i wpisywania kodów w oknach Proton/Wine.
+- **2026-11-27** 🚀 **Publikacja i rozbudowa dokumentacji (`v0.6.0`)**: Dodano **Minimal View**, powiadomienia Pixel, personalizację kafelków, `wp_fractional_scale_manager_v1`, wykrywanie wideo 24/60fps w Video Battery Saver oraz automatyczne przeładowanie przez LightDM (`exit 42`).
 - **2026-11-26** 🌱 **Narodziny projektu (`v0.6.0`)**: Start **Velox WM** jako zupełnie nowego projektu systemowego uzupełniającego dotychczasowe repozytoria na moim GitHubie ([Cloudi](https://github.com/simonjuniorj/Cloudi), [Yukki-Bot](https://github.com/simonjuniorj/Yukki-Bot), [SheepBot](https://github.com/simonjuniorj/SheepBot), [srednia](https://github.com/simonjuniorj/srednia)).
 
 ### ⚠️ Znane błędy i zużycie zasobów
