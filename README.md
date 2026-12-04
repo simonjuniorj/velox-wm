@@ -36,7 +36,7 @@
 
 > [!NOTE]
 > **Active Development Notice (`v0.6.0-dev`)**
-> **Velox WM** is **under active rapid development** (started **2026-11-26**). Expect frequent updates, rough edges, and occasional bugs or glitches.
+> **Velox WM** is **under active rapid development** (the project started on **2026-11-26**). Expect frequent updates, rough edges, and occasional bugs or glitches.
 > Please **report any bugs, visual glitches, memory spikes, XWayland issues, or frame stutters** in [GitHub Issues](../../issues) using the [Bug / Glitch / Stutter Report template](.github/ISSUE_TEMPLATE/bug_report.md) and attach `~/.local/state/velox-wm/velox.log`.
 
 ---
