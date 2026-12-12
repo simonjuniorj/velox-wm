@@ -44,8 +44,8 @@ use velox_wm::{
     config::{
         ACCENT_PRESETS, Config, DisplaySleepMode, DisplayTelemetry, DynamicBrightnessMode,
         LayoutMode, LockScreenMode, MultiMonitorTaskbarMode, OutputTelemetry, PanelPosition,
-        SHORTCUT_CATALOG, ShelfStyle, TaskbarAppAlignment, TaskbarAppTileStyle,
-        TaskbarExpansionMode, VrrMode, WALLPAPER_PRESETS, WorkspaceTelemetry,
+        SHORTCUT_CATALOG, SUPPORTED_FILES_APPS, ShelfStyle, TaskbarAppAlignment,
+        TaskbarAppTileStyle, TaskbarExpansionMode, VrrMode, WALLPAPER_PRESETS, WorkspaceTelemetry,
         canonical_audio_device_key, format_shortcut_combo, quick_tile_label,
     },
     font::{UiPainter, fill_circle, fill_rounded_rect, stroke_rounded_rect},
@@ -59,7 +59,7 @@ use velox_wm::{
     system_ctrl::{
         AudioDevice, BtPairingPromptKind, SysCommand, SystemController, SystemSnapshot,
     },
-    updates::{send_external_cmd, take_settings_cmd},
+    updates::{send_external_cmd, take_settings_cmd, wrap_release_note_lines, UpdateStatus},
 };
 
 const SIDEBAR_W: i32 = 216;
@@ -174,6 +174,8 @@ enum SliderTarget {
     DynamicBlackFloor,
     DynamicVisibilityBoost,
     IdleDimLevel,
+    MouseSensitivity,
+    MouseJumpThresholdPx,
     UnfocusedDimOpacity,
     UnfocusedWindowAlpha,
     RamThresholdPct,
@@ -287,6 +289,7 @@ enum HitAction {
     ToggleSeamlessRefreshOverlay,
     ToggleShowRefreshOverlay,
     ToggleVideoBatterySaver,
+    ToggleLowLatencyMode,
     SetIdleRefreshHz(u32),
     ToggleBatterySaverModeset,
     SetIdleDimSecs(u32),
@@ -306,6 +309,9 @@ enum HitAction {
     ToggleEdgeSnap,
     ToggleFocusFollowsMouse,
     ToggleGamePointerLock,
+    SetMouseAccelEnabled(bool),
+    ToggleMouseRawInput,
+    ToggleMouseAntiJump,
     ToggleLockFullscreenTaskbar,
     ToggleDimUnfocused,
     ToggleDimExcludeFullscreen,
@@ -410,6 +416,10 @@ enum HitAction {
     RescanAppLibraryNow,
     ToggleCheckGithubUpdates,
     CheckUpdatesNow,
+    DownloadUpdateOnly,
+    DownloadAndInstallUpdate,
+    OpenGitHubReleasesPage,
+    OpenVeloxWebPage,
     SeamlessReloadWm,
     ToggleShowSystemProcs,
     KillProcess { pids: Vec<u32>, force: bool },
@@ -443,6 +453,21 @@ enum HitAction {
 struct HitRegion {
     rect: HitRect,
     action: HitAction,
+}
+
+fn open_trusted_https_url(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://github.com/")
+        || trimmed.starts_with("https://simonjuniorj.github.io/"))
+    {
+        return;
+    }
+    let _ = std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn slider_ratio(px: i32, rect: HitRect) -> f32 {
@@ -576,6 +601,7 @@ struct SettingsApp {
     notif_seen_apps: Vec<String>,
     display_telemetry: DisplayTelemetry,
     workspace_telemetry: WorkspaceTelemetry,
+    update_status: UpdateStatus,
     selected_monitor: Option<String>,
     display_modal: Option<DisplayConfirmModal>,
     sys_ctrl: SystemController,
@@ -588,6 +614,7 @@ struct SettingsApp {
     last_saved_at: Option<Instant>,
     telemetry_mtime_nanos: u128,
     workspace_tel_mtime_nanos: u128,
+    update_status_mtime_nanos: u128,
     notif_store_mtime_nanos: u128,
     config_mtime_nanos: u128,
     apps_dir_sig: String,
@@ -1041,6 +1068,8 @@ impl SettingsApp {
             | SliderTarget::DynamicBlackFloor
             | SliderTarget::DynamicVisibilityBoost => (t * 100.0).round().clamp(0.0, 100.0) as i32,
             SliderTarget::IdleDimLevel => (40.0 + t * 54.0).round().clamp(40.0, 94.0) as i32,
+            SliderTarget::MouseSensitivity => (-100.0 + t * 200.0).round().clamp(-100.0, 100.0) as i32,
+            SliderTarget::MouseJumpThresholdPx => (60.0 + t * 340.0).round().clamp(60.0, 400.0) as i32,
             SliderTarget::UnfocusedDimOpacity => ((t * 0.60).clamp(0.0, 0.60) * 100.0).round() as i32,
             SliderTarget::UnfocusedWindowAlpha => {
                 ((0.65 + t * 0.35).clamp(0.65, 1.0) * 100.0).round() as i32
@@ -1244,6 +1273,19 @@ impl SettingsApp {
                 self.config.idle_dim_level = (qval as f32 / 100.0).clamp(0.40, 0.94);
                 self.dirty_config = true;
                 self.status_note = format!("Deep idle dim depth {qval}%");
+            }
+            SliderTarget::MouseSensitivity => {
+                self.config.mouse_sensitivity = (qval as f32 / 100.0).clamp(-1.0, 1.0);
+                self.dirty_config = true;
+                self.status_note = format!("Mouse speed {:.2} (will save)", self.config.mouse_sensitivity);
+            }
+            SliderTarget::MouseJumpThresholdPx => {
+                self.config.mouse_jump_threshold_px = qval.clamp(60, 400) as u16;
+                self.dirty_config = true;
+                self.status_note = format!(
+                    "Anti-jump spike threshold {} px/pkt (will save)",
+                    self.config.mouse_jump_threshold_px
+                );
             }
             SliderTarget::UnfocusedDimOpacity => {
                 self.config.unfocused_dim_opacity = qval as f32 / 100.0;
@@ -1818,6 +1860,14 @@ impl SettingsApp {
                     "Video & Idle Battery Saver OFF"
                 });
             }
+            HitAction::ToggleLowLatencyMode => {
+                self.config.low_latency_mode = !self.config.low_latency_mode;
+                self.save_config(if self.config.low_latency_mode {
+                    "Low Latency Mode ON (direct scanout, zero refresh throttling)"
+                } else {
+                    "Low Latency Mode OFF"
+                });
+            }
             HitAction::SetIdleRefreshHz(hz) => {
                 self.config.idle_refresh_hz = hz;
                 let note = if hz == 0 {
@@ -1942,6 +1992,30 @@ impl SettingsApp {
                     "Game cursor lock ON (use Alt+Tab to escape)"
                 } else {
                     "Game cursor lock OFF"
+                });
+            }
+            HitAction::SetMouseAccelEnabled(enabled) => {
+                self.config.mouse_accel_enabled = enabled;
+                self.save_config(if enabled {
+                    "Mouse Acceleration -> Adaptive curve"
+                } else {
+                    "Mouse Acceleration -> OFF (1:1 Flat)"
+                });
+            }
+            HitAction::ToggleMouseRawInput => {
+                self.config.mouse_raw_input = !self.config.mouse_raw_input;
+                self.save_config(if self.config.mouse_raw_input {
+                    "Direct Raw Mouse Sensor Input ON (delta_unaccel)"
+                } else {
+                    "Direct Raw Mouse Sensor Input OFF"
+                });
+            }
+            HitAction::ToggleMouseAntiJump => {
+                self.config.mouse_anti_jump = !self.config.mouse_anti_jump;
+                self.save_config(if self.config.mouse_anti_jump {
+                    "Mouse Anti-Jump Spike Guard ON"
+                } else {
+                    "Mouse Anti-Jump Spike Guard OFF"
                 });
             }
             HitAction::ToggleLockFullscreenTaskbar => {
@@ -2579,9 +2653,18 @@ impl SettingsApp {
                 self.needs_redraw = true;
             }
             HitAction::ToggleBluetooth => {
-                self.sys_ctrl.send(SysCommand::ToggleBluetooth);
+                let next_on = !self.snapshot.bluetooth_on;
+                self.sys_ctrl.send(SysCommand::SetBluetoothPower {
+                    enabled: next_on,
+                    startup_enforce: false,
+                });
+                self.config.saved_bluetooth_enabled = Some(next_on);
                 self.snapshot = self.sys_ctrl.snapshot();
-                self.needs_redraw = true;
+                self.save_config(if next_on {
+                    "Bluetooth enabled (saved)"
+                } else {
+                    "Bluetooth disabled (saved)"
+                });
             }
             HitAction::ScanBluetooth => {
                 self.sys_ctrl.send(SysCommand::ScanBluetooth);
@@ -3002,7 +3085,41 @@ impl SettingsApp {
             }
             HitAction::CheckUpdatesNow => {
                 send_external_cmd("check-updates");
-                self.status_note = "Checking for local & GitHub updates...".to_string();
+                self.status_note = "Checking GitHub releases & local build...".to_string();
+                self.needs_redraw = true;
+            }
+            HitAction::DownloadUpdateOnly => {
+                send_external_cmd("download-update");
+                self.status_note = "Downloading & verifying GitHub update archive...".to_string();
+                self.needs_redraw = true;
+            }
+            HitAction::DownloadAndInstallUpdate => {
+                send_external_cmd("install-update");
+                self.status_note = "Downloading, verifying & installing update...".to_string();
+                self.needs_redraw = true;
+            }
+            HitAction::OpenGitHubReleasesPage => {
+                let url = self
+                    .update_status
+                    .github_release_url
+                    .clone()
+                    .or_else(|| self.update_status.github_known_release_url.clone())
+                    .unwrap_or_else(|| {
+                        let repo = self.config.github_update_repo.trim();
+                        if repo.is_empty() {
+                            "https://github.com/simonjuniorj/velox-wm/releases".to_string()
+                        } else {
+                            format!("https://github.com/{repo}/releases")
+                        }
+                    });
+                open_trusted_https_url(&url);
+                self.status_note = format!("Opened {url}");
+                self.needs_redraw = true;
+            }
+            HitAction::OpenVeloxWebPage => {
+                let url = "https://simonjuniorj.github.io/velox-wm/";
+                open_trusted_https_url(url);
+                self.status_note = format!("Opened {url}");
                 self.needs_redraw = true;
             }
             HitAction::SeamlessReloadWm => {
@@ -3063,32 +3180,32 @@ impl SettingsApp {
                     self.config.kb_variant.clear();
                     self.config.kb_extra_layouts.retain(|c| c != &code);
                 }
-                self.save_config(&format!("Układ klawiatury: {code}"));
+                self.save_config(&format!("Keyboard layout: {code}"));
             }
             HitAction::SetKbVariant(variant) => {
                 self.config.kb_variant = variant.clone();
                 let label = if variant.is_empty() {
-                    "domyślny (programisty)".to_string()
+                    "default (Programmer)".to_string()
                 } else {
                     variant
                 };
-                self.save_config(&format!("Wariant klawiatury: {label}"));
+                self.save_config(&format!("Keyboard variant: {label}"));
             }
             HitAction::SetKbOptions(opts) => {
                 self.config.kb_options = opts.clone();
-                self.save_config("Skrót przełączania układów XKB zaktualizowany");
+                self.save_config("XKB layout switch shortcut updated");
             }
             HitAction::ToggleExtraKbLayout(code) => {
                 if self.config.toggle_extra_kb_layout(&code) {
                     self.save_config(&format!(
-                        "Układy klawiatury: {}",
+                        "Keyboard layouts: {}",
                         self.config.effective_kb_layouts_csv()
                     ));
                 }
             }
             HitAction::CycleKbLayoutNow => {
                 let next = self.config.cycle_kb_layout();
-                self.save_config(&format!("Przełączono aktywny układ na: {next}"));
+                self.save_config(&format!("Switched active layout to: {next}"));
             }
             HitAction::StepKbLayoutPage(delta) => {
                 let next = (self.kb_layout_page as isize + delta).max(0) as usize;
@@ -3127,7 +3244,7 @@ impl SettingsApp {
             }
             HitAction::SetTaskbarAppAlignment(align) => {
                 self.config.taskbar_app_alignment = align;
-                self.save_config(&format!("Wyrównanie aplikacji paska: {}", align.short_label()));
+                self.save_config(&format!("Taskbar app alignment: {}", align.short_label()));
             }
             HitAction::ToggleDynamicClassicOnExpand => {
                 self.config.dynamic_classic_on_expand = !self.config.dynamic_classic_on_expand;
@@ -3143,7 +3260,7 @@ impl SettingsApp {
             }
             HitAction::SetTaskbarExpansionMode(mode) => {
                 self.config.taskbar_expansion_mode = mode;
-                self.save_config(&format!("Tryb rozwijania kafelków: {}", mode.label()));
+                self.save_config(&format!("Tile expansion mode: {}", mode.label()));
             }
             HitAction::SetTaskbarAppTileStyle(style) => {
                 self.config.taskbar_app_tile_style = style;
@@ -3780,7 +3897,7 @@ impl SettingsApp {
                 );
                 cy += 68;
 
-                self.draw_section_header(cx, &mut cy, "Wyrównanie listy otwartych aplikacji na pasku (App Alignment)");
+                self.draw_section_header(cx, &mut cy, "Taskbar Open App Alignment");
                 let align_w = (card_w - 20) / 3;
                 for (i, align) in [
                     TaskbarAppAlignment::Left,
@@ -3803,7 +3920,7 @@ impl SettingsApp {
                 }
                 cy += 46;
 
-                self.draw_section_header(cx, &mut cy, "Zachowanie kafelków po kliknięciu (Dynamic Expansion)");
+                self.draw_section_header(cx, &mut cy, "Quick Tile Click Behavior (Dynamic Expansion)");
                 let exp_w = (card_w - 10) / 2;
                 for (i, mode) in [
                     TaskbarExpansionMode::DynamicInline,
@@ -3825,7 +3942,7 @@ impl SettingsApp {
                 }
                 cy += 46;
 
-                self.draw_section_header(cx, &mut cy, "Kafelki aplikacji na pasku (Expanded vs Compact Smart)");
+                self.draw_section_header(cx, &mut cy, "Taskbar App Tiles (Expanded vs Compact Smart)");
                 let style_w = (card_w - 10) / 2;
                 for (i, style) in [
                     TaskbarAppTileStyle::Expanded,
@@ -3847,7 +3964,7 @@ impl SettingsApp {
                 }
                 cy += 46;
 
-                self.draw_section_header(cx, &mut cy, "Pasek zadań na wielu monitorach (Multi-Monitor Taskbar)");
+                self.draw_section_header(cx, &mut cy, "Multi-Monitor Taskbar");
                 let mm_w = (card_w - 20) / 3;
                 for (i, mode) in [
                     MultiMonitorTaskbarMode::PrimaryOnly,
@@ -3940,7 +4057,7 @@ impl SettingsApp {
                 }
                 cy += 44;
 
-                self.draw_section_header(cx, &mut cy, "Taskbar Quick Access Tile Placement (lub PPM na pasku -> Odblokuj Drag & Drop)");
+                self.draw_section_header(cx, &mut cy, "Taskbar Quick Access Tile Placement (or Right-Click Bar -> Unlock Drag & Drop)");
                 let tiles_all = self.config.all_taskbar_tiles_ordered();
                 for (tile, visible) in tiles_all {
                     let hidden = !visible;
@@ -4010,6 +4127,7 @@ impl SettingsApp {
                         "edge_snap" => "Edge Snap Toggle Tile",
                         "dim_inactive" => "Dim Inactive Windows Tile",
                         "video_saver" => "Video Battery Saver Tile",
+                        "low_latency" => "Low Latency Mode Tile",
                         other => other,
                     };
                     fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, 34, 8, [18, 26, 44, 225]);
@@ -4345,6 +4463,15 @@ impl SettingsApp {
                     "Compact corner HUD showing KMS Hz, live paced Hz, Video fps & Idle saver state",
                     self.config.show_refresh_overlay,
                     HitAction::ToggleShowRefreshOverlay,
+                );
+                cy += 62;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Low Latency Mode (Direct Scanout & Zero Downclocking)",
+                    "Bypass FBO shader pass and lock native refresh for lowest input-to-photon latency",
+                    self.config.low_latency_mode,
+                    HitAction::ToggleLowLatencyMode,
                 );
                 cy += 62;
                 let vid_sub = if self.display_telemetry.detected_video_fps > 0 {
@@ -4869,7 +4996,147 @@ impl SettingsApp {
                     self.config.lock_fullscreen_taskbar,
                     HitAction::ToggleLockFullscreenTaskbar,
                 );
+                cy += 68;
+
+                self.draw_section_header(
+                    cx,
+                    &mut cy,
+                    "Mouse, Direct Hardware Sensor & Low Latency",
+                );
+                let live_dev = if self.display_telemetry.mouse_devices.is_empty() {
+                    "Waiting for libinput pointer device".to_string()
+                } else {
+                    self.display_telemetry.mouse_devices.join(", ")
+                };
+                let poll_str = if self.display_telemetry.mouse_polling_hz > 0 {
+                    format!("{} Hz", self.display_telemetry.mouse_polling_hz)
+                } else {
+                    "Move mouse to sample".to_string()
+                };
+                let bat_str = if let Some(b) = self.snapshot.mouse_batteries.first() {
+                    format!(
+                        "{}: {}% ({})",
+                        b.model,
+                        b.pct,
+                        if b.charging { "Charging" } else { &b.status_text }
+                    )
+                } else if let Some(pct) = self.display_telemetry.mouse_battery_pct {
+                    let lbl = if self.display_telemetry.mouse_battery_model.is_empty() {
+                        "Mouse"
+                    } else {
+                        &self.display_telemetry.mouse_battery_model
+                    };
+                    format!(
+                        "{lbl}: {pct}% ({})",
+                        if self.display_telemetry.mouse_battery_charging {
+                            "Charging"
+                        } else {
+                            "Wireless"
+                        }
+                    )
+                } else {
+                    "Wired / Battery n/a".to_string()
+                };
+                fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, 60, 10, [16, 24, 42, 232]);
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 12,
+                    cy + 10,
+                    card_w - 24,
+                    &format!("Mouse Hardware: {live_dev}"),
+                    12.0,
+                    [156, 224, 255, 250],
+                );
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 12,
+                    cy + 33,
+                    card_w - 24,
+                    &format!(
+                        "Polling Rate: {poll_str} • Spikes Blocked: {} • Battery: {bat_str}",
+                        self.display_telemetry.mouse_jumps_blocked
+                    ),
+                    11.5,
+                    [170, 226, 198, 245],
+                );
+                cy += 70;
+
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Low Latency Mode (Instant Cursor & Direct Game Scanout)",
+                    "Bypass shader pass, disable idle/video refresh throttling, and keep full native Hz",
+                    self.config.low_latency_mode,
+                    HitAction::ToggleLowLatencyMode,
+                );
+                cy += 62;
+
+                let ac2 = (card_w - 10) / 2;
+                self.draw_chip_button(
+                    cx,
+                    cy,
+                    ac2,
+                    34,
+                    "Mouse Accel: OFF (1:1 Flat Curve)",
+                    !self.config.mouse_accel_enabled,
+                    None,
+                    HitAction::SetMouseAccelEnabled(false),
+                );
+                self.draw_chip_button(
+                    cx + ac2 + 10,
+                    cy,
+                    ac2,
+                    34,
+                    "Mouse Accel: ON (Adaptive Curve)",
+                    self.config.mouse_accel_enabled,
+                    None,
+                    HitAction::SetMouseAccelEnabled(true),
+                );
+                cy += 44;
+
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Direct Raw Mouse Sensor Input (delta_unaccel)",
+                    "Read unaccelerated hardware counts directly from the optical sensor",
+                    self.config.mouse_raw_input,
+                    HitAction::ToggleMouseRawInput,
+                );
+                cy += 62;
+                self.draw_toggle_pill(
+                    cx,
+                    cy,
+                    "Anti-Jump Sensor Spike Guard",
+                    "Block optical spinouts, wireless teleport spikes & post-resume jumps while keeping fast flicks",
+                    self.config.mouse_anti_jump,
+                    HitAction::ToggleMouseAntiJump,
+                );
                 cy += 64;
+
+                let sens_lbl = format!("{:+.2}", self.config.mouse_sensitivity);
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Mouse Pointer Speed / Sensitivity",
+                    &sens_lbl,
+                    ((self.config.mouse_sensitivity + 1.0) / 2.0).clamp(0.0, 1.0),
+                    SliderTarget::MouseSensitivity,
+                );
+                cy += 66;
+                let jmp_lbl = format!("{} px/pkt", self.config.mouse_jump_threshold_px);
+                self.draw_slider_row(
+                    cx,
+                    cy,
+                    "Anti-Jump Spike Detection Threshold",
+                    &jmp_lbl,
+                    ((f32::from(self.config.mouse_jump_threshold_px) - 60.0) / 340.0).clamp(0.0, 1.0),
+                    SliderTarget::MouseJumpThresholdPx,
+                );
+                cy += 68;
 
                 self.draw_section_header(cx, &mut cy, "Focus & Unfocused Window Dimming");
                 self.draw_toggle_pill(
@@ -4975,15 +5242,15 @@ impl SettingsApp {
                 cy += 70;
 
                 // --- MODULE 1: Keyboard / Layout Language Section (Dynamic System XKB Catalog) ---
-                self.draw_section_header(cx, &mut cy, "Klawiatura / Język układu (XKB Layouts)");
+                self.draw_section_header(cx, &mut cy, "Keyboard / Input Layouts (XKB)");
                 let catalog = system_xkb_catalog();
                 let active_code = self.config.kb_layout.trim().to_string();
                 let active_desc = layout_display_name(&active_code);
                 let active_var = if self.config.kb_variant.trim().is_empty() {
                     if active_code == "pl" {
-                        "Polski (programisty — domyślny)".to_string()
+                        "Polish (Programmer — Default)".to_string()
                     } else {
-                        "Domyślny (Standard)".to_string()
+                        "Default (Standard)".to_string()
                     }
                 } else {
                     self.config.kb_variant.clone()
@@ -5013,9 +5280,9 @@ impl SettingsApp {
                     1,
                     [accent[0], accent[1], accent[2], 170],
                 );
-                let summary_line1 = format!("Aktywny układ: {}  •  Wariant: {}", active_desc, active_var);
+                let summary_line1 = format!("Active layout: {}  •  Variant: {}", active_desc, active_var);
                 let summary_line2 = format!(
-                    "Skonfigurowane układy: [{}]  •  Polskie znaki AltGr (ą, ć, ę, ł, ń, ó, ś, ź, ż) aktywne",
+                    "Configured layouts: [{}]  •  AltGr Level-3 accents (ą, ć, ę, ł, ń, ó, ś, ź, ż) enabled",
                     all_active_csv
                 );
                 self.painter.draw_text(
@@ -5046,7 +5313,7 @@ impl SettingsApp {
                         cy + 13,
                         138,
                         32,
-                        "Przełącz układ",
+                        "Switch Layout",
                         true,
                         None,
                         HitAction::CycleKbLayoutNow,
@@ -5066,11 +5333,11 @@ impl SettingsApp {
                     cy,
                     kb_search_w,
                     &format!(
-                        "Szukaj języka / układu klawiatury (wczytano {} układów z systemu XKB)",
+                        "Search language / keyboard layout ({} XKB layouts loaded)",
                         catalog.layouts.len()
                     ),
                     &kb_query_val,
-                    "Wpisz np. pl, polski, english, us, german, de, ukrainian, dvorak...",
+                    "Type e.g. pl, polish, english, us, german, de, ukrainian, dvorak...",
                     AppTextField::KbLayoutSearch,
                 );
                 if !self.kb_search_query.is_empty() {
@@ -5079,7 +5346,7 @@ impl SettingsApp {
                         cy + 17,
                         74,
                         30,
-                        "Wyczyść",
+                        "Clear",
                         false,
                         None,
                         HitAction::ClearKbLayoutSearch,
@@ -5120,7 +5387,7 @@ impl SettingsApp {
                         "{} ({}){}",
                         layout.description,
                         layout.code,
-                        if is_primary { "  [Główny]" } else { "" }
+                        if is_primary { "  [Primary]" } else { "" }
                     );
                     self.draw_chip_button(
                         cx,
@@ -5137,11 +5404,11 @@ impl SettingsApp {
                         HitAction::SetKbLayout(layout.code.clone()),
                     );
                     let extra_lbl = if is_primary {
-                        "Aktywny"
+                        "Active"
                     } else if is_extra {
-                        "✓ Dodatkowy"
+                        "✓ Extra"
                     } else {
-                        "+ Dodatkowy"
+                        "+ Add Extra"
                     };
                     self.draw_chip_button(
                         cx + row_w + 8,
@@ -5163,13 +5430,13 @@ impl SettingsApp {
                         cy,
                         nav_w,
                         28,
-                        "< Poprzednia",
+                        "< Previous",
                         cur_page > 0,
                         None,
                         HitAction::StepKbLayoutPage(-1),
                     );
                     let page_txt = format!(
-                        "Strona {} / {} ({} układów)",
+                        "Page {} / {} ({} layouts)",
                         cur_page + 1,
                         total_pages,
                         filtered_layouts.len()
@@ -5190,7 +5457,7 @@ impl SettingsApp {
                         cy,
                         nav_w,
                         28,
-                        "Następna >",
+                        "Next >",
                         cur_page + 1 < total_pages,
                         None,
                         HitAction::StepKbLayoutPage(1),
@@ -5207,7 +5474,7 @@ impl SettingsApp {
                     self.draw_section_header(
                         cx,
                         &mut cy,
-                        &format!("Wariant układu ({})", active_layout_info.code),
+                        &format!("Layout Variant ({})", active_layout_info.code),
                     );
                     let vcols = 2i32;
                     let vbw = (card_w - 8) / vcols;
@@ -5238,7 +5505,7 @@ impl SettingsApp {
                 }
 
                 // Keyboard layout switch shortcut options
-                self.draw_section_header(cx, &mut cy, "Skrót przełączania układów klawiatury");
+                self.draw_section_header(cx, &mut cy, "Keyboard Layout Switch Shortcut");
                 let opt_presets: &[(&str, &str)] = &[
                     ("grp:alt_shift_toggle", "Alt + Shift"),
                     ("grp:win_space_toggle", "Win + Space"),
@@ -6609,7 +6876,7 @@ impl SettingsApp {
                     cx,
                     &mut cy,
                     card_w,
-                    &["thunar", "nautilus", "dolphin", "nemo", "pcmanfm"],
+                    SUPPORTED_FILES_APPS,
                     &self.config.files_cmd.clone(),
                     |cmd| HitAction::SetFiles(cmd),
                 );
@@ -6656,19 +6923,22 @@ impl SettingsApp {
                     cy += 60;
                 }
 
-                self.draw_section_header(cx, &mut cy, "System Updates, Live Reload & Notifications");
-                let repo_note = if self.config.github_update_repo.trim().is_empty() {
-                    format!(
-                        "Velox v{} • Set github_update_repo in config.toml to watch GitHub releases",
-                        env!("CARGO_PKG_VERSION")
-                    )
+                self.draw_section_header(cx, &mut cy, "System Updates, GitHub Releases & Release Notes");
+                let cur_ver = if self.update_status.current_version.is_empty() {
+                    env!("CARGO_PKG_VERSION").to_string()
                 } else {
-                    format!(
-                        "Velox v{} • GitHub repo: {}",
-                        env!("CARGO_PKG_VERSION"),
-                        self.config.github_update_repo
-                    )
+                    self.update_status.current_version.clone()
                 };
+                let gh_badge = if let Some(ref tag) = self.update_status.github_latest_tag {
+                    format!("Update Available: {tag}")
+                } else if let Some(ref known) = self.update_status.github_latest_known_tag {
+                    format!("Latest on GitHub: {known} (Up to date)")
+                } else if !self.config.github_update_repo.trim().is_empty() {
+                    format!("Watching github.com/{}", self.config.github_update_repo.trim())
+                } else {
+                    "Set github_update_repo in config.toml".to_string()
+                };
+                let repo_note = format!("Velox v{cur_ver} • {gh_badge}");
                 self.draw_toggle_pill(
                     cx,
                     cy,
@@ -6688,28 +6958,137 @@ impl SettingsApp {
                 );
                 cy += 62;
 
-                let u2 = (card_w - 10) / 2;
+                let has_new_release = self.update_status.github_latest_tag.is_some();
+                let u3 = (card_w - 20) / 3;
                 self.draw_chip_button(
                     cx,
                     cy,
-                    u2,
+                    u3,
                     34,
-                    "Check Updates Now",
+                    if self.update_status.checking {
+                        "Checking..."
+                    } else {
+                        "Check Updates Now"
+                    },
                     false,
                     None,
                     HitAction::CheckUpdatesNow,
                 );
                 self.draw_chip_button(
-                    cx + u2 + 10,
+                    cx + u3 + 10,
                     cy,
-                    u2,
+                    u3,
                     34,
-                    "Reload WM Seamlessly",
-                    true,
+                    if self.update_status.downloading || self.update_status.install_in_progress {
+                        "Updating..."
+                    } else if has_new_release {
+                        "Download & Install"
+                    } else {
+                        "Reload WM Seamlessly"
+                    },
+                    has_new_release || self.update_status.local_update_ready,
                     None,
-                    HitAction::SeamlessReloadWm,
+                    if has_new_release {
+                        HitAction::DownloadAndInstallUpdate
+                    } else {
+                        HitAction::SeamlessReloadWm
+                    },
                 );
-                cy += 46;
+                self.draw_chip_button(
+                    cx + (u3 + 10) * 2,
+                    cy,
+                    u3,
+                    34,
+                    if has_new_release {
+                        "Just Download"
+                    } else {
+                        "GitHub Releases"
+                    },
+                    false,
+                    None,
+                    if has_new_release {
+                        HitAction::DownloadUpdateOnly
+                    } else {
+                        HitAction::OpenGitHubReleasesPage
+                    },
+                );
+                cy += 42;
+
+                let status_line = if let Some(ref err) = self.update_status.install_error {
+                    err.clone()
+                } else if !self.update_status.last_check_note.is_empty() {
+                    self.update_status.last_check_note.clone()
+                } else {
+                    format!("Installed Velox v{cur_ver} • GitHub Pages & Release updater ready")
+                };
+                let notes_lines = if self.update_status.github_release_notes.trim().is_empty() {
+                    vec![
+                        "Push a GitHub tag release (e.g. v0.7.2) to inspect live GitHub release notes here.".to_string(),
+                        "Prebuilt .tar.gz + SHA-256 checksums verify automatically before installing.".to_string(),
+                    ]
+                } else {
+                    wrap_release_note_lines(&self.update_status.github_release_notes, ((card_w - 30) / 7).max(42) as usize, 8)
+                };
+                let box_h = 44 + (notes_lines.len() as i32 * 17) + 38;
+                fill_rounded_rect(&mut self.rgba_buf, w, h, cx, cy, card_w, box_h, 10, [16, 24, 42, 232]);
+                let release_lbl = self
+                    .update_status
+                    .github_latest_tag
+                    .as_deref()
+                    .or(self.update_status.github_latest_known_tag.as_deref())
+                    .unwrap_or("Latest Release Notes");
+                self.painter.draw_text(
+                    &mut self.rgba_buf,
+                    w,
+                    h,
+                    cx + 12,
+                    cy + 10,
+                    card_w - 24,
+                    &format!("What Was Changed ({release_lbl}) — {status_line}"),
+                    12.0,
+                    if self.update_status.install_error.is_some() {
+                        [242, 134, 134, 250]
+                    } else {
+                        [156, 224, 255, 250]
+                    },
+                );
+                let mut ny = cy + 32;
+                for line in notes_lines {
+                    self.painter.draw_text(
+                        &mut self.rgba_buf,
+                        w,
+                        h,
+                        cx + 14,
+                        ny,
+                        card_w - 28,
+                        &line,
+                        11.0,
+                        [194, 210, 236, 240],
+                    );
+                    ny += 17;
+                }
+                let link_w = (card_w - 34) / 2;
+                self.draw_chip_button(
+                    cx + 12,
+                    cy + box_h - 34,
+                    link_w,
+                    26,
+                    "Open GitHub Page (simonjuniorj.github.io/velox-wm)",
+                    false,
+                    None,
+                    HitAction::OpenVeloxWebPage,
+                );
+                self.draw_chip_button(
+                    cx + 22 + link_w,
+                    cy + box_h - 34,
+                    link_w,
+                    26,
+                    "Open GitHub Releases & Full Changelog",
+                    false,
+                    None,
+                    HitAction::OpenGitHubReleasesPage,
+                );
+                cy += box_h + 14;
 
                 self.draw_app_library_editor(cx, &mut cy, card_w);
             }
@@ -9897,6 +10276,7 @@ fn main() {
     let (notif_history, notif_seen_apps) = load_notification_store();
     let telemetry_mtime_nanos = DisplayTelemetry::modified_nanos();
     let workspace_tel_mtime_nanos = WorkspaceTelemetry::modified_nanos();
+    let update_status_mtime_nanos = UpdateStatus::modified_nanos();
     let notif_store_mtime_nanos = notification_store_modified_nanos();
     let config_mtime_nanos = Config::config_modified_nanos();
 
@@ -9988,6 +10368,7 @@ fn main() {
         notif_seen_apps,
         display_telemetry: DisplayTelemetry::load(),
         workspace_telemetry: WorkspaceTelemetry::load(),
+        update_status: UpdateStatus::load().unwrap_or_default(),
         selected_monitor: None,
         display_modal: None,
         sys_ctrl,
@@ -10000,6 +10381,7 @@ fn main() {
         last_saved_at: None,
         telemetry_mtime_nanos,
         workspace_tel_mtime_nanos,
+        update_status_mtime_nanos,
         notif_store_mtime_nanos,
         config_mtime_nanos,
         apps_dir_sig: desktop_dirs_signature(),
@@ -10152,6 +10534,16 @@ fn main() {
                         changed = true;
                     }
                 }
+                let upd_mtime = UpdateStatus::modified_nanos();
+                if upd_mtime != state.update_status_mtime_nanos {
+                    state.update_status_mtime_nanos = upd_mtime;
+                    if let Some(next_upd) = UpdateStatus::load() {
+                        if next_upd != state.update_status {
+                            state.update_status = next_upd;
+                            changed = true;
+                        }
+                    }
+                }
                 let notif_mtime = notification_store_modified_nanos();
                 if notif_mtime != state.notif_store_mtime_nanos {
                     state.notif_store_mtime_nanos = notif_mtime;
@@ -10172,7 +10564,16 @@ fn main() {
                     && state.capturing_shortcut_id.is_none()
                 {
                     state.config_mtime_nanos = cfg_mtime;
-                    state.config = Config::load_or_create();
+                    let next_cfg = Config::load_or_create();
+                    if next_cfg.saved_brightness_pct != state.config.saved_brightness_pct {
+                        if let Some(pct) = next_cfg.saved_brightness_pct {
+                            state.sys_ctrl.send(SysCommand::SyncSavedBrightness {
+                                pct: pct.clamp(5, 100),
+                            });
+                            state.snapshot = state.sys_ctrl.snapshot();
+                        }
+                    }
+                    state.config = next_cfg;
                     changed = true;
                 }
                 let (dsp_redraw, dsp_fast) = if state.active_tab == SettingsTab::Audio {

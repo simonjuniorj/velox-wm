@@ -99,6 +99,7 @@ impl XwmHandler for VeloxState {
             .unwrap_or_default();
         let init_sz = window.geometry().size;
         let is_game = self.is_game_window(&win);
+        let is_dialog = self.is_dialog_or_utility_window(&win);
         let starts_fullscreen = window.is_fullscreen()
             || (is_game
                 && out_size.w > 0
@@ -107,11 +108,20 @@ impl XwmHandler for VeloxState {
         if starts_fullscreen {
             VeloxState::window_meta_mut(&win).fullscreen = true;
             let _ = window.set_fullscreen(true);
-        } else if is_game {
-            // Keep Wine/Proton launchers and windowed games floating at native swapchain size
-            // rather than forcing MasterStack tile resizes before fullscreen handoff.
-            VeloxState::window_meta_mut(&win).floating = true;
-            if init_sz.w > 0 && init_sz.h > 0 && usable.size.w > 0 && usable.size.h > 0 {
+        } else if is_game || is_dialog {
+            {
+                let mut m = VeloxState::window_meta_mut(&win);
+                m.floating = true;
+                if is_dialog {
+                    m.is_dialog_utility = true;
+                    m.multitask_checked = true;
+                }
+            }
+            if is_dialog {
+                self.center_dialog_window(&win);
+            } else if init_sz.w > 0 && init_sz.h > 0 && usable.size.w > 0 && usable.size.h > 0 {
+                // Keep Wine/Proton launchers and windowed games floating at native swapchain size
+                // rather than forcing MasterStack tile resizes before fullscreen handoff.
                 let cx = usable.loc.x + (usable.size.w - init_sz.w).max(0) / 2;
                 let cy = usable.loc.y + (usable.size.h - init_sz.h).max(0) / 2;
                 self.active_space_mut().map_element(win.clone(), (cx, cy), false);

@@ -75,9 +75,9 @@ pub fn load_system_xkb_catalog() -> XkbCatalog {
 
 fn default_variant_for_layout(code: &str) -> XkbVariantInfo {
     let desc = if code == "pl" {
-        "Polski (programisty — domyślny)".to_string()
+        "Polish (Programmer — Default)".to_string()
     } else {
-        "Domyślny (Standard)".to_string()
+        "Default (Standard)".to_string()
     };
     XkbVariantInfo {
         code: String::new(),
@@ -86,8 +86,8 @@ fn default_variant_for_layout(code: &str) -> XkbVariantInfo {
 }
 
 fn decorate_layout_description(code: &str, raw_desc: &str) -> String {
-    if code == "pl" && !raw_desc.to_ascii_lowercase().contains("polski") {
-        format!("{raw_desc} — Polski (programisty)")
+    if code == "pl" && !raw_desc.to_ascii_lowercase().contains("programmer") {
+        format!("{raw_desc} — Polish (Programmer)")
     } else {
         raw_desc.to_string()
     }
@@ -312,27 +312,27 @@ fn default_group_options() -> Vec<XkbOptionInfo> {
     vec![
         XkbOptionInfo {
             code: String::new(),
-            description: "Brak dodatkowej opcji XKB (tylko skrót WM Win+Space)".to_string(),
+            description: "No extra XKB option (WM Win+Space shortcut only)".to_string(),
         },
         XkbOptionInfo {
             code: "grp:alt_shift_toggle".to_string(),
-            description: "Alt + Shift przełącza układ klawiatury".to_string(),
+            description: "Alt + Shift switches keyboard layout".to_string(),
         },
         XkbOptionInfo {
             code: "grp:win_space_toggle".to_string(),
-            description: "Win + Space przełącza układ klawiatury".to_string(),
+            description: "Win + Space switches keyboard layout".to_string(),
         },
         XkbOptionInfo {
             code: "grp:ctrl_shift_toggle".to_string(),
-            description: "Ctrl + Shift przełącza układ klawiatury".to_string(),
+            description: "Ctrl + Shift switches keyboard layout".to_string(),
         },
         XkbOptionInfo {
             code: "grp:caps_toggle".to_string(),
-            description: "Caps Lock przełącza układ klawiatury".to_string(),
+            description: "Caps Lock switches keyboard layout".to_string(),
         },
         XkbOptionInfo {
             code: "lv3:ralt_switch".to_string(),
-            description: "Prawy Alt (AltGr) jako klawisz 3. poziomu (polskie znaki)".to_string(),
+            description: "Right Alt (AltGr) as 3rd-level modifier (Polish accents)".to_string(),
         },
     ]
 }
@@ -341,16 +341,16 @@ fn builtin_fallback_catalog() -> XkbCatalog {
     let entries: &[(&str, &str, &[(&str, &str)])] = &[
         (
             "pl",
-            "Polish — Polski (programisty)",
+            "Polish (Programmer)",
             &[
-                ("legacy", "Polish (legacy / maszynowy)"),
+                ("legacy", "Polish (legacy / typewriter)"),
                 ("qwertz", "Polish (QWERTZ)"),
                 ("dvorak", "Polish (Dvorak)"),
                 ("dvorak_quotes", "Polish (Dvorak, with Polish quotes)"),
                 ("colemak", "Polish (Colemak)"),
                 ("colemak_dh", "Polish (Colemak-DH)"),
-                ("csb", "Kashubian (Kaszubski)"),
-                ("szl", "Silesian (Śląski)"),
+                ("csb", "Kashubian"),
+                ("szl", "Silesian"),
             ],
         ),
         (
@@ -583,7 +583,7 @@ mod tests {
         assert!(pl.description.contains("Pol"));
         assert!(!pl.variants.is_empty());
         assert_eq!(pl.variants[0].code, "");
-        assert!(pl.variants[0].description.contains("Polski"));
+        assert!(pl.variants[0].description.contains("Polish"));
     }
 
     #[test]

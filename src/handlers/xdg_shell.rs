@@ -31,7 +31,12 @@ impl XdgShellHandler for VeloxState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface.clone());
-        VeloxState::window_meta_mut(&window).taskbar_order = self.alloc_window_seq();
+        {
+            let mut meta = VeloxState::window_meta_mut(&window);
+            meta.taskbar_order = self.alloc_window_seq();
+            meta.floating = true;
+            meta.pending_initial_placement = true;
+        }
 
         let count = self.active_space().elements().count() as i32;
         let offset = 32 + (count % 8) * 28;
@@ -39,18 +44,10 @@ impl XdgShellHandler for VeloxState {
         self.active_space_mut()
             .map_element(window.clone(), (usable.loc.x + offset, usable.loc.y + offset), true);
 
-        if !self.try_apply_window_restore(&window, false) {
-            let target_out = self.output_for_window(&window);
-            self.promote_full_sized_windows_for_multitasking(target_out);
-            self.smart_place_new_window(&window);
-            self.relayout_active_workspace();
-            if !self.has_pending_focused_restore_missing()
-                && !self.should_block_background_focus_steal(&window)
-            {
-                self.focus_window(Some(window));
-            }
+        if self.try_apply_window_restore(&window, false) {
+            VeloxState::window_meta_mut(&window).pending_initial_placement = false;
+            surface.send_configure();
         }
-        surface.send_configure();
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {

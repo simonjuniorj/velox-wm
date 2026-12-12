@@ -63,18 +63,36 @@ if pgrep -x velox-wm >/dev/null 2>&1; then
         RUNTIME_DIR="$XDG_RUNTIME_DIR"
     elif [ -d "/run/user/$TARGET_UID" ]; then
         RUNTIME_DIR="/run/user/$TARGET_UID"
-    fi
-    if [ -n "$RUNTIME_DIR" ]; then
-        CMD_FILE="$RUNTIME_DIR/velox-wm-cmd"
     else
-        CMD_FILE="/tmp/velox-wm-cmd-$TARGET_UID"
+        if [ -n "$BUILD_USER" ]; then
+            RUNTIME_DIR="$TARGET_HOME/.local/state/velox-wm/run"
+            sudo -u "$BUILD_USER" install -d -m 700 "$RUNTIME_DIR"
+        else
+            RUNTIME_DIR="${XDG_STATE_HOME:-$TARGET_HOME/.local/state}/velox-wm/run"
+            install -d -m 700 "$RUNTIME_DIR"
+        fi
     fi
+    if [ -L "$RUNTIME_DIR" ] || [ ! -d "$RUNTIME_DIR" ]; then
+        echo "error: refusing unsafe runtime directory $RUNTIME_DIR" >&2
+        exit 1
+    fi
+    CMD_FILE="$RUNTIME_DIR/velox-wm-cmd"
 
     write_cmd() {
+        if [ -L "$CMD_FILE" ]; then
+            echo "error: refusing symlink command target $CMD_FILE" >&2
+            exit 1
+        fi
         if [ -n "$BUILD_USER" ]; then
-            sudo -u "$BUILD_USER" tee "$CMD_FILE" >/dev/null <<<"$1"
+            sudo -u "$BUILD_USER" bash -c 'umask 077; tmp=$(mktemp "$1.XXXXXX") || exit 1; printf "%s\n" "$2" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$1"' _ "$CMD_FILE" "$1"
         else
-            printf '%s\n' "$1" > "$CMD_FILE"
+            (
+                umask 077
+                tmp="$(mktemp "$CMD_FILE.XXXXXX")"
+                printf '%s\n' "$1" > "$tmp"
+                chmod 600 "$tmp"
+                mv -f "$tmp" "$CMD_FILE"
+            )
         fi
     }
 

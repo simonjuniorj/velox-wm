@@ -1,4 +1,4 @@
-use std::os::unix::io::OwnedFd;
+use std::{os::unix::io::OwnedFd, time::Instant};
 
 use smithay::{
     backend::input::{
@@ -36,11 +36,13 @@ use smithay::{
 };
 
 use crate::{
-    apps::executable_exists,
     grabs::SnapZone,
     handlers::xdg_shell::{start_move_grab, start_resize_grab},
     shell_ui::{ActivePopup, ContextTarget, UiAction},
-    state::{Direction, FocusTarget, PointerLockMode, VeloxSelectionData, VeloxState, NUM_WORKSPACES},
+    state::{
+        Direction, FocusTarget, MouseMotionFilterState, PointerLockMode, VeloxSelectionData,
+        VeloxState, NUM_WORKSPACES,
+    },
     system_ctrl::SysCommand,
 };
 
@@ -646,34 +648,50 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
             }
         }
         InputEvent::PointerMotion { event } => {
-            if state.screen_locked {
-                let delta = event.delta();
-                let pos = clamp_to_outputs(
-                    state,
-                    state.pointer_location + Point::<f64, Logical>::from((delta.x, delta.y)),
-                );
-                let dx = pos.x - state.pointer_location.x;
-                let dy = pos.y - state.pointer_location.y;
-                state.pointer_location = pos;
-                state.cursor_dirty = true;
-                if dx * dx + dy * dy >= 4.0 {
-                    state.wake_from_user_input();
-                }
+            if state
+                .ignore_pointer_until
+                .is_some_and(|dl| Instant::now() < dl)
+            {
+                state.mouse_filter.reset_motion();
                 return;
             }
-            let delta = event.delta();
+            let raw_delta = event.delta();
             let delta_unaccel = event.delta_unaccel();
             let utime = event.time();
+            let (cand_dx, cand_dy) = select_mouse_motion_delta(
+                state.config.mouse_raw_input,
+                state.config.mouse_sensitivity,
+                (raw_delta.x, raw_delta.y),
+                (delta_unaccel.x, delta_unaccel.y),
+            );
+            let Some((fdx, fdy)) = filter_relative_mouse_delta(
+                &mut state.mouse_filter,
+                cand_dx,
+                cand_dy,
+                utime,
+                state.config.mouse_anti_jump,
+                state.config.mouse_jump_threshold_px,
+            ) else {
+                return;
+            };
+            if state.screen_locked {
+                let raw = state.pointer_location + Point::<f64, Logical>::from((fdx, fdy));
+                update_locked_cursor(state, raw);
+                return;
+            }
+            if fdx != 0.0 || fdy != 0.0 {
+                state.wake_from_user_input();
+            }
             let under = resolve_pointer_target_for_motion(state, state.pointer_location);
             state.pointer_relative_motion(
                 under,
                 &RelativeMotionEvent {
-                    delta: (delta.x, delta.y).into(),
+                    delta: (fdx, fdy).into(),
                     delta_unaccel,
                     utime,
                 },
             );
-            let mut pos = state.pointer_location + Point::<f64, Logical>::from((delta.x, delta.y));
+            let mut pos = state.pointer_location + Point::<f64, Logical>::from((fdx, fdy));
             pos = match state.pointer_lock_mode() {
                 PointerLockMode::Locked => state.pointer_location,
                 PointerLockMode::Confined(rect) => clamp_to_rect(pos, rect),
@@ -682,7 +700,17 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
             handle_pointer_motion(state, pos, EventTime::from_micros(utime).millis());
         }
         InputEvent::PointerMotionAbsolute { event } => {
-            let lock_mode = state.pointer_lock_mode();
+            if state
+                .ignore_pointer_until
+                .is_some_and(|dl| Instant::now() < dl)
+            {
+                return;
+            }
+            let lock_mode = if state.screen_locked {
+                PointerLockMode::Free
+            } else {
+                state.pointer_lock_mode()
+            };
             let output_geo = resolve_absolute_output_geo(state, &lock_mode);
 
             let mut pos = if let Some(geo) = output_geo {
@@ -691,6 +719,10 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                 let raw = event.position();
                 (raw.x, raw.y).into()
             };
+            if state.screen_locked {
+                update_locked_cursor(state, pos);
+                return;
+            }
             pos = match lock_mode {
                 PointerLockMode::Locked => state.pointer_location,
                 PointerLockMode::Confined(rect) => clamp_to_rect(pos, rect),
@@ -810,9 +842,10 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
                             start_resize_grab(state, window, serial, button);
                             return;
                         }
-                        if VeloxState::window_meta(&window).minimal_view
-                            && state.config.minimal_view_enabled
-                        {
+                        if VeloxState::meta_is_minimal_active(
+                            &VeloxState::window_meta(&window),
+                            state.config.minimal_view_enabled,
+                        ) {
                             if button == BTN_RIGHT {
                                 if let Some(idx) = win_idx {
                                     let p = pos.to_i32_round();
@@ -946,15 +979,141 @@ pub fn process_input_event<B: InputBackend>(state: &mut VeloxState, event: Input
     }
 }
 
-fn handle_pointer_motion(state: &mut VeloxState, pos: Point<f64, Logical>, time: u32) {
-    let delta_sq = {
-        let dx = pos.x - state.pointer_location.x;
-        let dy = pos.y - state.pointer_location.y;
-        dx * dx + dy * dy
+fn select_mouse_motion_delta(
+    raw_input: bool,
+    sensitivity: f32,
+    accel_delta: (f64, f64),
+    unaccel_delta: (f64, f64),
+) -> (f64, f64) {
+    if raw_input {
+        let scale = (1.0 + f64::from(sensitivity.clamp(-1.0, 1.0)) * 0.65).clamp(0.25, 2.0);
+        (unaccel_delta.0 * scale, unaccel_delta.1 * scale)
+    } else {
+        accel_delta
+    }
+}
+
+/// Filters relative mouse deltas for non-finite values, measures hardware polling rate (`Hz`),
+/// and blocks isolated optical/RF sensor teleport spikes without holding back fast arm flicks.
+pub fn filter_relative_mouse_delta(
+    filter: &mut MouseMotionFilterState,
+    dx: f64,
+    dy: f64,
+    utime_us: u64,
+    anti_jump: bool,
+    jump_threshold_px: u16,
+) -> Option<(f64, f64)> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+
+    let dt_us = filter
+        .last_utime_us
+        .and_then(|prev| utime_us.checked_sub(prev))
+        .unwrap_or(0);
+    filter.last_utime_us = Some(utime_us);
+    if (100..=100_000).contains(&dt_us) {
+        if filter.dt_ema_us <= 1.0 {
+            filter.dt_ema_us = dt_us as f64;
+        } else {
+            filter.dt_ema_us = filter.dt_ema_us * 0.85 + (dt_us as f64) * 0.15;
+        }
+        if filter.dt_ema_us >= 100.0 {
+            filter.polling_hz = (1_000_000.0 / filter.dt_ema_us)
+                .round()
+                .clamp(10.0, 8000.0) as u32;
+        }
+    } else if dt_us > 150_000 {
+        filter.dt_ema_us = 0.0;
+        filter.sustained_mag = 0.0;
+        filter.last_vec = (0.0, 0.0);
+    }
+
+    let mag = dx.hypot(dy);
+    if mag == 0.0 {
+        return Some((0.0, 0.0));
+    }
+
+    if anti_jump {
+        let thresh = f64::from(jump_threshold_px).clamp(60.0, 400.0);
+        let rate_scale = if (6_000..=25_000).contains(&dt_us) {
+            (dt_us as f64 / 4_000.0).clamp(1.0, 2.0)
+        } else {
+            1.0
+        };
+        let single_pkt_limit = thresh * rate_scale;
+        let cold_spike = mag > single_pkt_limit && filter.sustained_mag < single_pkt_limit * 0.42;
+
+        let (lx, ly) = filter.last_vec;
+        let last_mag = lx.hypot(ly);
+        let reverse_spinout = if last_mag > 4.0 && mag > thresh * 0.70 {
+            let cos = (dx * lx + dy * ly) / (mag * last_mag);
+            cos < -0.55
+        } else {
+            false
+        };
+        let impossible_warp = mag > thresh * 3.5;
+
+        if cold_spike || reverse_spinout || impossible_warp {
+            filter.jumps_blocked = filter.jumps_blocked.saturating_add(1);
+            filter.sustained_mag *= 0.5;
+            return None;
+        }
+    }
+
+    filter.sustained_mag = if filter.sustained_mag == 0.0 {
+        mag * 0.5
+    } else {
+        filter.sustained_mag * 0.65 + mag * 0.35
     };
+    filter.last_vec = (dx, dy);
+    Some((dx, dy))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MotionDisposition {
+    wake: bool,
+    allow_clients_and_ui: bool,
+}
+
+fn evaluate_pointer_motion(
+    screen_locked: bool,
+    prev: Point<f64, Logical>,
+    next: Point<f64, Logical>,
+) -> MotionDisposition {
+    let dx = next.x - prev.x;
+    let dy = next.y - prev.y;
+    let moved_sq = dx * dx + dy * dy;
+    let wake = if screen_locked {
+        moved_sq >= 4.0
+    } else {
+        moved_sq > 0.0
+    };
+    MotionDisposition {
+        wake,
+        allow_clients_and_ui: !screen_locked,
+    }
+}
+
+fn update_locked_cursor(state: &mut VeloxState, raw_pos: Point<f64, Logical>) {
+    let pos = clamp_to_outputs(state, raw_pos);
+    let disp = evaluate_pointer_motion(true, state.pointer_location, pos);
     state.pointer_location = pos;
     state.cursor_dirty = true;
-    if delta_sq >= 4.0 {
+    if disp.wake {
+        state.wake_from_user_input();
+    }
+}
+
+fn handle_pointer_motion(state: &mut VeloxState, pos: Point<f64, Logical>, time: u32) {
+    let disp = evaluate_pointer_motion(state.screen_locked, state.pointer_location, pos);
+    if !disp.allow_clients_and_ui {
+        update_locked_cursor(state, pos);
+        return;
+    }
+    state.pointer_location = pos;
+    state.cursor_dirty = true;
+    if disp.wake {
         state.wake_from_user_input();
     }
 
@@ -1141,17 +1300,7 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
         }
         KeyAction::LaunchFiles => {
             state.ui.close_popup();
-            let preferred = state.config.files_cmd.clone();
-            if executable_exists(&preferred) {
-                spawn_detached(&preferred);
-            } else {
-                for candidate in ["thunar", "dolphin", "cosmic-files", "nautilus", "pcmanfm"] {
-                    if executable_exists(candidate) {
-                        spawn_detached(candidate);
-                        break;
-                    }
-                }
-            }
+            state.launch_default_files_app();
         }
         KeyAction::LaunchSettings => {
             if !state.is_taskbar_locked() && !state.is_focused_fullscreen_game_active() {
@@ -1383,12 +1532,12 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
                 && state.ui.wifi_password_target.is_some()
             {
                 state.ui.wifi_password_target = None;
-                state.ui.wifi_password_draft.clear();
+                crate::updates::zeroize_string(&mut state.ui.wifi_password_draft);
             } else if state.ui.active_popup == ActivePopup::Bluetooth
                 && state.sys_snap.bt_pairing_prompt.is_some()
             {
                 if let Some(prompt) = state.sys_snap.bt_pairing_prompt.clone() {
-                    state.ui.bt_pin_draft.clear();
+                    crate::updates::zeroize_string(&mut state.ui.bt_pin_draft);
                     state.execute_ui_action(UiAction::RespondBluetoothPairing {
                         prompt_id: prompt.id,
                         accepted: false,
@@ -1410,11 +1559,11 @@ fn execute_action(state: &mut VeloxState, action: KeyAction) {
             } else if state.ui.active_popup == ActivePopup::NetworkBt
                 && state.ui.wifi_password_target.is_some()
             {
-                state.ui.wifi_password_draft.pop();
+                crate::updates::pop_secret_char(&mut state.ui.wifi_password_draft);
             } else if state.ui.active_popup == ActivePopup::Bluetooth
                 && state.sys_snap.bt_pairing_prompt.is_some()
             {
-                state.ui.bt_pin_draft.pop();
+                crate::updates::pop_secret_char(&mut state.ui.bt_pin_draft);
             } else {
                 state.ui.search_query.pop();
                 state.ui.app_scroll = 0;
@@ -1662,7 +1811,11 @@ mod tests {
     use smithay::utils::{Logical, Point, Rectangle};
     use std::collections::HashSet;
 
-    use super::{clamp_to_rect, take_forwarded_release, update_forwarded_down_key};
+    use super::{
+        MotionDisposition, MouseMotionFilterState, clamp_to_rect, evaluate_pointer_motion,
+        filter_relative_mouse_delta, select_mouse_motion_delta, take_forwarded_release,
+        update_forwarded_down_key,
+    };
 
     #[test]
     fn clamp_to_rect_prevents_game_pointer_escape_on_primary_and_secondary_monitors() {
@@ -1693,5 +1846,93 @@ mod tests {
         assert!(take_forwarded_release(&mut down, alt_l, KeyState::Released));
         assert!(!down.contains(&alt_l));
         assert!(!take_forwarded_release(&mut down, alt_l, KeyState::Released));
+    }
+
+    #[test]
+    fn locked_pointer_motion_never_forwards_to_clients_or_ui() {
+        let locked_big = evaluate_pointer_motion(
+            true,
+            Point::from((100.0, 100.0)),
+            Point::from((110.0, 100.0)),
+        );
+        assert_eq!(
+            locked_big,
+            MotionDisposition {
+                wake: true,
+                allow_clients_and_ui: false,
+            }
+        );
+
+        let locked_jitter = evaluate_pointer_motion(
+            true,
+            Point::from((100.0, 100.0)),
+            Point::from((101.0, 100.5)),
+        );
+        assert_eq!(
+            locked_jitter,
+            MotionDisposition {
+                wake: false,
+                allow_clients_and_ui: false,
+            }
+        );
+
+        let unlocked = evaluate_pointer_motion(
+            false,
+            Point::from((100.0, 100.0)),
+            Point::from((120.0, 120.0)),
+        );
+        assert_eq!(
+            unlocked,
+            MotionDisposition {
+                wake: true,
+                allow_clients_and_ui: true,
+            }
+        );
+
+        // Micro-precision unlocked mouse motion must also wake idle battery-saver immediately.
+        let unlocked_micro = evaluate_pointer_motion(
+            false,
+            Point::from((100.0, 100.0)),
+            Point::from((100.4, 100.0)),
+        );
+        assert_eq!(
+            unlocked_micro,
+            MotionDisposition {
+                wake: true,
+                allow_clients_and_ui: true,
+            }
+        );
+    }
+
+    #[test]
+    fn mouse_anti_jump_blocks_sensor_spikes_preserves_fast_flicks_and_measures_hz() {
+        let mut f = MouseMotionFilterState::default();
+        // Genuine 1000Hz ramp-up flick passes untouched and measures ~1000Hz.
+        let mut t = 1_000_000u64;
+        for step in [8.0, 22.0, 48.0, 75.0, 95.0, 115.0] {
+            t += 1000;
+            let got = filter_relative_mouse_delta(&mut f, step, 4.0, t, true, 140);
+            assert_eq!(got, Some((step, 4.0)));
+        }
+        assert!((900..=1100).contains(&f.polling_hz));
+        assert_eq!(f.jumps_blocked, 0);
+
+        // Sudden 180-deg reverse sensor spinout spike during motion gets suppressed cleanly.
+        t += 1000;
+        let spinout = filter_relative_mouse_delta(&mut f, -130.0, -5.0, t, true, 140);
+        assert_eq!(spinout, None);
+        assert_eq!(f.jumps_blocked, 1);
+
+        // After idle gap, a cold teleport spike from rest gets suppressed cleanly.
+        t += 300_000;
+        let teleport = filter_relative_mouse_delta(&mut f, 260.0, -40.0, t, true, 140);
+        assert_eq!(teleport, None);
+        assert_eq!(f.jumps_blocked, 2);
+
+        // Direct raw input helper keeps 1:1 unaccel counts when sensitivity == 0.0.
+        assert_eq!(
+            select_mouse_motion_delta(true, 0.0, (12.4, -3.2), (8.0, -2.0)),
+            (8.0, -2.0)
+        );
     }
 }

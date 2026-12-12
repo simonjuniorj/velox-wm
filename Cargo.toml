@@ -3,7 +3,7 @@ members = [".", "velox-dsp"]
 
 [package]
 name = "velox-wm"
-version = "0.6.0"
+version = "0.7.2"
 edition = "2024"
 description = "A smooth, adaptive Wayland compositor and integrated desktop shell written in Rust"
 license = "GPL-3.0-or-later"

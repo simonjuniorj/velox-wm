@@ -229,9 +229,9 @@ impl TaskbarAppAlignment {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Left => "Do lewej (Left)",
-            Self::Center => "Wyśrodkowane (Center)",
-            Self::Right => "Do prawej (Right)",
+            Self::Left => "Left Aligned",
+            Self::Center => "Centered",
+            Self::Right => "Right Aligned",
         }
     }
 
@@ -266,8 +266,8 @@ impl TaskbarExpansionMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::DynamicInline => "Dynamiczne rozwijanie na pasku + panel",
-            Self::AnchoredPopover => "Kompaktowy panel pod kafelkiem",
+            Self::DynamicInline => "Dynamic Inline Bar + Popover",
+            Self::AnchoredPopover => "Compact Anchored Popover",
         }
     }
 }
@@ -393,50 +393,43 @@ impl Default for LayoutMode {
     }
 }
 
+fn telemetry_load<T: serde::de::DeserializeOwned + Default>(path: Option<PathBuf>) -> T {
+    let Some(path) = path else {
+        return T::default();
+    };
+    let Some(raw) = crate::updates::read_private_file_to_string(&path, false) else {
+        return T::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn telemetry_save<T: Serialize>(value: &T, path: Option<PathBuf>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let Ok(json) = serde_json::to_string(value) else {
+        return false;
+    };
+    crate::updates::write_private_file_atomic(&path, json.as_bytes()).is_ok()
+}
+
 impl WorkspaceTelemetry {
     pub fn path() -> Option<PathBuf> {
-        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(rt).join("velox-workspace.json"));
-        }
-        let uid = unsafe { libc::getuid() };
-        Some(PathBuf::from(format!("/tmp/velox-workspace-{uid}.json")))
+        Some(crate::updates::private_runtime_dir().join("velox-workspace.json"))
     }
 
     pub fn modified_nanos() -> u128 {
         Self::path()
-            .and_then(|p| fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
+            .map(|p| crate::updates::private_file_modified_nanos(&p))
             .unwrap_or(0)
     }
 
     pub fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        telemetry_load(Self::path())
     }
 
     pub fn save(&self) -> bool {
-        let Some(path) = Self::path() else {
-            return false;
-        };
-        let Some(dir) = path.parent() else {
-            return false;
-        };
-        let _ = fs::create_dir_all(dir);
-        let tmp = path.with_extension("json.tmp");
-        let Ok(json) = serde_json::to_string(self) else {
-            return false;
-        };
-        if fs::write(&tmp, json).is_err() {
-            return false;
-        }
-        fs::rename(&tmp, &path).is_ok()
+        telemetry_save(self, Self::path())
     }
 }
 
@@ -616,52 +609,34 @@ pub struct DisplayTelemetry {
     pub dynamic_power_saved_pct: u8,
     pub effective_backlight_pct: u8,
     pub idle_dim_stage_label: String,
+    pub low_latency_active: bool,
+    pub mouse_devices: Vec<String>,
+    pub mouse_polling_hz: u32,
+    pub mouse_jumps_blocked: u64,
+    pub mouse_accel_disabled: bool,
+    pub mouse_raw_input_active: bool,
+    pub mouse_battery_pct: Option<u8>,
+    pub mouse_battery_charging: bool,
+    pub mouse_battery_model: String,
 }
 
 impl DisplayTelemetry {
     pub fn path() -> Option<PathBuf> {
-        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(rt).join("velox-display.json"));
-        }
-        let uid = unsafe { libc::getuid() };
-        Some(PathBuf::from(format!("/tmp/velox-display-{uid}.json")))
+        Some(crate::updates::private_runtime_dir().join("velox-display.json"))
     }
 
     pub fn save(&self) -> bool {
-        let Some(path) = Self::path() else {
-            return false;
-        };
-        let Some(dir) = path.parent() else {
-            return false;
-        };
-        let _ = fs::create_dir_all(dir);
-        let tmp = path.with_extension("json.tmp");
-        let Ok(json) = serde_json::to_string(self) else {
-            return false;
-        };
-        if fs::write(&tmp, json).is_err() {
-            return false;
-        }
-        fs::rename(&tmp, &path).is_ok()
+        telemetry_save(self, Self::path())
     }
 
     pub fn modified_nanos() -> u128 {
         Self::path()
-            .and_then(|p| fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
+            .map(|p| crate::updates::private_file_modified_nanos(&p))
             .unwrap_or(0)
     }
 
     pub fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        telemetry_load(Self::path())
     }
 }
 
@@ -689,6 +664,7 @@ pub fn compute_effective_refresh_plan(
     dragging: bool,
     detected_video_fps: u32,
     visible_content_active: bool,
+    low_latency_mode: bool,
 ) -> RefreshPlan {
     let max_hz = monitor_max_hz.max(60);
     let user_cap = if base_cap_hz > 0 {
@@ -702,7 +678,21 @@ pub fn compute_effective_refresh_plan(
         user_cap
     };
 
-    if animating || dragging || input_idle_secs < 1.2 {
+    if low_latency_mode {
+        let use_vrr = vrr_capable && vrr_mode == VrrMode::AlwaysOn;
+        return RefreshPlan {
+            effective_pace_hz: user_cap,
+            target_kms_hz: if use_vrr { max_hz } else { user_cap },
+            use_vrr,
+            label: if use_vrr {
+                format!("Low Latency {user_cap}Hz (VRR)")
+            } else {
+                format!("Low Latency {user_cap}Hz")
+            },
+        };
+    }
+
+    if animating || dragging || input_idle_secs < 2.2 {
         let use_vrr = vrr_capable && vrr_mode == VrrMode::AlwaysOn;
         return RefreshPlan {
             effective_pace_hz: user_cap,
@@ -858,6 +848,7 @@ pub const DEFAULT_QUICK_PANEL_TILES: &[&str] = &[
     "edge_snap",
     "dim_inactive",
     "video_saver",
+    "low_latency",
 ];
 
 fn default_taskbar_quick_tiles() -> Vec<String> {
@@ -876,6 +867,10 @@ fn default_quick_panel_tiles() -> Vec<String> {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_mouse_jump_threshold_px() -> u16 {
+    140
 }
 
 fn default_initial_visible_workspaces() -> usize {
@@ -1041,6 +1036,7 @@ pub fn quick_tile_label(id: &str) -> &'static str {
         "edge_snap" => "Edge Snap",
         "dim_inactive" => "Dim Inactive",
         "video_saver" => "Video Saver",
+        "low_latency" => "Low Latency",
         _ => "Tile",
     }
 }
@@ -1485,6 +1481,18 @@ pub struct Config {
     pub freeze_hidden_windows: bool,
     pub game_pointer_lock: bool,
     pub lock_fullscreen_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub mouse_accel_enabled: bool,
+    #[serde(default)]
+    pub mouse_sensitivity: f32,
+    #[serde(default)]
+    pub mouse_raw_input: bool,
+    #[serde(default = "default_true")]
+    pub mouse_anti_jump: bool,
+    #[serde(default = "default_mouse_jump_threshold_px")]
+    pub mouse_jump_threshold_px: u16,
+    #[serde(default)]
+    pub low_latency_mode: bool,
     pub dim_unfocused_windows: bool,
     pub unfocused_dim_opacity: f32,
     pub unfocused_window_opacity: f32,
@@ -1536,6 +1544,8 @@ pub struct Config {
     pub saved_mic_volume_pct: Option<u8>,
     pub saved_mic_muted: Option<bool>,
     pub saved_brightness_pct: Option<u8>,
+    #[serde(default)]
+    pub saved_bluetooth_enabled: Option<bool>,
     pub saved_power_profile: Option<String>,
     pub focus_follows_mouse: bool,
     pub animations_enabled: bool,
@@ -1733,6 +1743,12 @@ impl Default for Config {
             freeze_hidden_windows: true,
             game_pointer_lock: true,
             lock_fullscreen_taskbar: true,
+            mouse_accel_enabled: true,
+            mouse_sensitivity: 0.0,
+            mouse_raw_input: false,
+            mouse_anti_jump: true,
+            mouse_jump_threshold_px: default_mouse_jump_threshold_px(),
+            low_latency_mode: false,
             dim_unfocused_windows: true,
             unfocused_dim_opacity: 0.22,
             unfocused_window_opacity: 1.0,
@@ -1777,6 +1793,7 @@ impl Default for Config {
             saved_mic_volume_pct: None,
             saved_mic_muted: None,
             saved_brightness_pct: None,
+            saved_bluetooth_enabled: None,
             saved_power_profile: None,
             focus_follows_mouse: false,
             animations_enabled: true,
@@ -1899,17 +1916,134 @@ impl Config {
             }
         }
     }
+}
 
+pub const SUPPORTED_FILES_APPS: &[&str] = &[
+    "dolphin",
+    "cosmic-files",
+    "nautilus",
+    "thunar",
+    "nemo",
+    "pcmanfm",
+];
+
+pub fn xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+}
+
+pub fn installed_xdg_portals() -> Vec<String> {
+    let mut found = Vec::new();
+    for dir in [
+        "/usr/share/xdg-desktop-portal/portals",
+        "/usr/local/share/xdg-desktop-portal/portals",
+    ] {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("portal") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let name = stem.to_ascii_lowercase();
+                    if !found.contains(&name) {
+                        found.push(name);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Maps the configured default file manager to preferred `xdg-desktop-portal` backends,
+/// falling back to Dolphin's `kde` portal whenever the file manager lacks its own portal picker.
+pub fn preferred_portal_candidates_for_files_app(files_cmd: &str) -> Vec<&'static str> {
+    let base = Path::new(files_cmd.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "dolphin" | "krusader" => vec!["kde", "gtk"],
+        "cosmic-files" => vec!["cosmic", "kde", "gtk"],
+        "nautilus" | "org.gnome.nautilus" => vec!["gnome", "kde", "gtk"],
+        _ => vec!["kde", "gtk"],
+    }
+}
+
+pub fn resolve_file_picker_portal_chain(files_cmd: &str, installed_portals: &[String]) -> Vec<String> {
+    let candidates = preferred_portal_candidates_for_files_app(files_cmd);
+    if installed_portals.is_empty() {
+        return candidates.into_iter().map(str::to_string).collect();
+    }
+    let mut resolved: Vec<String> = candidates
+        .iter()
+        .copied()
+        .filter(|c| installed_portals.iter().any(|p| p.eq_ignore_ascii_case(c)))
+        .map(str::to_string)
+        .collect();
+    if resolved.is_empty() {
+        if installed_portals.iter().any(|p| p.eq_ignore_ascii_case("kde")) {
+            resolved.push("kde".to_string());
+        }
+        if installed_portals.iter().any(|p| p.eq_ignore_ascii_case("gtk")) {
+            resolved.push("gtk".to_string());
+        }
+    }
+    resolved
+}
+
+pub fn render_velox_portals_conf(files_cmd: &str, installed_portals: &[String]) -> String {
+    let chain = resolve_file_picker_portal_chain(files_cmd, installed_portals);
+    let joined = if chain.is_empty() {
+        "kde;gtk;".to_string()
+    } else {
+        format!("{};", chain.join(";"))
+    };
+    format!(
+        "# Managed by velox-wm from files_cmd preference (falls back to Dolphin/KDE file picker when no bespoke portal exists)\n\
+         [preferred]\n\
+         default={joined}\n\
+         org.freedesktop.impl.portal.FileChooser={joined}\n"
+    )
+}
+
+pub fn portal_config_path() -> Option<PathBuf> {
+    xdg_config_home().map(|cfg| cfg.join("xdg-desktop-portal/velox-portals.conf"))
+}
+
+pub fn sync_file_picker_portal_at(
+    path: &Path,
+    files_cmd: &str,
+    installed_portals: &[String],
+) -> bool {
+    let rendered = render_velox_portals_conf(files_cmd, installed_portals);
+    if crate::updates::read_private_file_to_string(path, false).as_deref() == Some(rendered.as_str())
+    {
+        return false;
+    }
+    crate::updates::write_private_file_atomic(path, rendered.as_bytes()).is_ok()
+}
+
+pub fn sync_file_picker_portal(files_cmd: &str) -> bool {
+    let Some(path) = portal_config_path() else {
+        return false;
+    };
+    let installed = installed_xdg_portals();
+    sync_file_picker_portal_at(&path, files_cmd, &installed)
+}
+
+impl Config {
     pub fn config_dir() -> Option<PathBuf> {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|s| !s.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })
-            .map(|p| p.join("velox-wm"))
+        xdg_config_home().map(|p| p.join("velox-wm"))
     }
 
     pub fn config_path() -> Option<PathBuf> {
@@ -2856,6 +2990,7 @@ mod tests {
             false,
             30,
             true,
+            false,
         );
         assert_eq!(active.effective_pace_hz, 144);
         assert!(!active.use_vrr);
@@ -2875,6 +3010,7 @@ mod tests {
             false,
             30,
             true,
+            false,
         );
         assert_eq!(video_vrr.effective_pace_hz, 30);
         assert_eq!(video_vrr.target_kms_hz, 144);
@@ -2896,6 +3032,7 @@ mod tests {
             false,
             30,
             true,
+            false,
         );
         assert_eq!(video_non_vrr_overlay.effective_pace_hz, 30);
         assert_eq!(video_non_vrr_overlay.target_kms_hz, 144);
@@ -2917,6 +3054,7 @@ mod tests {
             false,
             0,
             true,
+            false,
         );
         assert_eq!(unquantized_video.effective_pace_hz, 144);
 
@@ -2935,6 +3073,7 @@ mod tests {
             false,
             30,
             true,
+            false,
         );
         assert_eq!(video_non_vrr_kms.effective_pace_hz, 30);
         assert_eq!(video_non_vrr_kms.target_kms_hz, 60);
@@ -2955,6 +3094,7 @@ mod tests {
             false,
             false,
             0,
+            false,
             false,
         );
         assert_eq!(idle_vrr.effective_pace_hz, 10);
@@ -2977,9 +3117,32 @@ mod tests {
             false,
             0,
             true,
+            false,
         );
         assert_eq!(overlay_cap.effective_pace_hz, 60);
         assert_eq!(overlay_cap.target_kms_hz, 144);
+
+        // Low Latency Mode overrides battery saver and keeps full native refresh unthrottled.
+        let low_lat = compute_effective_refresh_plan(
+            0,
+            144,
+            &modes,
+            VrrMode::Auto,
+            true,
+            true,
+            10,
+            true,
+            false,
+            12.0,
+            false,
+            false,
+            30,
+            false,
+            true,
+        );
+        assert_eq!(low_lat.effective_pace_hz, 144);
+        assert_eq!(low_lat.target_kms_hz, 144);
+        assert!(!low_lat.use_vrr);
     }
 
     #[test]
@@ -3006,5 +3169,129 @@ mod tests {
         cfg.set_custom_shortcut("lock_screen", None);
         assert!(!cfg.is_shortcut_customized("lock_screen"));
         assert_eq!(cfg.effective_shortcut("lock_screen").as_deref(), Some("Win+L"));
+    }
+
+    #[test]
+    fn telemetry_roundtrip_enforces_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_telemetry_sec_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let ws_path = dir.join("velox-workspace.json");
+        let sample = WorkspaceTelemetry {
+            active_workspace: 3,
+            monitor_count: 2,
+            ..WorkspaceTelemetry::default()
+        };
+        assert!(telemetry_save(&sample, Some(ws_path.clone())));
+        let mode = fs::symlink_metadata(&ws_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded: WorkspaceTelemetry = telemetry_load(Some(ws_path.clone()));
+        assert_eq!(loaded.active_workspace, 3);
+        assert_eq!(loaded.monitor_count, 2);
+
+        // Symlink telemetry target must be rejected cleanly on save & load.
+        let victim = dir.join("victim.json");
+        fs::write(&victim, br#"{"active_workspace":9}"#).unwrap();
+        let sym = dir.join("sym-display.json");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        assert!(!telemetry_save(&DisplayTelemetry::default(), Some(sym.clone())));
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            r#"{"active_workspace":9}"#
+        );
+        let sym_loaded: DisplayTelemetry = telemetry_load(Some(sym));
+        assert_eq!(sym_loaded, DisplayTelemetry::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_picker_portal_prefers_files_app_or_falls_back_to_dolphin_kde() {
+        let installed = vec![
+            "cosmic".to_string(),
+            "gtk".to_string(),
+            "kde".to_string(),
+        ];
+        assert_eq!(
+            resolve_file_picker_portal_chain("dolphin", &installed),
+            vec!["kde", "gtk"]
+        );
+        assert_eq!(
+            resolve_file_picker_portal_chain("cosmic-files", &installed),
+            vec!["cosmic", "kde", "gtk"]
+        );
+        // Without gnome.portal installed, Nautilus falls back to Dolphin (kde) instead of gtk.
+        assert_eq!(
+            resolve_file_picker_portal_chain("nautilus", &installed),
+            vec!["kde", "gtk"]
+        );
+        let with_gnome = vec!["gnome".to_string(), "gtk".to_string(), "kde".to_string()];
+        assert_eq!(
+            resolve_file_picker_portal_chain("nautilus", &with_gnome),
+            vec!["gnome", "kde", "gtk"]
+        );
+        // File managers without their own portal picker (Thunar, PCManFM, Nemo) use Dolphin (kde) first.
+        assert_eq!(
+            resolve_file_picker_portal_chain("thunar", &installed),
+            vec!["kde", "gtk"]
+        );
+        assert_eq!(
+            resolve_file_picker_portal_chain("pcmanfm", &installed),
+            vec!["kde", "gtk"]
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_portal_test_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        let conf = dir.join("velox-portals.conf");
+        assert!(sync_file_picker_portal_at(&conf, "thunar", &installed));
+        assert!(!sync_file_picker_portal_at(&conf, "thunar", &installed));
+        let text = fs::read_to_string(&conf).unwrap();
+        assert!(text.contains("org.freedesktop.impl.portal.FileChooser=kde;gtk;"));
+        assert!(sync_file_picker_portal_at(&conf, "cosmic-files", &installed));
+        let text2 = fs::read_to_string(&conf).unwrap();
+        assert!(text2.contains("org.freedesktop.impl.portal.FileChooser=cosmic;kde;gtk;"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_hardware_brightness_and_bluetooth_roundtrip_toml() {
+        let base: Config = toml::from_str("").expect("default config parses");
+        assert_eq!(base.saved_brightness_pct, None);
+        assert_eq!(base.saved_bluetooth_enabled, None);
+        assert!(base.mouse_accel_enabled);
+        assert!(!base.mouse_raw_input);
+        assert!(base.mouse_anti_jump);
+        assert_eq!(base.mouse_jump_threshold_px, 140);
+        assert!(!base.low_latency_mode);
+
+        let mut cfg = Config::default();
+        cfg.saved_brightness_pct = Some(5);
+        cfg.saved_bluetooth_enabled = Some(false);
+        cfg.mouse_accel_enabled = false;
+        cfg.mouse_sensitivity = -0.25;
+        cfg.mouse_raw_input = true;
+        cfg.mouse_anti_jump = true;
+        cfg.mouse_jump_threshold_px = 180;
+        cfg.low_latency_mode = true;
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        let parsed: Config = toml::from_str(&serialized).expect("re-parse config");
+        assert_eq!(parsed.saved_brightness_pct, Some(5));
+        assert_eq!(parsed.saved_bluetooth_enabled, Some(false));
+        assert!(!parsed.mouse_accel_enabled);
+        assert!((parsed.mouse_sensitivity - (-0.25)).abs() < 0.001);
+        assert!(parsed.mouse_raw_input);
+        assert!(parsed.mouse_anti_jump);
+        assert_eq!(parsed.mouse_jump_threshold_px, 180);
+        assert!(parsed.low_latency_mode);
     }
 }

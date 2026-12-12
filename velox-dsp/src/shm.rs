@@ -1,6 +1,9 @@
 use std::{
-    fs::OpenOptions,
-    os::unix::io::AsRawFd,
+    fs::{self, OpenOptions},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    },
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
@@ -409,16 +412,69 @@ impl VeloxDspShm {
     }
 }
 
+fn is_valid_private_dir(dir: &Path, euid: u32) -> bool {
+    fs::symlink_metadata(dir)
+        .map(|m| {
+            !m.file_type().is_symlink()
+                && m.is_dir()
+                && m.uid() == euid
+                && (m.mode() & 0o077) == 0
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_private_dir(dir: &Path, euid: u32) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+            return false;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        return is_valid_private_dir(dir, euid);
+    }
+    if fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .is_err()
+    {
+        return false;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    is_valid_private_dir(dir, euid)
+}
+
+fn private_shm_dirs(euid: u32) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(rt));
+    }
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(state_home).join("velox-wm/run"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        dirs.push(PathBuf::from(home).join(".local/state/velox-wm/run"));
+    }
+    dirs.push(PathBuf::from(format!("/tmp/velox-dsp-runtime-{euid}")));
+    dirs
+}
+
 pub fn default_shm_path() -> PathBuf {
     if let Some(p) = std::env::var_os("VELOX_DSP_SHM_PATH").filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
     }
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    let uid = unsafe { libc::getuid() };
-    dir.join(format!("velox-dsp-shm-{uid}.bin"))
+    let euid = unsafe { libc::geteuid() };
+    let filename = format!("velox-dsp-shm-{euid}.bin");
+    let dirs = private_shm_dirs(euid);
+    for dir in &dirs {
+        if ensure_private_dir(dir, euid) {
+            return dir.join(&filename);
+        }
+    }
+    dirs.into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/velox-dsp-runtime-{euid}")))
+        .join(filename)
 }
 
 pub struct ShmMapping {
@@ -431,35 +487,64 @@ unsafe impl Sync for ShmMapping {}
 
 impl ShmMapping {
     pub fn open_or_create_default() -> Option<Self> {
-        let primary = default_shm_path();
-        Self::open_or_create_at(&primary).or_else(|| {
-            let uid = unsafe { libc::getuid() };
-            let fallback = PathBuf::from(format!("/tmp/velox-dsp-shm-{uid}.bin"));
-            if fallback != primary {
-                Self::open_or_create_at(&fallback)
-            } else {
-                None
+        if let Some(p) = std::env::var_os("VELOX_DSP_SHM_PATH").filter(|s| !s.is_empty()) {
+            return Self::open_or_create_at(&PathBuf::from(p));
+        }
+        let euid = unsafe { libc::geteuid() };
+        let filename = format!("velox-dsp-shm-{euid}.bin");
+        for dir in private_shm_dirs(euid) {
+            if ensure_private_dir(&dir, euid)
+                && let Some(mapping) = Self::open_or_create_at(&dir.join(&filename))
+            {
+                return Some(mapping);
             }
-        })
+        }
+        None
     }
 
     pub fn open_or_create_at(path: &Path) -> Option<Self> {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let euid = unsafe { libc::geteuid() };
+        let parent = path.parent()?;
+        if !parent.as_os_str().is_empty() && !ensure_private_dir(parent, euid) {
+            return None;
+        }
+        if let Ok(existing_meta) = fs::symlink_metadata(path)
+            && (existing_meta.file_type().is_symlink() || !existing_meta.is_file())
+        {
+            return None;
         }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .ok()?;
-        let len = std::mem::size_of::<VeloxDspShm>().max(4096);
         let fd = file.as_raw_fd();
-        let meta_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-        if meta_len < len {
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != euid {
+            return None;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                return None;
+            }
+            let recheck = file.metadata().ok()?;
+            if (recheck.mode() & 0o077) != 0 {
+                return None;
+            }
+        }
+        let len = std::mem::size_of::<VeloxDspShm>().max(4096);
+        let meta_len = file.metadata().ok()?.len();
+        if meta_len < len as u64 {
             let rc = unsafe { libc::ftruncate(fd, len as libc::off_t) };
             if rc != 0 {
+                return None;
+            }
+            let verified_len = file.metadata().ok()?.len();
+            if verified_len < len as u64 {
                 return None;
             }
         }
@@ -481,7 +566,7 @@ impl ShmMapping {
         if shm.magic.load(Ordering::Acquire) != SHM_MAGIC {
             shm.init_defaults();
         }
-    Some(Self { ptr, len })
+        Some(Self { ptr, len })
     }
 }
 

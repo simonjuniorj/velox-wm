@@ -104,9 +104,10 @@ use crate::{
     },
     system_ctrl::{collect_process_tree, SysCommand, SystemController, SystemSnapshot},
     updates::{
+        has_persisted_lock_state_marker, persist_lock_state_marker, pop_secret_char,
         proc_ancestors_include, read_proc_cmdline, save_reload_snapshot, send_settings_cmd,
-        take_external_cmd, take_fresh_reload_snapshot, ReloadSessionSnapshot, ReloadWindowEntry,
-        UpdateStatus, UpdateWatcher,
+        take_external_cmd, take_fresh_reload_snapshot, zeroize_bytes, zeroize_string,
+        ReloadSessionSnapshot, ReloadWindowEntry, UpdateStatus, UpdateWatcher,
     },
 };
 
@@ -321,6 +322,9 @@ pub struct WindowMeta {
     pub taskbar_manual_order: Option<usize>,
     pub is_game: Option<bool>,
     pub game_probe_sig: String,
+    pub is_dialog_utility: bool,
+    pub pending_initial_placement: bool,
+    pub dialog_centered: bool,
     pub multitask_checked: bool,
     pub restore_fallback_checks: u8,
     pub restore_clamp_commits: u8,
@@ -369,6 +373,9 @@ impl Default for WindowMeta {
             taskbar_manual_order: None,
             is_game: None,
             game_probe_sig: String::new(),
+            is_dialog_utility: false,
+            pending_initial_placement: false,
+            dialog_centered: false,
             multitask_checked: false,
             restore_fallback_checks: 0,
             restore_clamp_commits: 0,
@@ -724,6 +731,7 @@ pub struct VeloxState {
     pub update_status: UpdateStatus,
     pub update_seen_ver: u64,
     pub last_update_prompt_seq: u64,
+    pub manual_update_check_requested: bool,
     pub pending_restores: Vec<PendingWindowRestore>,
     pub restore_deadline: Option<Instant>,
     pub restored_windows_spawned: bool,
@@ -783,6 +791,10 @@ pub struct VeloxState {
     pub keyboard: KeyboardHandle<Self>,
     pub pointer_location: Point<f64, Logical>,
     pub pointer_button_down: bool,
+    pub mouse_config_dirty: bool,
+    pub mouse_devices: Vec<String>,
+    pub mouse_filter: MouseMotionFilterState,
+    pub ignore_pointer_until: Option<Instant>,
     pub cursor_status: CursorImageStatus,
     pub super_only_pressed: bool,
     pub screen_locked: bool,
@@ -814,6 +826,26 @@ pub struct VeloxState {
     pub idle_sleep_buf: SolidColorBuffer,
     pub theater_bg_dim_buf: SolidColorBuffer,
     pub fs_scrim_bufs: std::collections::BTreeMap<String, SolidColorBuffer>,
+}
+
+/// Live hardware polling-rate tracker and physics-aware optical/RF jump guard state.
+#[derive(Debug, Clone, Default)]
+pub struct MouseMotionFilterState {
+    pub last_utime_us: Option<u64>,
+    pub dt_ema_us: f64,
+    pub polling_hz: u32,
+    pub sustained_mag: f64,
+    pub last_vec: (f64, f64),
+    pub jumps_blocked: u64,
+}
+
+impl MouseMotionFilterState {
+    pub fn reset_motion(&mut self) {
+        self.sustained_mag = 0.0;
+        self.last_vec = (0.0, 0.0);
+        self.last_utime_us = None;
+        self.dt_ema_us = 0.0;
+    }
 }
 
 impl VeloxState {
@@ -880,10 +912,12 @@ impl VeloxState {
         let notif_svc = NotificationService::start(true);
         notif_svc.apply_config(&config);
         let mut active_workspace = 0usize;
+        let mut restored_locked = false;
         let mut pending_restores = Vec::new();
         let mut restore_deadline = None;
         if let Some(restored) = take_fresh_reload_snapshot() {
             active_workspace = restored.active_workspace.min(NUM_WORKSPACES - 1);
+            restored_locked = restored.locked;
             notif_svc.restore_items(restored.notifications);
             let count = restored.windows.len();
             notif_svc.mark_reloaded(env!("CARGO_PKG_VERSION"), count);
@@ -901,6 +935,10 @@ impl VeloxState {
             }
         }
         let notif_snap = notif_svc.snapshot();
+        let initial_screen_locked = restored_locked || has_persisted_lock_state_marker();
+        if initial_screen_locked {
+            persist_lock_state_marker(true);
+        }
         let update_watcher = UpdateWatcher::start(
             config.github_update_repo.clone(),
             config.check_github_updates,
@@ -908,7 +946,11 @@ impl VeloxState {
         );
         let update_status = update_watcher.status();
         let update_seen_ver = update_watcher.version();
+        if crate::config::sync_file_picker_portal(&config.files_cmd) {
+            Self::restart_xdg_desktop_portal_async();
+        }
         tracing::info!(count = apps.len(), "Indexed installed desktop applications");
+        let initial_hw_backlight_pct = sys_snap.brightness_pct;
 
         Self {
             display_handle,
@@ -945,6 +987,7 @@ impl VeloxState {
             update_status,
             update_seen_ver,
             last_update_prompt_seq: 0,
+            manual_update_check_requested: false,
             pending_restores,
             restore_deadline,
             restored_windows_spawned: false,
@@ -996,9 +1039,13 @@ impl VeloxState {
             keyboard,
             pointer_location: (640.0, 400.0).into(),
             pointer_button_down: false,
+            mouse_config_dirty: true,
+            mouse_devices: Vec::new(),
+            mouse_filter: MouseMotionFilterState::default(),
+            ignore_pointer_until: None,
             cursor_status: CursorImageStatus::default_named(),
             super_only_pressed: false,
-            screen_locked: false,
+            screen_locked: initial_screen_locked,
             lock_password_input: String::new(),
             lock_error_msg: String::new(),
             lock_auth_pending: None,
@@ -1020,7 +1067,7 @@ impl VeloxState {
             live_dyn_apl_pct: 45,
             live_dyn_gain_pct: 100,
             live_dyn_power_saved_pct: 0,
-            live_dyn_hw_backlight_pct: 80,
+            live_dyn_hw_backlight_pct: initial_hw_backlight_pct,
             last_sent_dyn_backlight_pct: None,
             last_dim_step: Instant::now(),
             idle_dim_buf: SolidColorBuffer::default(),
@@ -1066,7 +1113,11 @@ impl VeloxState {
     }
 
     pub fn should_post_process_output(&self, output: &Output) -> bool {
-        if self.post_process_shader_failed || self.screen_locked || self.idle_asleep {
+        if self.config.low_latency_mode
+            || self.post_process_shader_failed
+            || self.screen_locked
+            || self.idle_asleep
+        {
             return false;
         }
         if !self.config.dynamic_brightness_in_games
@@ -1084,6 +1135,9 @@ impl VeloxState {
     }
 
     pub fn wake_from_user_input(&mut self) {
+        let was_input_idle = self.config.video_battery_saver
+            && !self.config.low_latency_mode
+            && self.last_input_at.elapsed().as_secs_f32() >= 1.2;
         self.last_input_at = Instant::now();
         let was_active_idle = self.idle_dimmed
             || self.theater_dimmed
@@ -1106,6 +1160,10 @@ impl VeloxState {
             self.taskbar_dim_target = 0.0;
             self.idle_shift_px = (0.0, 0.0);
             self.sync_dynamic_backlight_target(None);
+            self.needs_redraw = true;
+            self.display_config_dirty = true;
+        } else if was_input_idle {
+            self.display_config_dirty = true;
             self.needs_redraw = true;
         }
     }
@@ -1294,7 +1352,20 @@ impl VeloxState {
         false
     }
 
+    pub fn lock_state_on_vt_activate(currently_locked: bool) -> bool {
+        currently_locked
+    }
+
+    pub fn external_cmd_allowed_while_locked(cmd: &str) -> bool {
+        cmd == "lock-builtin" || cmd.starts_with("lock-builtin-warn:")
+    }
+
     pub fn lock_screen(&mut self) {
+        if self.screen_locked {
+            persist_lock_state_marker(true);
+            self.needs_redraw = true;
+            return;
+        }
         self.deactivate_focused_pointer_constraint();
         self.ui.close_popup();
         if self.config.lock_screen_mode == crate::config::LockScreenMode::LightDm {
@@ -1448,26 +1519,14 @@ impl VeloxState {
     }
 
     pub fn pop_lock_password_char(&mut self) {
-        if self.lock_password_input.pop().is_some() {
-            let new_len = self.lock_password_input.len();
-            let cap = self.lock_password_input.capacity();
-            if cap > new_len {
-                // Safety: `new_len..cap` is valid owned spare capacity inside the `String` buffer.
-                unsafe {
-                    let ptr = self.lock_password_input.as_mut_vec().as_mut_ptr();
-                    for i in new_len..cap {
-                        std::ptr::write_volatile(ptr.add(i), 0);
-                    }
-                }
-                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            }
-        }
+        pop_secret_char(&mut self.lock_password_input);
     }
 
     pub fn lock_screen_builtin(&mut self) {
         self.deactivate_focused_pointer_constraint();
         self.ui.close_popup();
         self.screen_locked = true;
+        persist_lock_state_marker(true);
         self.clear_lock_password_input();
         self.lock_error_msg.clear();
         self.lock_auth_pending = None;
@@ -1549,6 +1608,7 @@ impl VeloxState {
             match result {
                 Ok(true) => {
                     self.screen_locked = false;
+                    persist_lock_state_marker(false);
                     self.lock_error_msg.clear();
                     self.ui.release_lock_buffers();
                     self.wake_from_user_input();
@@ -2100,15 +2160,18 @@ impl VeloxState {
             self.update_seen_ver = uver;
             self.update_status = self.update_watcher.status();
             let st = &self.update_status;
-            if st.new_release_seq != self.last_update_prompt_seq {
-                self.last_update_prompt_seq = st.new_release_seq;
-                let tag = st.github_latest_tag.clone().unwrap_or_default();
-                if !tag.is_empty()
-                    && self.config.dismissed_update_tag != tag
-                    && matches!(self.ui.active_popup, ActivePopup::None)
-                {
-                    self.deactivate_focused_pointer_constraint();
-                    self.ui.open_popup(ActivePopup::UpdateAvailable);
+            if !st.checking {
+                let manual_req = std::mem::take(&mut self.manual_update_check_requested);
+                if st.new_release_seq != self.last_update_prompt_seq {
+                    self.last_update_prompt_seq = st.new_release_seq;
+                    let tag = st.github_latest_tag.clone().unwrap_or_default();
+                    if !tag.is_empty()
+                        && (self.config.dismissed_update_tag != tag || manual_req)
+                        && matches!(self.ui.active_popup, ActivePopup::None)
+                    {
+                        self.deactivate_focused_pointer_constraint();
+                        self.ui.open_popup(ActivePopup::UpdateAvailable);
+                    }
                 }
             }
             self.needs_redraw = true;
@@ -2119,12 +2182,20 @@ impl VeloxState {
             changed = true;
         }
         if let Some(cmd) = take_external_cmd() {
+            if self.screen_locked && !Self::external_cmd_allowed_while_locked(&cmd) {
+                tracing::warn!(%cmd, "Ignoring external command while lock screen is active");
+            } else {
             match cmd.as_str() {
                 "confirm-reload" | "reload" => {
                     self.prompt_reload_with_preflight("Update installed or reload requested");
                 }
                 "reload-now" => self.trigger_seamless_reload(),
-                "check-updates" => self.update_watcher.trigger_check(),
+                "check-updates" => {
+                    self.manual_update_check_requested = true;
+                    self.update_watcher.trigger_check();
+                }
+                "download-update" => self.update_watcher.download_only(),
+                "install-update" => self.update_watcher.download_and_install(),
                 "lock-screen" => self.lock_screen(),
                 "lock-builtin" => self.lock_screen_builtin(),
                 "test-notif" => {
@@ -2164,6 +2235,7 @@ impl VeloxState {
                     }
                 }
             }
+            }
             self.needs_redraw = true;
             changed = true;
         }
@@ -2182,6 +2254,7 @@ impl VeloxState {
         let windows: Vec<WindowTelemetrySummary> = self
             .active_ws_ordered_windows()
             .into_iter()
+            .filter(|win| !self.is_dialog_or_utility_window(win))
             .map(|win| {
                 let (floating, snapped, maximized, fullscreen, minimized) = {
                     let meta = Self::window_meta(&win);
@@ -3243,6 +3316,10 @@ impl VeloxState {
     }
 
     pub fn prompt_reload_with_preflight(&mut self, reason: impl Into<String>) {
+        if self.screen_locked {
+            tracing::warn!("Ignoring reload prompt while lock screen is active");
+            return;
+        }
         self.deactivate_focused_pointer_constraint();
         let mut inspect = Vec::new();
         for ws in self.workspaces.iter() {
@@ -3263,6 +3340,10 @@ impl VeloxState {
     }
 
     pub fn trigger_seamless_reload(&mut self) {
+        if self.screen_locked {
+            tracing::warn!("Ignoring seamless reload request while lock screen is active");
+            return;
+        }
         let _ = self.config.save();
         let created_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3324,6 +3405,7 @@ impl VeloxState {
         let snapshot = ReloadSessionSnapshot {
             created_epoch,
             active_workspace: self.active_workspace,
+            locked: self.screen_locked,
             windows: entries,
             notifications: self.notif_snap.items.clone(),
         };
@@ -3342,6 +3424,7 @@ impl VeloxState {
             self.ui.close_popup();
             return;
         }
+        self.persist_hardware_if_dirty();
         save_reload_snapshot(&snapshot);
         self.notif_svc.shutdown();
         self.update_watcher.shutdown();
@@ -3477,6 +3560,7 @@ impl VeloxState {
         let display_changed = next.output_refresh_hz != self.config.output_refresh_hz
             || next.vrr_mode != self.config.vrr_mode
             || next.video_battery_saver != self.config.video_battery_saver
+            || next.low_latency_mode != self.config.low_latency_mode
             || next.idle_refresh_hz != self.config.idle_refresh_hz
             || next.battery_saver_modeset != self.config.battery_saver_modeset
             || next.seamless_refresh_overlay != self.config.seamless_refresh_overlay
@@ -3495,6 +3579,14 @@ impl VeloxState {
             || next.app_prewarm_cache != self.config.app_prewarm_cache;
 
         let freeze_changed = next.freeze_hidden_windows != self.config.freeze_hidden_windows;
+        let files_changed = next.files_cmd != self.config.files_cmd;
+        let mouse_changed = next.mouse_accel_enabled != self.config.mouse_accel_enabled
+            || (next.mouse_sensitivity - self.config.mouse_sensitivity).abs() > 0.005
+            || next.mouse_raw_input != self.config.mouse_raw_input
+            || next.mouse_anti_jump != self.config.mouse_anti_jump
+            || next.mouse_jump_threshold_px != self.config.mouse_jump_threshold_px;
+        let saved_bri_changed = next.saved_brightness_pct != self.config.saved_brightness_pct;
+        let saved_bt_changed = next.saved_bluetooth_enabled != self.config.saved_bluetooth_enabled;
         let update_changed = next.github_update_repo != self.config.github_update_repo
             || next.check_github_updates != self.config.check_github_updates;
         let kb_changed = next.kb_layout != self.config.kb_layout
@@ -3514,6 +3606,23 @@ impl VeloxState {
             || next.audio_custom_profile_overrides != self.config.audio_custom_profile_overrides
             || next.to_dsp_params() != self.config.to_dsp_params();
         self.config = next;
+        if saved_bri_changed {
+            if let Some(pct) = self.config.saved_brightness_pct {
+                let pct = pct.clamp(5, 100);
+                self.live_dyn_hw_backlight_pct = pct;
+                self.sys.send(SysCommand::SetBrightness { pct });
+                self.refresh_system_snapshot();
+            }
+        }
+        if saved_bt_changed {
+            if let Some(enabled) = self.config.saved_bluetooth_enabled {
+                self.sys.send(SysCommand::SetBluetoothPower {
+                    enabled,
+                    startup_enforce: false,
+                });
+                self.refresh_system_snapshot();
+            }
+        }
         if dsp_changed {
             self.sys.sync_audio_dsp_from_config(&self.config);
             self.refresh_system_snapshot();
@@ -3523,6 +3632,12 @@ impl VeloxState {
         }
         if kb_changed {
             self.apply_keyboard_config();
+        }
+        if files_changed {
+            self.sync_portal_file_picker();
+        }
+        if mouse_changed {
+            self.mouse_config_dirty = true;
         }
         self.notif_svc.apply_config(&self.config);
         self.notif_snap = self.notif_svc.snapshot();
@@ -3593,6 +3708,7 @@ impl VeloxState {
         command
             .args(cmd.iter().skip(1))
             .env("XDG_CURRENT_DESKTOP", "velox")
+            .env("GTK_USE_PORTAL", "1")
             .env("GDK_BACKEND", "wayland,x11")
             .env("QT_QPA_PLATFORM", "wayland;xcb")
             .env("SDL_VIDEODRIVER", "wayland,x11")
@@ -5029,7 +5145,7 @@ impl VeloxState {
                     minimized: meta.minimized,
                     maximized: meta.maximized || meta.fullscreen,
                     is_terminal,
-                    minimal_view: meta.minimal_view && self.config.minimal_view_enabled,
+                    minimal_view: Self::meta_is_minimal_active(&meta, self.config.minimal_view_enabled),
                     app_id,
                     icon_name,
                     ws_index,
@@ -5065,7 +5181,7 @@ impl VeloxState {
                     minimized: meta.minimized,
                     maximized: meta.maximized || meta.fullscreen,
                     is_terminal,
-                    minimal_view: meta.minimal_view && self.config.minimal_view_enabled,
+                    minimal_view: Self::meta_is_minimal_active(&meta, self.config.minimal_view_enabled),
                     output_name,
                 });
             }
@@ -5130,6 +5246,387 @@ impl VeloxState {
         }
     }
 
+    pub fn window_max_size(win: &Window) -> Size<i32, Logical> {
+        if let Some(tl) = win.toplevel() {
+            with_states(tl.wl_surface(), |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .max_size
+            })
+        } else if let Some(x11) = win.x11_surface() {
+            x11.max_size().unwrap_or_default()
+        } else {
+            Size::default()
+        }
+    }
+
+    fn matches_file_picker_chooser_title(title_low: &str) -> bool {
+        const CHOOSER_TITLES: &[&str] = &[
+            "open file",
+            "open files",
+            "open folder",
+            "open directory",
+            "save file",
+            "save as",
+            "save page",
+            "save image",
+            "select file",
+            "select files",
+            "select folder",
+            "select a folder",
+            "select directory",
+            "choose file",
+            "choose files",
+            "choose a file",
+            "choose folder",
+            "pick a file",
+        ];
+        CHOOSER_TITLES.iter().any(|tok| {
+            title_low == *tok
+                || title_low.starts_with(&format!("{tok} —"))
+                || title_low.starts_with(&format!("{tok} -"))
+                || title_low.starts_with(&format!("{tok} ("))
+                || title_low.ends_with(&format!("— {tok}"))
+                || title_low.ends_with(&format!("- {tok}"))
+        })
+    }
+
+    fn is_file_manager_or_archiver_app(app_low: &str) -> bool {
+        if app_low.contains("dolphin-emu") {
+            return false;
+        }
+        const APPS: &[&str] = &[
+            "thunar",
+            "dolphin",
+            "nautilus",
+            "nemo",
+            "pcmanfm",
+            "cosmic-files",
+            "krusader",
+            "kio",
+            "ark",
+            "file-roller",
+            "engrampa",
+            "xarchiver",
+        ];
+        APPS.iter().any(|name| {
+            app_low == *name
+                || app_low.ends_with(&format!(".{name}"))
+                || app_low.starts_with(&format!("{name}-"))
+                || app_low.contains(&format!(".{name}."))
+        })
+    }
+
+    /// Identifies transient dialogs, X11 utility/dialog windows, portal file pickers,
+    /// fixed-size popups, and file-manager operation/progress windows that must float
+    /// independently rather than unmaximizing/tiling or triggering multitasking splits.
+    pub fn is_dialog_or_utility_window_parts(
+        has_wayland_parent: bool,
+        has_x11_transient: bool,
+        x11_window_type: Option<WmWindowType>,
+        app_id: &str,
+        title: &str,
+        min_size: Size<i32, Logical>,
+        max_size: Size<i32, Logical>,
+        usable_size: Size<i32, Logical>,
+    ) -> bool {
+        if has_wayland_parent || has_x11_transient {
+            return true;
+        }
+        if matches!(
+            x11_window_type,
+            Some(
+                WmWindowType::Dialog
+                    | WmWindowType::Utility
+                    | WmWindowType::Splash
+                    | WmWindowType::Notification
+                    | WmWindowType::PopupMenu
+                    | WmWindowType::DropdownMenu
+                    | WmWindowType::Tooltip
+            )
+        ) {
+            return true;
+        }
+        if max_size.w > 0 && max_size.h > 0 && usable_size.w > 0 && usable_size.h > 0 {
+            let bounded_dialog =
+                max_size.w <= usable_size.w * 72 / 100 && max_size.h <= usable_size.h * 75 / 100;
+            let fixed_non_full =
+                min_size.w > 0 && min_size == max_size && max_size.w < usable_size.w - 12 && max_size.h < usable_size.h - 12;
+            if bounded_dialog || fixed_non_full {
+                return true;
+            }
+        }
+        let app_low = app_id.trim().to_ascii_lowercase();
+        let title_low = title.trim().to_ascii_lowercase();
+        if [
+            "xdg-desktop-portal",
+            ".impl.portal.",
+            "kdialog",
+            "zenity",
+            "yad",
+            "polkit",
+            "gcr-prompter",
+            "pinentry",
+        ]
+        .iter()
+        .any(|tok| app_low.contains(tok))
+        {
+            return true;
+        }
+        if !title_low.is_empty() && Self::matches_file_picker_chooser_title(&title_low) {
+            return true;
+        }
+        if (app_low.is_empty() || Self::is_file_manager_or_archiver_app(&app_low))
+            && !title_low.is_empty()
+        {
+            const EXACT_OR_PHRASE: &[&str] = &[
+                "file operation progress",
+                "file operations",
+                "job progress",
+                "confirm file replace",
+                "file already exists",
+                "create new folder",
+                "emptying trash",
+                "— copying",
+                "- copying",
+                "— moving",
+                "- moving",
+                "— extracting",
+                "- extracting",
+                "— properties",
+                "- properties",
+                "properties for ",
+            ];
+            const PREFIXES: &[&str] = &[
+                "copying",
+                "moving",
+                "deleting",
+                "trashing",
+                "extracting",
+                "compressing",
+                "transferring",
+                "preparing",
+                "progress",
+                "create folder",
+                "new folder",
+                "rename",
+                "properties",
+                "permissions",
+                "replace ",
+            ];
+            if EXACT_OR_PHRASE.iter().any(|p| title_low.contains(p))
+                || PREFIXES.iter().any(|p| title_low.starts_with(p))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn is_dialog_or_utility_window(&self, win: &Window) -> bool {
+        if Self::window_meta(win).is_dialog_utility {
+            return true;
+        }
+        let has_wayland_parent = win.toplevel().is_some_and(|tl| tl.parent().is_some());
+        let has_x11_transient = win
+            .x11_surface()
+            .is_some_and(|x| x.is_transient_for().is_some());
+        let x11_window_type = win.x11_surface().and_then(|x| x.window_type());
+        let app_id = Self::window_app_id(win);
+        let title = Self::window_title(win);
+        let min_size = Self::window_min_size(win);
+        let max_size = Self::window_max_size(win);
+        let usable_size = self.usable_rect_for_window(win).size;
+        Self::is_dialog_or_utility_window_parts(
+            has_wayland_parent,
+            has_x11_transient,
+            x11_window_type,
+            &app_id,
+            &title,
+            min_size,
+            max_size,
+            usable_size,
+        )
+    }
+
+    fn dialog_anchor_rect(&self, win: &Window) -> Rectangle<i32, Logical> {
+        let usable = self.usable_rect_for_window(win);
+        if let Some(parent_wl) = win.toplevel().and_then(|tl| tl.parent()) {
+            if let Some(pw) = self.window_for_surface(&parent_wl) {
+                if let Some(loc) = self.active_space().element_location(&pw) {
+                    let sz = pw.geometry().size;
+                    if sz.w > 0 && sz.h > 0 {
+                        return Rectangle::new(loc, sz);
+                    }
+                }
+            }
+        }
+        if let Some(parent_xid) = win.x11_surface().and_then(|x| x.is_transient_for()) {
+            if let Some(pw) = self
+                .active_space()
+                .elements()
+                .find(|w| w.x11_surface().is_some_and(|x| x.window_id() == parent_xid))
+            {
+                if let Some(loc) = self.active_space().element_location(pw) {
+                    let sz = pw.geometry().size;
+                    if sz.w > 0 && sz.h > 0 {
+                        return Rectangle::new(loc, sz);
+                    }
+                }
+            }
+        }
+        usable
+    }
+
+    pub fn center_dialog_window(&mut self, win: &Window) {
+        let sz = win.geometry().size;
+        if sz.w <= 0 || sz.h <= 0 {
+            return;
+        }
+        let usable = self.usable_rect_for_window(win);
+        let anchor = self.dialog_anchor_rect(win);
+        let cx = anchor.loc.x + (anchor.size.w - sz.w) / 2;
+        let cy = anchor.loc.y + (anchor.size.h - sz.h) / 2;
+        let clamped = clamp_rect_to_bounds_with_min(
+            Rectangle::new((cx, cy).into(), sz),
+            usable,
+            sz.w.min(usable.size.w),
+            sz.h.min(usable.size.h),
+        );
+        self.active_space_mut()
+            .map_element(win.clone(), clamped.loc, false);
+        let mut meta = Self::window_meta_mut(win);
+        meta.dialog_centered = true;
+        meta.last_configured_rect = Some(Rectangle::new(clamped.loc, sz));
+    }
+
+    pub fn finalize_wayland_toplevel_placement(&mut self, win: &Window) {
+        if !Self::window_meta(win).pending_initial_placement {
+            return;
+        }
+        let is_dialog = self.is_dialog_or_utility_window(win);
+        if !is_dialog && self.try_apply_window_restore(win, true) {
+            Self::window_meta_mut(win).pending_initial_placement = false;
+            return;
+        }
+        if is_dialog {
+            {
+                let mut m = Self::window_meta_mut(win);
+                m.floating = true;
+                m.is_dialog_utility = true;
+                m.maximized = false;
+                m.snapped = None;
+                m.multitask_checked = true;
+                m.pending_initial_placement = false;
+            }
+            self.center_dialog_window(win);
+        } else {
+            {
+                let mut m = Self::window_meta_mut(win);
+                m.floating = false;
+                m.pending_initial_placement = false;
+            }
+            let target_out = self.output_for_window(win);
+            self.promote_full_sized_windows_for_multitasking(target_out);
+            self.smart_place_new_window(win);
+            self.relayout_active_workspace();
+        }
+        if !self.has_pending_focused_restore_missing()
+            && !self.should_block_background_focus_steal(win)
+        {
+            self.focus_window(Some(win.clone()));
+        }
+        if let Some(tl) = win.toplevel() {
+            tl.send_configure();
+        }
+    }
+
+    pub fn launch_default_files_app(&self) {
+        let preferred = self.config.files_cmd.trim();
+        if !preferred.is_empty() && crate::apps::executable_exists(preferred) {
+            self.spawn_detached_cmd(preferred);
+            return;
+        }
+        for candidate in crate::config::SUPPORTED_FILES_APPS {
+            if crate::apps::executable_exists(candidate) {
+                self.spawn_detached_cmd(candidate);
+                break;
+            }
+        }
+    }
+
+    fn spawn_detached_cmd(&self, cmd: &str) {
+        let _ = self.spawn_command_with_env(&[cmd.to_string()]);
+    }
+
+    fn restart_xdg_desktop_portal_async() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "try-restart", "xdg-desktop-portal"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
+    pub fn sync_portal_file_picker(&self) {
+        if crate::config::sync_file_picker_portal(&self.config.files_cmd) {
+            Self::restart_xdg_desktop_portal_async();
+        }
+    }
+
+    pub fn meta_is_minimal_active(meta: &WindowMeta, minimal_enabled: bool) -> bool {
+        minimal_enabled
+            && !meta.fullscreen
+            && !meta.maximized
+            && !meta.override_redirect
+            && meta.minimal_view
+    }
+
+    pub fn clear_minimal_view_state(meta: &mut WindowMeta) {
+        meta.minimal_view = false;
+        meta.minimal_slot_size = (0, 0).into();
+        meta.minimal_card_sig.clear();
+        meta.minimal_card_buf = None;
+        meta.last_minimal_click_at = None;
+    }
+
+    pub fn compute_minimal_expand_rect(
+        usable: Rectangle<i32, Logical>,
+        cur_loc: Point<i32, Logical>,
+        restore_rect: Option<Rectangle<i32, Logical>>,
+        min_size: Size<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let fallback = fallback_rect_for_usable(usable);
+        let base_size = restore_rect
+            .map(|r| r.size)
+            .filter(|s| s.w >= 640 && s.h >= 420)
+            .unwrap_or(fallback.size);
+        let max_w = usable.size.w.max(360);
+        let max_h = usable.size.h.max(260);
+        let target_w = base_size.w.max(min_size.w).clamp(640.min(max_w), max_w);
+        let target_h = base_size.h.max(min_size.h).clamp(440.min(max_h), max_h);
+        let desired_loc = if target_w >= usable.size.w * 70 / 100
+            || cur_loc.x + target_w > usable.loc.x + usable.size.w
+            || cur_loc.y + target_h > usable.loc.y + usable.size.h
+        {
+            (
+                usable.loc.x + (usable.size.w - target_w).max(0) / 2,
+                usable.loc.y + (usable.size.h - target_h).max(0) / 2,
+            )
+                .into()
+        } else {
+            cur_loc
+        };
+        clamp_rect_to_bounds_with_min(
+            Rectangle::new(desired_loc, (target_w, target_h).into()),
+            usable,
+            target_w.min(usable.size.w),
+            target_h.min(usable.size.h),
+        )
+    }
+
     pub fn should_use_minimal_view(size: Size<i32, Logical>, min_size: Size<i32, Logical>) -> bool {
         if size.w <= 0 || size.h <= 0 {
             return false;
@@ -5147,10 +5644,7 @@ impl VeloxState {
     ) -> Option<Rectangle<i32, Logical>> {
         let loc = self.workspaces.get(ws_idx)?.element_location(win)?;
         let meta = Self::window_meta(win);
-        let eff_size = if !meta.fullscreen
-            && !meta.override_redirect
-            && meta.minimal_view
-            && self.config.minimal_view_enabled
+        let eff_size = if Self::meta_is_minimal_active(&meta, self.config.minimal_view_enabled)
             && meta.minimal_slot_size.w >= 48
             && meta.minimal_slot_size.h >= 36
         {
@@ -5170,10 +5664,7 @@ impl VeloxState {
             if meta.minimized || meta.show_desktop_hidden {
                 continue;
             }
-            let is_minimal = !meta.fullscreen
-                && !meta.override_redirect
-                && meta.minimal_view
-                && self.config.minimal_view_enabled;
+            let is_minimal = Self::meta_is_minimal_active(&meta, self.config.minimal_view_enabled);
             let is_fullscreen = meta.fullscreen;
             let is_or = meta.override_redirect;
             drop(meta);
@@ -5240,12 +5731,13 @@ impl VeloxState {
             .active_space()
             .element_location(win)
             .unwrap_or(usable.loc);
-        {
+        let min_size = Self::window_min_size(win);
+        let restore_rect = {
             let mut meta = Self::window_meta_mut(win);
-            meta.minimal_view = false;
-            meta.minimal_slot_size = (0, 0).into();
-            meta.minimal_card_sig.clear();
-            meta.last_minimal_click_at = None;
+            Self::clear_minimal_view_state(&mut meta);
+            meta.maximized = false;
+            meta.fullscreen = false;
+            meta.snapped = None;
             meta.last_configured_rect = None;
             // If tiled slots are too cramped to leave Minimal View, float this window cleanly so
             // double-clicking or choosing Expand always reveals a full interactive window.
@@ -5255,13 +5747,19 @@ impl VeloxState {
             if has_cramped_tiling {
                 meta.floating = true;
             }
+            meta.restore_rect.take()
+        };
+        if let Some(tl) = win.toplevel() {
+            tl.with_pending_state(|s| {
+                s.states.unset(xdg_toplevel::State::Maximized);
+                s.states.unset(xdg_toplevel::State::Fullscreen);
+            });
         }
-        let target_w = 560.min(usable.size.w.max(360));
-        let target_h = 400.min(usable.size.h.max(260));
-        let expanded = clamp_rect_to_bounds(
-            Rectangle::new(cur_loc, (target_w, target_h).into()),
-            usable,
-        );
+        if let Some(x11) = win.x11_surface() {
+            let _ = x11.set_maximized(false);
+            let _ = x11.set_fullscreen(false);
+        }
+        let expanded = Self::compute_minimal_expand_rect(usable, cur_loc, restore_rect, min_size);
         self.apply_window_bounds_force(
             win,
             (expanded.loc.x, expanded.loc.y),
@@ -5427,11 +5925,7 @@ impl VeloxState {
             if meta.minimized || meta.show_desktop_hidden {
                 continue;
             }
-            if !meta.fullscreen
-                && !meta.override_redirect
-                && meta.minimal_view
-                && self.config.minimal_view_enabled
-            {
+            if Self::meta_is_minimal_active(&meta, self.config.minimal_view_enabled) {
                 let slot = meta.minimal_slot_size;
                 drop(meta);
                 if let Some(loc) = self.active_space().element_location(window) {
@@ -6112,6 +6606,7 @@ impl VeloxState {
         self.capture_restore_rect_if_needed(win);
         {
             let mut meta = Self::window_meta_mut(win);
+            Self::clear_minimal_view_state(&mut meta);
             meta.minimized = false;
             meta.show_desktop_hidden = false;
             meta.fullscreen = false;
@@ -6143,6 +6638,7 @@ impl VeloxState {
     pub fn unmaximize_window_for(&mut self, win: &Window) {
         let is_tiled = {
             let mut meta = Self::window_meta_mut(win);
+            Self::clear_minimal_view_state(&mut meta);
             meta.maximized = false;
             meta.fullscreen = false;
             meta.snapped = None;
@@ -6220,8 +6716,10 @@ impl VeloxState {
             meta.show_desktop_hidden = false;
             meta.last_configured_rect = None;
         }
-        let target_out = self.output_for_window(win);
-        self.promote_full_sized_windows_for_multitasking(target_out);
+        if !self.is_dialog_or_utility_window(win) {
+            let target_out = self.output_for_window(win);
+            self.promote_full_sized_windows_for_multitasking(target_out);
+        }
         self.relayout_active_workspace();
         self.focus_window(Some(win.clone()));
         self.wake_window_view(win);
@@ -6264,6 +6762,7 @@ impl VeloxState {
         self.capture_restore_rect_if_needed(win);
         {
             let mut meta = Self::window_meta_mut(win);
+            Self::clear_minimal_view_state(&mut meta);
             meta.floating = true;
             meta.fullscreen = false;
             meta.maximized = false;
@@ -6397,7 +6896,12 @@ impl VeloxState {
                     return false;
                 }
                 let m = Self::window_meta(w);
-                if m.override_redirect || m.minimized || m.fullscreen {
+                if m.override_redirect
+                    || m.minimized
+                    || m.fullscreen
+                    || m.pending_initial_placement
+                    || self.is_dialog_or_utility_window(w)
+                {
                     return false;
                 }
                 if self.output_for_window(w).as_ref() != Some(target_out) {
@@ -6458,6 +6962,8 @@ impl VeloxState {
                     && !m.minimized
                     && !m.show_desktop_hidden
                     && !m.fullscreen
+                    && !m.pending_initial_placement
+                    && !self.is_dialog_or_utility_window(w)
                     && self.output_for_window(w).as_ref() == Some(target_out)
             })
             .map(|w| {
@@ -6768,7 +7274,7 @@ impl VeloxState {
             let m = Self::window_meta(win);
             m.override_redirect || m.fullscreen || m.maximized || m.snapped.is_some()
         };
-        if skip || self.is_game_window(win) {
+        if skip || self.is_game_window(win) || self.is_dialog_or_utility_window(win) {
             return;
         }
         let Some(target_out) = self.output_for_window(win) else {
@@ -6790,6 +7296,8 @@ impl VeloxState {
                     && !m.minimized
                     && !m.show_desktop_hidden
                     && !m.fullscreen
+                    && !m.pending_initial_placement
+                    && !self.is_dialog_or_utility_window(w)
                     && self.output_for_window(w).as_ref() == Some(&target_out)
             })
             .map(|w| {
@@ -7055,13 +7563,7 @@ impl VeloxState {
                 return;
             }
         }
-        let is_transient = win
-            .toplevel()
-            .is_some_and(|tl| tl.parent().is_some())
-            || win
-                .x11_surface()
-                .is_some_and(|x| x.is_transient_for().is_some());
-        if is_transient || self.is_game_window(win) {
+        if self.is_game_window(win) || self.is_dialog_or_utility_window(win) {
             return;
         }
 
@@ -7089,6 +7591,8 @@ impl VeloxState {
                 !m.override_redirect
                     && !m.minimized
                     && !m.show_desktop_hidden
+                    && !m.pending_initial_placement
+                    && !self.is_dialog_or_utility_window(w)
                     && self.output_for_window(w).as_ref() == Some(&target_out)
             })
             .map(|w| {
@@ -7332,6 +7836,9 @@ impl VeloxState {
                 !m.override_redirect
                     && !m.minimized
                     && !m.fullscreen
+                    && !m.pending_initial_placement
+                    && !m.is_dialog_utility
+                    && !self.is_dialog_or_utility_window(w)
                     && self.output_for_window(w).as_ref() == Some(&output)
             })
             .cloned()
@@ -7513,6 +8020,7 @@ impl VeloxState {
             );
             {
                 let mut meta = Self::window_meta_mut(win);
+                Self::clear_minimal_view_state(&mut meta);
                 meta.floating = true;
                 meta.maximized = false;
                 meta.fullscreen = false;
@@ -7539,6 +8047,7 @@ impl VeloxState {
         } else {
             {
                 let mut meta = Self::window_meta_mut(win);
+                Self::clear_minimal_view_state(&mut meta);
                 meta.floating = true;
                 meta.maximized = false;
                 meta.snapped = None;
@@ -7593,6 +8102,7 @@ impl VeloxState {
         let (now_floating, was_expanded) = {
             let mut meta = Self::window_meta_mut(win);
             let was_expanded = meta.fullscreen || meta.maximized || meta.snapped.is_some();
+            Self::clear_minimal_view_state(&mut meta);
             meta.floating = !meta.floating;
             meta.fullscreen = false;
             meta.maximized = false;
@@ -7659,8 +8169,7 @@ impl VeloxState {
             meta.minimized = false;
             meta.show_desktop_hidden = false;
             meta.fullscreen = true;
-            meta.minimal_view = false;
-            meta.minimal_slot_size = (0, 0).into();
+            Self::clear_minimal_view_state(&mut meta);
             meta.last_configured_rect = None;
             meta.restore_clamp_commits = 0;
             meta.unfullscreen_hold_until = None;
@@ -7800,11 +8309,8 @@ impl VeloxState {
         }
         {
             let mut meta = Self::window_meta_mut(win);
-            if meta.minimal_view && meta.minimal_slot_size.w > 0 && meta.minimal_slot_size.h > 0 {
-                // Keep manual toggle only while slot itself was not expanded, otherwise clear.
-                meta.minimal_view = false;
-                meta.minimal_slot_size = (0, 0).into();
-                meta.minimal_card_sig.clear();
+            if meta.minimal_view {
+                Self::clear_minimal_view_state(&mut meta);
                 meta.last_configured_rect = None;
             }
         }
@@ -7884,6 +8390,7 @@ impl VeloxState {
                     )
                 };
                 if is_fs {
+                    Self::clear_minimal_view_state(&mut Self::window_meta_mut(win));
                     self.apply_window_bounds_in_ws(
                         ws_idx,
                         win,
@@ -7891,6 +8398,7 @@ impl VeloxState {
                         (out_geo.size.w, out_geo.size.h),
                     );
                 } else if is_max {
+                    Self::clear_minimal_view_state(&mut Self::window_meta_mut(win));
                     self.apply_window_bounds_in_ws(
                         ws_idx,
                         win,
@@ -8360,6 +8868,7 @@ impl VeloxState {
     }
 
     pub fn save_config_with_feedback(&mut self) {
+        self.sync_portal_file_picker();
         self.notif_svc.apply_config(&self.config);
         self.notif_snap = self.notif_svc.snapshot();
         if self.config.save() {
@@ -8810,17 +9319,7 @@ impl VeloxState {
             }
             UiAction::LaunchQuickFiles => {
                 self.ui.close_popup();
-                let preferred = self.config.files_cmd.clone();
-                if executable_exists(&preferred) {
-                    spawn_detached(&preferred);
-                } else {
-                    for candidate in ["thunar", "dolphin", "cosmic-files", "nautilus", "pcmanfm"] {
-                        if executable_exists(candidate) {
-                            spawn_detached(candidate);
-                            break;
-                        }
-                    }
-                }
+                self.launch_default_files_app();
             }
             UiAction::LaunchQuickBrowser => {
                 self.ui.close_popup();
@@ -8998,6 +9497,13 @@ impl VeloxState {
                 self.display_config_dirty = true;
                 self.save_config_with_feedback();
             }
+            UiAction::ToggleLowLatencyMode => {
+                self.config.low_latency_mode = !self.config.low_latency_mode;
+                self.wake_from_user_input();
+                self.display_config_dirty = true;
+                self.needs_redraw = true;
+                self.save_config_with_feedback();
+            }
             UiAction::CycleIdleRefreshHz => {
                 self.config.idle_refresh_hz = match self.config.idle_refresh_hz {
                     24 => 10,
@@ -9089,8 +9595,9 @@ impl VeloxState {
                 }
             }
             UiAction::CycleFilesApp => {
-                let choices: Vec<&str> = ["thunar", "dolphin", "cosmic-files", "nautilus", "pcmanfm"]
-                    .into_iter()
+                let choices: Vec<&str> = crate::config::SUPPORTED_FILES_APPS
+                    .iter()
+                    .copied()
                     .filter(|c| executable_exists(c))
                     .collect();
                 if !choices.is_empty() {
@@ -9126,6 +9633,10 @@ impl VeloxState {
                 self.relayout_active_workspace();
             }
             UiAction::QuitSession => {
+                self.persist_hardware_if_dirty();
+                if !self.screen_locked {
+                    persist_lock_state_marker(false);
+                }
                 self.notif_svc.shutdown();
                 self.update_watcher.shutdown();
                 self.should_quit = true;
@@ -9343,6 +9854,7 @@ impl VeloxState {
                 }
             }
             UiAction::ApplyBluetoothAudioMode { mac, name, mode } => {
+                self.ui.bt_codec_prompt = None;
                 if matches!(
                     mode.as_str(),
                     "auto" | "mic_audio" | "audio_only" | "mic_only"
@@ -9361,6 +9873,41 @@ impl VeloxState {
                 }
                 self.sys.send(SysCommand::ApplyBluetoothAudioMode { mac, name, mode });
                 self.refresh_system_snapshot();
+                self.needs_redraw = true;
+            }
+            UiAction::PromptBluetoothCodecSwitch(prompt) => {
+                self.ui.bt_codec_prompt = Some(prompt);
+                self.needs_redraw = true;
+            }
+            UiAction::CancelBluetoothCodecSwitch => {
+                self.ui.bt_codec_prompt = None;
+                self.needs_redraw = true;
+            }
+            UiAction::ConfirmBluetoothCodecSwitch => {
+                if let Some(prompt) = self.ui.bt_codec_prompt.take() {
+                    let bt_key = format!("bluez_output.{}", prompt.mac.replace(':', "_"));
+                    let remembered_mode = if prompt.target_is_hfp {
+                        "mic_audio"
+                    } else {
+                        "audio_only"
+                    };
+                    self.config.remember_device_audio_state(
+                        &bt_key,
+                        self.config.saved_volume_pct,
+                        self.config.saved_muted,
+                        Some(remembered_mode),
+                    );
+                    self.save_config_with_feedback();
+                    self.sys.sync_audio_dsp_from_config(&self.config);
+                    self.sys.send(SysCommand::SetBluetoothCodec {
+                        mac: prompt.mac,
+                        name: prompt.device_name,
+                        profile_id: prompt.target_profile_id,
+                        codec_label: prompt.target_codec_label,
+                    });
+                    self.refresh_system_snapshot();
+                    self.needs_redraw = true;
+                }
             }
             UiAction::RespondBluetoothPairing {
                 prompt_id,
@@ -9386,6 +9933,7 @@ impl VeloxState {
                 self.refresh_system_snapshot();
             }
             UiAction::CheckUpdatesNow => {
+                self.manual_update_check_requested = true;
                 self.update_watcher.trigger_check();
                 self.refresh_notifications_and_ui_flags();
             }
@@ -9431,6 +9979,23 @@ impl VeloxState {
             }
             UiAction::ToggleGamePointerLock => {
                 self.config.game_pointer_lock = !self.config.game_pointer_lock;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleMouseAccel => {
+                self.config.mouse_accel_enabled = !self.config.mouse_accel_enabled;
+                self.mouse_config_dirty = true;
+                self.display_config_dirty = true;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleMouseRawInput => {
+                self.config.mouse_raw_input = !self.config.mouse_raw_input;
+                self.mouse_config_dirty = true;
+                self.display_config_dirty = true;
+                self.save_config_with_feedback();
+            }
+            UiAction::ToggleMouseAntiJump => {
+                self.config.mouse_anti_jump = !self.config.mouse_anti_jump;
+                self.mouse_filter.reset_motion();
                 self.save_config_with_feedback();
             }
             UiAction::ToggleFullscreenTaskbarLock => {
@@ -9656,7 +10221,7 @@ impl VeloxState {
             }
             UiAction::ToggleWifi => {
                 self.ui.wifi_password_target = None;
-                self.ui.wifi_password_draft.clear();
+                zeroize_string(&mut self.ui.wifi_password_draft);
                 self.sys.send(SysCommand::ToggleWifi);
             }
             UiAction::ScanWifi => {
@@ -9674,10 +10239,10 @@ impl VeloxState {
                 });
                 if needs_password {
                     self.ui.wifi_password_target = Some(ssid);
-                    self.ui.wifi_password_draft.clear();
+                    zeroize_string(&mut self.ui.wifi_password_draft);
                 } else {
                     self.ui.wifi_password_target = None;
-                    self.ui.wifi_password_draft.clear();
+                    zeroize_string(&mut self.ui.wifi_password_draft);
                     self.sys.send(SysCommand::ConnectWifi {
                         ssid,
                         password: None,
@@ -9695,11 +10260,11 @@ impl VeloxState {
             }
             UiAction::CancelWifiPassword => {
                 self.ui.wifi_password_target = None;
-                self.ui.wifi_password_draft.clear();
+                zeroize_string(&mut self.ui.wifi_password_draft);
             }
             UiAction::DisconnectWifi(ssid) => {
                 self.ui.wifi_password_target = None;
-                self.ui.wifi_password_draft.clear();
+                zeroize_string(&mut self.ui.wifi_password_draft);
                 self.sys.send(SysCommand::DisconnectWifi {
                     ssid: if ssid.is_empty() { None } else { Some(ssid) },
                 });
@@ -9707,13 +10272,23 @@ impl VeloxState {
             UiAction::ForgetWifi(ssid) => {
                 if self.ui.wifi_password_target.as_deref() == Some(ssid.as_str()) {
                     self.ui.wifi_password_target = None;
-                    self.ui.wifi_password_draft.clear();
+                    zeroize_string(&mut self.ui.wifi_password_draft);
                 }
                 self.sys.send(SysCommand::ForgetWifi { ssid });
             }
             UiAction::ToggleBluetooth => {
-                self.sys.send(SysCommand::ToggleBluetooth);
+                if matches!(self.ui.active_popup, ActivePopup::ContextMenu { .. }) {
+                    self.ui.close_popup();
+                }
+                let next_on = !self.sys_snap.bluetooth_on;
+                self.config.saved_bluetooth_enabled = Some(next_on);
+                self.save_config_with_feedback();
+                self.sys.send(SysCommand::SetBluetoothPower {
+                    enabled: next_on,
+                    startup_enforce: false,
+                });
                 self.refresh_system_snapshot();
+                self.needs_redraw = true;
             }
             UiAction::ScanBluetooth => {
                 self.sys.send(SysCommand::ScanBluetooth);
@@ -10281,32 +10856,6 @@ pub fn new_client_data() -> Arc<ClientState> {
     Arc::new(ClientState::default())
 }
 
-pub fn zeroize_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-pub fn zeroize_string(secret: &mut String) {
-    let cap = secret.capacity();
-    if cap == 0 {
-        return;
-    }
-    // Safety: `ptr` points to `cap` exclusively owned heap bytes; clearing length to 0 preserves UTF-8.
-    unsafe {
-        let vec = secret.as_mut_vec();
-        let ptr = vec.as_mut_ptr();
-        for i in 0..cap {
-            std::ptr::write_volatile(ptr.add(i), 0);
-        }
-        vec.set_len(0);
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 fn is_valid_unix_username(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= 64
@@ -10499,7 +11048,7 @@ mod tests {
 
     use super::{
         clamp_rect_to_bounds, fallback_rect_for_usable, resolve_current_username,
-        verify_user_password_with_checker, zeroize_bytes, zeroize_string, WindowMeta,
+        verify_user_password_with_checker, zeroize_bytes, zeroize_string, VeloxState, WindowMeta,
     };
 
     #[test]
@@ -10622,6 +11171,36 @@ mod tests {
             Size::from((500, 400)),
             Size::from((600, 450)),
         ));
+
+        // Maximized, fullscreen, or cleared windows must never remain in Minimal View.
+        let mut meta = super::WindowMeta::default();
+        meta.minimal_view = true;
+        meta.minimal_slot_size = Size::from((910, 1360));
+        assert!(VeloxState::meta_is_minimal_active(&meta, true));
+        meta.maximized = true;
+        assert!(!VeloxState::meta_is_minimal_active(&meta, true));
+        meta.maximized = false;
+        VeloxState::clear_minimal_view_state(&mut meta);
+        assert!(!meta.minimal_view);
+        assert_eq!(meta.minimal_slot_size, Size::from((0, 0)));
+
+        // Expanding from Minimal View on 2560x1440 uses proportional size / client min_size, not 560x400.
+        let usable_1440p = Rectangle::new((0, 0).into(), (2560, 1380).into());
+        let steam_min = Size::from((1012, 600));
+        let expanded_default = VeloxState::compute_minimal_expand_rect(
+            usable_1440p,
+            (100, 100).into(),
+            None,
+            steam_min,
+        );
+        assert!(expanded_default.size.w >= 1600 && expanded_default.size.h >= 900);
+        let restored = VeloxState::compute_minimal_expand_rect(
+            usable_1440p,
+            (100, 100).into(),
+            Some(Rectangle::new((120, 80).into(), (1920, 1120).into())),
+            steam_min,
+        );
+        assert_eq!(restored.size, Size::from((1920, 1120)));
     }
 
     #[test]
@@ -11044,5 +11623,169 @@ mod tests {
         let mut buf = b"hunter2".to_vec();
         zeroize_bytes(&mut buf);
         assert!(buf.iter().all(|&b| b == 0));
+
+        // VT reactivation and IPC command filtering must not clear an active built-in lock.
+        assert!(VeloxState::lock_state_on_vt_activate(true));
+        assert!(!VeloxState::lock_state_on_vt_activate(false));
+        assert!(VeloxState::external_cmd_allowed_while_locked("lock-builtin"));
+        assert!(VeloxState::external_cmd_allowed_while_locked("lock-builtin-warn:timeout"));
+        assert!(!VeloxState::external_cmd_allowed_while_locked("reload-now"));
+        assert!(!VeloxState::external_cmd_allowed_while_locked("confirm-reload"));
+        assert!(!VeloxState::external_cmd_allowed_while_locked("lock-screen"));
+        assert!(!VeloxState::external_cmd_allowed_while_locked("dsp-target:alsa_output.pci"));
+    }
+
+    #[test]
+    fn file_operation_dialogs_and_file_pickers_are_excluded_from_multitasking() {
+        use smithay::utils::Size;
+        use smithay::xwayland::xwm::WmWindowType;
+
+        let usable = Size::from((1920, 1032));
+        let normal_min = Size::from((0, 0));
+        let normal_max = Size::from((0, 0));
+
+        // Thunar / Dolphin copy, move, rename, conflict, and properties windows (even with no parent!)
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "thunar",
+            "File Operation Progress",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "org.kde.dolphin",
+            "Copying — Dolphin",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "org.kde.dolphin",
+            "File Already Exists — Dolphin",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "nautilus",
+            "File Operations",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "org.kde.impl.portal.desktop.kde",
+            "Select File",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "org.freedesktop.impl.portal.desktop.kde",
+            "Open",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "zen-browser",
+            "Save As — Zen Browser",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            true,
+            false,
+            None,
+            "custom-app",
+            "Normal Title",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            Some(WmWindowType::Dialog),
+            "custom-app",
+            "Prompt",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "custom-app",
+            "Small bounded modal",
+            Size::from((360, 200)),
+            Size::from((640, 420)),
+            usable,
+        ));
+
+        // Normal file manager windows, browsers, and emulators remain regular windows for multitasking.
+        assert!(!VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "thunar",
+            "Downloads - Thunar",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(!VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "org.kde.dolphin",
+            "Home — Dolphin",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(!VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "zen-browser",
+            "Copying files on Linux — Zen Browser",
+            normal_min,
+            normal_max,
+            usable,
+        ));
+        assert!(!VeloxState::is_dialog_or_utility_window_parts(
+            false,
+            false,
+            None,
+            "dolphin-emu",
+            "Copying Shader Cache",
+            normal_min,
+            normal_max,
+            usable,
+        ));
     }
 }

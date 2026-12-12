@@ -22,6 +22,7 @@ use smithay::{
             DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType, VrrSupport,
         },
         egl::{EGLContext, EGLDisplay},
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{gles::GlesRenderer, Color32F, ImportDma, Renderer},
         session::{
@@ -34,7 +35,7 @@ use smithay::{
     output::{Mode as WlMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         drm::control::{connector, crtc, Device as ControlDevice, Mode as DrmMode, ModeTypeFlags},
-        input::Libinput,
+        input::{AccelProfile, Device as InputDevice, DeviceCapability, Libinput},
         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1,
         wayland_server::{backend::GlobalId, Display, ListeningSocket},
     },
@@ -129,6 +130,9 @@ struct UdevApp {
     clients: Vec<smithay::reexports::wayland_server::Client>,
     hotplug_recovery_until: Option<Instant>,
     last_policy_reconcile: Instant,
+    input_devices: Vec<InputDevice>,
+    last_housekeeping: Instant,
+    last_telemetry_disk_save: Instant,
 }
 
 crate::delegate_app_xwayland!(UdevApp);
@@ -157,9 +161,16 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
         std::env::set_var("WAYLAND_DISPLAY", &socket_name);
         std::env::set_var("XDG_CURRENT_DESKTOP", "velox");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        std::env::set_var("GTK_USE_PORTAL", "1");
     }
     let _ = std::process::Command::new("dbus-update-activation-environment")
-        .args(["--systemd", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"])
+        .args([
+            "--systemd",
+            "WAYLAND_DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_TYPE",
+            "GTK_USE_PORTAL",
+        ])
         .spawn();
     tracing::info!(%socket_name, %seat_name, "velox-wm (DRM/udev) listening on Wayland socket");
 
@@ -183,7 +194,21 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
         .map_err(|_| "Failed to assign seat to libinput")?;
     let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
 
-    loop_handle.insert_source(libinput_backend, |event, _, app| {
+    loop_handle.insert_source(libinput_backend, |mut event, _, app| {
+        match &mut event {
+            InputEvent::DeviceAdded { device } => {
+                apply_mouse_config_to_device(device, &app.state.config);
+                if !app.input_devices.iter().any(|d| d == device) {
+                    app.input_devices.push(device.clone());
+                }
+                refresh_connected_mouse_names(&app.input_devices, &mut app.state);
+            }
+            InputEvent::DeviceRemoved { device } => {
+                app.input_devices.retain(|d| d != device);
+                refresh_connected_mouse_names(&app.input_devices, &mut app.state);
+            }
+            _ => {}
+        }
         process_input_event(&mut app.state, event);
     })?;
 
@@ -210,7 +235,11 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
             tracing::info!("VT session activated; resuming libinput and resetting DRM compositors");
             app.session_paused = false;
             app.session_resume_until = Some(Instant::now() + Duration::from_secs(3));
-            app.state.screen_locked = false;
+            app.state.screen_locked = VeloxState::lock_state_on_vt_activate(app.state.screen_locked);
+            if app.state.screen_locked {
+                app.state.clear_lock_password_input();
+                app.state.needs_redraw = true;
+            }
             app.state.idle_dim_alpha = 0.0;
             app.state.idle_dim_target = 0.0;
             app.state.idle_highlight_cap = 1.0;
@@ -219,6 +248,9 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
             app.state.idle_dim_stage = IdleDimStage::Active;
             app.state.theater_dim_alpha = 0.0;
             app.state.wake_from_user_input();
+            app.state.ignore_pointer_until = Some(Instant::now() + Duration::from_millis(60));
+            app.state.mouse_filter.reset_motion();
+            app.state.mouse_config_dirty = true;
             let _ = libinput_for_session.resume();
 
             let mut gpu_nodes = Vec::new();
@@ -279,6 +311,9 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
         clients: Vec::new(),
         hotplug_recovery_until: None,
         last_policy_reconcile: Instant::now() - Duration::from_secs(1),
+        input_devices: Vec::new(),
+        last_housekeeping: Instant::now(),
+        last_telemetry_disk_save: Instant::now() - Duration::from_secs(5),
     };
 
     let udev_backend = UdevBackend::new(&seat_name)?;
@@ -458,7 +493,11 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
                     && !surf.dpms_sleeping
                     && (surf.needs_redraw || surf.cursor_dirty || surf.wallpaper_dirty || global_dirty)
                 {
-                    let rem = surf.next_frame_due.saturating_duration_since(now);
+                    let rem = if surf.cursor_dirty || app.state.cursor_dirty {
+                        Duration::ZERO
+                    } else {
+                        surf.next_frame_due.saturating_duration_since(now)
+                    };
                     min_due = Some(min_due.map_or(rem, |cur| cur.min(rem)));
                 } else if surf.pending_client_frame && !surf.pending_vblank && !surf.dpms_sleeping {
                     let rem = surf.next_client_frame_due.saturating_duration_since(now);
@@ -495,8 +534,20 @@ pub fn run_udev() -> Result<bool, Box<dyn std::error::Error>> {
             {
                 app.session_resume_until = None;
             }
-            app.state.refresh_system_snapshot();
-            if app.state.cadence.expire_if_idle() {
+            if app.last_housekeeping.elapsed() >= Duration::from_millis(8)
+                || app.state.display_config_dirty
+            {
+                app.state.refresh_system_snapshot();
+                if app.state.cadence.expire_if_idle() {
+                    app.state.display_config_dirty = true;
+                }
+                app.last_housekeeping = Instant::now();
+            }
+            if app.state.mouse_config_dirty {
+                app.state.mouse_config_dirty = false;
+                for dev in &mut app.input_devices {
+                    apply_mouse_config_to_device(dev, &app.state.config);
+                }
                 app.state.display_config_dirty = true;
             }
             if app.state.display_config_dirty
@@ -1120,10 +1171,63 @@ fn send_surface_frame_callbacks(state: &VeloxState, output: &Output, elapsed: Du
 
 const ACTIVE_CONTENT_WINDOW_SECS: f32 = 2.5;
 
+fn apply_mouse_config_to_device(dev: &mut InputDevice, config: &Config) {
+    if !dev.has_capability(DeviceCapability::Pointer) || !dev.config_accel_is_available() {
+        return;
+    }
+    let is_touchpad = dev.config_tap_finger_count() > 0;
+    if !is_touchpad || config.mouse_raw_input {
+        let profile = if !config.mouse_accel_enabled || config.mouse_raw_input {
+            AccelProfile::Flat
+        } else {
+            AccelProfile::Adaptive
+        };
+        let _ = dev.config_accel_set_profile(profile);
+        let speed = if config.mouse_raw_input {
+            0.0
+        } else {
+            f64::from(config.mouse_sensitivity.clamp(-1.0, 1.0))
+        };
+        let _ = dev.config_accel_set_speed(speed);
+    }
+}
+
+fn refresh_connected_mouse_names(devices: &[InputDevice], state: &mut VeloxState) {
+    let mut names: Vec<String> = Vec::new();
+    for dev in devices {
+        if !dev.has_capability(DeviceCapability::Pointer) || !dev.config_accel_is_available() {
+            continue;
+        }
+        if dev.config_tap_finger_count() > 0 {
+            continue;
+        }
+        let n = dev.name().trim();
+        if !n.is_empty() && !names.iter().any(|existing| existing == n) {
+            names.push(n.to_string());
+        }
+    }
+    if names.is_empty() {
+        for dev in devices {
+            if dev.has_capability(DeviceCapability::Pointer) {
+                let n = dev.name().trim();
+                if !n.is_empty() && !names.iter().any(|existing| existing == n) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+    }
+    if state.mouse_devices != names {
+        state.mouse_devices = names;
+        state.display_config_dirty = true;
+    }
+}
+
 fn is_content_active(state: &VeloxState) -> bool {
-    if state.any_compositor_animating()
+    if state.config.low_latency_mode
+        || state.any_compositor_animating()
         || state.is_pointer_grabbed()
-        || state.last_input_at.elapsed().as_secs_f32() < 1.2
+        || state.cursor_dirty
+        || state.last_input_at.elapsed().as_secs_f32() < 2.2
     {
         return true;
     }
@@ -1306,6 +1410,7 @@ fn reconcile_display_policies(app: &mut UdevApp) {
                 dragging,
                 video_fps,
                 visible_content_active,
+                app.state.config.low_latency_mode,
             );
 
             let want_vrr = plan.use_vrr && vrr_support != VrrSupport::NotSupported;
@@ -1428,10 +1533,37 @@ fn reconcile_display_policies(app: &mut UdevApp) {
         || app.state.display_telemetry.dynamic_power_saved_pct.abs_diff(cur_saved) >= 2
         || app.state.display_telemetry.effective_backlight_pct.abs_diff(cur_bl) >= 2;
 
+    let mouse_battery = app.state.sys_snap.mouse_batteries.first().cloned();
+    let mouse_bat_pct = mouse_battery.as_ref().map(|b| b.pct);
+    let mouse_bat_chg = mouse_battery.as_ref().is_some_and(|b| b.charging);
+    let mouse_bat_model = mouse_battery
+        .map(|b| b.model)
+        .unwrap_or_default();
+    let mouse_poll_hz = app.state.mouse_filter.polling_hz;
+    let mouse_jumps_blocked = app.state.mouse_filter.jumps_blocked;
+    let low_lat = app.state.config.low_latency_mode;
+    let accel_disabled = !app.state.config.mouse_accel_enabled || app.state.config.mouse_raw_input;
+    let raw_active = app.state.config.mouse_raw_input;
+    let mouse_devs = app.state.mouse_devices.clone();
+
+    let mouse_static_changed = app.state.display_telemetry.low_latency_active != low_lat
+        || app.state.display_telemetry.mouse_accel_disabled != accel_disabled
+        || app.state.display_telemetry.mouse_raw_input_active != raw_active
+        || app.state.display_telemetry.mouse_devices != mouse_devs
+        || app.state.display_telemetry.mouse_jumps_blocked != mouse_jumps_blocked
+        || app.state.display_telemetry.mouse_battery_pct != mouse_bat_pct
+        || app.state.display_telemetry.mouse_battery_charging != mouse_bat_chg
+        || app.state.display_telemetry.mouse_battery_model != mouse_bat_model;
+    let mouse_poll_sig_changed =
+        app.state.display_telemetry.mouse_polling_hz.abs_diff(mouse_poll_hz) >= 25
+            && app.last_telemetry_disk_save.elapsed() >= Duration::from_millis(450);
+
     if force_sync
         || app.state.display_telemetry.outputs != telemetry_outputs
         || app.state.display_telemetry.detected_video_fps != video_fps
         || dyn_tele_changed
+        || mouse_static_changed
+        || mouse_poll_sig_changed
     {
         app.state.display_telemetry.outputs = telemetry_outputs;
         app.state.display_telemetry.detected_video_fps = video_fps;
@@ -1442,9 +1574,22 @@ fn reconcile_display_policies(app: &mut UdevApp) {
         app.state.display_telemetry.dynamic_power_saved_pct = cur_saved;
         app.state.display_telemetry.effective_backlight_pct = cur_bl;
         app.state.display_telemetry.idle_dim_stage_label = stage_lbl;
+        app.state.display_telemetry.low_latency_active = low_lat;
+        app.state.display_telemetry.mouse_devices = mouse_devs;
+        app.state.display_telemetry.mouse_polling_hz = mouse_poll_hz;
+        app.state.display_telemetry.mouse_jumps_blocked = mouse_jumps_blocked;
+        app.state.display_telemetry.mouse_accel_disabled = accel_disabled;
+        app.state.display_telemetry.mouse_raw_input_active = raw_active;
+        app.state.display_telemetry.mouse_battery_pct = mouse_bat_pct;
+        app.state.display_telemetry.mouse_battery_charging = mouse_bat_chg;
+        app.state.display_telemetry.mouse_battery_model = mouse_bat_model;
         app.state.display_telemetry.save();
+        app.last_telemetry_disk_save = Instant::now();
         app.state.ui.display_telemetry = app.state.display_telemetry.clone();
         app.state.needs_redraw = true;
+    } else if app.state.display_telemetry.mouse_polling_hz != mouse_poll_hz {
+        app.state.display_telemetry.mouse_polling_hz = mouse_poll_hz;
+        app.state.ui.display_telemetry.mouse_polling_hz = mouse_poll_hz;
     }
 }
 
@@ -1716,13 +1861,15 @@ fn render_crtc(app: &mut UdevApp, node: DrmNode, crtc: crtc::Handle) {
 
     let dt = (now - surf.last_render).as_secs_f32().clamp(0.001, 0.05);
     surf.last_render = now;
-    surf.needs_redraw = false;
+    if !cursor_only {
+        surf.needs_redraw = false;
+        surf.next_frame_due = if effective_render_hz < surf.active_mode.vrefresh() {
+            now + pacing_period(effective_render_hz)
+        } else {
+            now
+        };
+    }
     surf.cursor_dirty = false;
-    surf.next_frame_due = if effective_render_hz < surf.active_mode.vrefresh() {
-        now + pacing_period(effective_render_hz)
-    } else {
-        now
-    };
     let cb_hz = if content_active {
         surf.user_cap_hz
     } else {

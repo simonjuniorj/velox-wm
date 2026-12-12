@@ -1,10 +1,11 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::fs::OpenOptionsExt,
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -25,6 +26,7 @@ use crate::config::{
 use crate::mem_cache::{
     perform_cache_cleanup, prewarm_binaries, read_memory_telemetry, LaunchCache, MemoryTelemetry,
 };
+use crate::updates::{ensure_private_parent_dir, private_runtime_dir, zeroize_bytes, zeroize_string};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SinkHardwareMeta {
@@ -73,6 +75,22 @@ pub struct WifiNetwork {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothCodecOption {
+    pub profile_id: String,
+    pub label: String,
+    pub quality_tier: String,
+    pub is_hfp: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothBatteryPart {
+    pub label: String,
+    pub pct: u8,
+    pub charging: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BluetoothAudioDevice {
     pub mac: String,
     pub name: String,
@@ -83,6 +101,8 @@ pub struct BluetoothAudioDevice {
     pub has_mic: bool,
     pub active_profile: String,
     pub active_mode: String,
+    pub active_codec_label: String,
+    pub available_codecs: Vec<BluetoothCodecOption>,
 }
 
 impl BluetoothAudioDevice {
@@ -102,6 +122,9 @@ pub struct BluetoothDevice {
     pub has_audio: bool,
     pub has_mic: bool,
     pub rssi: Option<i16>,
+    pub battery_pct: Option<u8>,
+    pub battery_parts: Vec<BluetoothBatteryPart>,
+    pub battery_status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +140,14 @@ pub struct BtPairingPrompt {
     pub mac: String,
     pub device_name: String,
     pub kind: BtPairingPromptKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseBatteryInfo {
+    pub model: String,
+    pub pct: u8,
+    pub charging: bool,
+    pub status_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +248,7 @@ pub struct SystemSnapshot {
     pub power_profile: String,
     pub bg_apps: Vec<BgProcess>,
     pub memory: MemoryTelemetry,
+    pub mouse_batteries: Vec<MouseBatteryInfo>,
 }
 
 impl Default for SystemSnapshot {
@@ -281,6 +313,7 @@ impl Default for SystemSnapshot {
             power_profile: "balanced".to_string(),
             bg_apps: Vec::new(),
             memory: MemoryTelemetry::default(),
+            mouse_batteries: Vec::new(),
         }
     }
 }
@@ -406,9 +439,16 @@ pub enum SysCommand {
     },
     MaximizeHardwareDac { sink: Option<String>, sample_rate: u32 },
     ApplyBluetoothAudioMode { mac: String, name: String, mode: String },
+    SetBluetoothCodec {
+        mac: String,
+        name: String,
+        profile_id: String,
+        codec_label: String,
+    },
     RespondBluetoothPairing { prompt_id: u64, accepted: bool, input: Option<String> },
     SetShowSystemProcesses { enabled: bool },
     SetBrightness { pct: u8 },
+    SyncSavedBrightness { pct: u8 },
     SetDynamicBacklight { pct: Option<u8> },
     SetPowerProfile { profile: String },
     ToggleWifi,
@@ -417,6 +457,7 @@ pub enum SysCommand {
     DisconnectWifi { ssid: Option<String> },
     ForgetWifi { ssid: String },
     ToggleBluetooth,
+    SetBluetoothPower { enabled: bool, startup_enforce: bool },
     ScanBluetooth,
     ConnectBluetooth { mac: String },
     DisconnectBluetooth { mac: String },
@@ -540,6 +581,8 @@ impl SystemController {
             cfg.enable_virtual_role_devices,
             cfg.audio_app_role_overrides.clone(),
             true,
+            cfg.saved_brightness_pct,
+            cfg.saved_bluetooth_enabled,
         );
         ctrl.sync_audio_dsp_from_config(cfg);
         ctrl
@@ -557,6 +600,8 @@ impl SystemController {
             cfg.enable_virtual_role_devices,
             cfg.audio_app_role_overrides.clone(),
             false,
+            cfg.saved_brightness_pct,
+            cfg.saved_bluetooth_enabled,
         );
         ctrl.sync_audio_dsp_from_config(cfg);
         ctrl
@@ -599,6 +644,8 @@ impl SystemController {
             virtual_role_devices,
             app_role_overrides,
             true,
+            None,
+            None,
         )
     }
 
@@ -612,7 +659,10 @@ impl SystemController {
         virtual_role_devices: bool,
         app_role_overrides: BTreeMap<String, String>,
         manage_audio_daemons: bool,
+        saved_brightness_pct: Option<u8>,
+        saved_bluetooth_enabled: Option<bool>,
     ) -> Self {
+        let initial_bri = saved_brightness_pct.map(|v| v.clamp(5, 100)).unwrap_or(80);
         let mut init = SystemSnapshot::default();
         init.comms_sink = comms_sink;
         init.media_sink = media_sink;
@@ -621,6 +671,11 @@ impl SystemController {
         init.auto_route_roles = auto_route_roles;
         init.virtual_role_devices = virtual_role_devices;
         init.app_role_overrides = app_role_overrides;
+        init.brightness_pct = initial_bri;
+        init.dynamic_effective_brightness_pct = initial_bri;
+        if let Some(bt_on) = saved_bluetooth_enabled {
+            init.bluetooth_on = bt_on;
+        }
 
         let snapshot = Arc::new(Mutex::new(init));
         let version_atomic = Arc::new(AtomicU64::new(0));
@@ -633,7 +688,18 @@ impl SystemController {
 
         thread::Builder::new()
             .name("velox-sysctrl".to_string())
-            .spawn(move || worker_loop(snap_bg, ver_bg, rx, manage_audio_daemons, pair_bg, tx_bg))
+            .spawn(move || {
+                worker_loop(
+                    snap_bg,
+                    ver_bg,
+                    rx,
+                    manage_audio_daemons,
+                    pair_bg,
+                    tx_bg,
+                    saved_brightness_pct,
+                    saved_bluetooth_enabled,
+                )
+            })
             .ok();
 
         Self {
@@ -675,6 +741,12 @@ impl SystemController {
         if let Some(bri) = cfg.saved_brightness_pct {
             self.send(SysCommand::SetBrightness {
                 pct: bri.clamp(5, 100),
+            });
+        }
+        if let Some(bt_on) = cfg.saved_bluetooth_enabled {
+            self.send(SysCommand::SetBluetoothPower {
+                enabled: bt_on,
+                startup_enforce: true,
             });
         }
         if let Some(ref prof) = cfg.saved_power_profile {
@@ -881,7 +953,7 @@ impl SystemController {
                     }
                     snap.version += 1;
                 }
-                SysCommand::SetBrightness { pct } => {
+                SysCommand::SetBrightness { pct } | SysCommand::SyncSavedBrightness { pct } => {
                     let clamped = (*pct).clamp(5, 100);
                     snap.brightness_pct = clamped;
                     snap.dynamic_effective_brightness_pct = clamped;
@@ -995,13 +1067,20 @@ impl SystemController {
                     snap.resolved_device_profile = resolve_active_profile_id_for_snapshot(&snap);
                     snap.version += 1;
                 }
-                SysCommand::ApplyBluetoothAudioMode { mac, mode, .. } => {
+                SysCommand::ApplyBluetoothAudioMode { mac, name, mode } => {
                     if mode != "keep" {
                         let mac_us = mac.replace(':', "_").to_ascii_lowercase();
                         snap.bt_preferred_modes
                             .insert(canonical_audio_device_key(mac), mode.clone());
                         snap.bt_preferred_modes
                             .insert(format!("bluez_output.{mac_us}"), mode.clone());
+                        let lbl = match mode.as_str() {
+                            "mic_audio" => "Mic + Audio",
+                            "audio_only" => "HD Stereo",
+                            "mic_only" => "Mic Only",
+                            _ => "Auto",
+                        };
+                        snap.bt_status_msg = format!("Switching {name} to {lbl}...");
                     }
                     snap.version += 1;
                 }
@@ -1046,18 +1125,10 @@ impl SystemController {
                 }
                 SysCommand::ToggleBluetooth => {
                     let next_on = !snap.bluetooth_on;
-                    snap.bluetooth_on = next_on;
-                    snap.bt_status_msg = if next_on {
-                        "Turning Bluetooth ON (unblocking rfkill)...".to_string()
-                    } else {
-                        "Turning Bluetooth OFF...".to_string()
-                    };
-                    if !next_on {
-                        snap.bluetooth_connected_device.clear();
-                        snap.bt_devices.clear();
-                        snap.bt_audio_devices.clear();
-                    }
-                    snap.version += 1;
+                    apply_bt_optimistic_snapshot(&mut snap, next_on);
+                }
+                SysCommand::SetBluetoothPower { enabled, .. } => {
+                    apply_bt_optimistic_snapshot(&mut snap, *enabled);
                 }
                 SysCommand::ScanBluetooth => {
                     snap.bt_scanning = true;
@@ -1075,6 +1146,32 @@ impl SystemController {
                 SysCommand::ForgetBluetooth { mac } => {
                     snap.bt_devices.retain(|d| !d.mac.eq_ignore_ascii_case(mac));
                     snap.bt_status_msg = "Removing paired Bluetooth device...".to_string();
+                    snap.version += 1;
+                }
+                SysCommand::SetBluetoothCodec {
+                    mac,
+                    name,
+                    profile_id,
+                    codec_label,
+                } => {
+                    let is_hfp = is_hfp_profile(profile_id);
+                    let next_mode = if is_hfp { "mic_audio" } else { "audio_only" };
+                    let mac_us = mac.replace(':', "_").to_ascii_lowercase();
+                    snap.bt_preferred_modes
+                        .insert(canonical_audio_device_key(mac), next_mode.to_string());
+                    snap.bt_preferred_modes
+                        .insert(format!("bluez_output.{mac_us}"), next_mode.to_string());
+                    for dev in &mut snap.bt_audio_devices {
+                        if dev.mac.eq_ignore_ascii_case(mac) {
+                            dev.active_profile = profile_id.clone();
+                            dev.active_codec_label = codec_label.clone();
+                            dev.active_mode = next_mode.to_string();
+                            for c in &mut dev.available_codecs {
+                                c.active = c.profile_id == *profile_id;
+                            }
+                        }
+                    }
+                    snap.bt_status_msg = format!("Switching {name} codec to {codec_label}...");
                     snap.version += 1;
                 }
                 SysCommand::MediaPlayPause => {
@@ -1290,6 +1387,102 @@ fn pick_fallback_sink_from_history(
         .map(|s| s.name.clone())
 }
 
+fn apply_bt_optimistic_snapshot(snap: &mut SystemSnapshot, next_on: bool) {
+    snap.bluetooth_on = next_on;
+    snap.bt_status_msg = if next_on {
+        "Turning Bluetooth ON (unblocking rfkill)...".to_string()
+    } else {
+        "Turning Bluetooth OFF...".to_string()
+    };
+    if !next_on {
+        snap.bluetooth_connected_device.clear();
+        snap.bt_devices.clear();
+        snap.bt_audio_devices.clear();
+    }
+    snap.version += 1;
+}
+
+/// Reconciles periodic hardware brightness polling (`polled = (pct, supported)`) with
+/// the compositor's current cached brightness and any user/config-restored target.
+/// Returns `(next_pct, supported, should_reapply_target)`.
+pub fn reconcile_polled_brightness(
+    current_pct: u8,
+    explicit_target: Option<u8>,
+    is_sysfs: bool,
+    restore_active: bool,
+    polled: (u8, bool),
+    since_last_apply: Duration,
+) -> (u8, bool, bool) {
+    let fallback = explicit_target.unwrap_or(current_pct).clamp(5, 100);
+    if !polled.1 {
+        // Preserve the user's or saved brightness when DDC/CI or sysfs cannot be read.
+        return (fallback, false, false);
+    }
+    if since_last_apply < Duration::from_secs(6) {
+        return (fallback, true, false);
+    }
+    if let Some(target) = explicit_target.map(|v| v.clamp(5, 100)) {
+        if restore_active && polled.0 != target {
+            // Display finished waking from sleep/boot with stale brightness (e.g. 80%); re-apply target.
+            return (target, true, true);
+        }
+        if !is_sysfs {
+            // External desktop monitors/TVs over DDC/CI frequently ignore or reset VCP 10 (e.g. back to 80%);
+            // never let passive polling clobber the user's explicit brightness setting.
+            return (target, true, false);
+        }
+    }
+    (polled.0.clamp(5, 100), true, false)
+}
+
+fn poll_and_enforce_bt_status(
+    desired_power: Option<bool>,
+    enforce_until: Option<Instant>,
+    now: Instant,
+) -> (bool, String) {
+    let status = query_bluetooth_status();
+    if let (Some(desired), Some(deadline)) = (desired_power, enforce_until) {
+        if now <= deadline && status.0 != desired {
+            return set_bluetooth_power(desired);
+        }
+    }
+    status
+}
+
+fn apply_bluetooth_power_command(
+    snapshot: &Arc<Mutex<SystemSnapshot>>,
+    version_atomic: &Arc<AtomicU64>,
+    explicit_target: Option<bool>,
+    bt_audio_devices: &[BluetoothAudioDevice],
+) -> ((bool, String), Vec<BluetoothDevice>) {
+    let target_on = explicit_target.unwrap_or_else(|| !query_bluetooth_status().0);
+    let (now_on, msg) = set_bluetooth_power(target_on);
+    let (connected_name, bt_devs) = if now_on {
+        let status = query_bluetooth_status();
+        let devs = query_bt_devices(bt_audio_devices);
+        let conn = if status.1.is_empty() {
+            devs.iter()
+                .find(|d| d.connected)
+                .map(|d| d.name.clone())
+                .unwrap_or_default()
+        } else {
+            status.1
+        };
+        (conn, devs)
+    } else {
+        (String::new(), Vec::new())
+    };
+    let mut g = snapshot.lock().unwrap();
+    g.bluetooth_on = now_on;
+    g.bluetooth_connected_device = connected_name.clone();
+    g.bt_devices = bt_devs.clone();
+    g.bt_scanning = false;
+    g.bt_status_msg = msg;
+    g.version = version_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+    ((now_on, connected_name), bt_devs)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     snapshot: Arc<Mutex<SystemSnapshot>>,
     version_atomic: Arc<AtomicU64>,
@@ -1297,6 +1490,8 @@ fn worker_loop(
     manage_audio_daemons: bool,
     pairing: Arc<PairingResponder>,
     tx_self: mpsc::Sender<SysCommand>,
+    saved_brightness_pct: Option<u8>,
+    saved_bluetooth_enabled: Option<bool>,
 ) {
     let mut last_audio_poll = Instant::now() - Duration::from_secs(60);
     let mut last_brightness_poll = Instant::now() - Duration::from_secs(60);
@@ -1306,17 +1501,33 @@ fn worker_loop(
     let mut last_auto_clean = Instant::now() - Duration::from_secs(60);
     let mut last_prewarm = Instant::now() - Duration::from_secs(60);
     let mut cached_audio = SystemSnapshot::default();
-    let mut cached_brightness: (u8, bool) = (80, false);
+    let initial_bri = saved_brightness_pct.map(|v| v.clamp(5, 100));
+    let mut cached_brightness: (u8, bool) = (initial_bri.unwrap_or(80), false);
+    let mut explicit_brightness_target: Option<u8> = initial_bri;
+    let brightness_restore_until: Option<Instant> = if manage_audio_daemons {
+        initial_bri.map(|_| Instant::now() + Duration::from_secs(30))
+    } else {
+        None
+    };
+    let mut brightness_restore_reapplies: u8 = 0;
     let mut dynamic_backlight_target: Option<u8> = None;
-    let mut last_applied_hw_backlight: u8 = 80;
+    let mut last_applied_hw_backlight: u8 = cached_brightness.0;
     let mut last_hw_backlight_apply = Instant::now() - Duration::from_secs(60);
     let mut cached_net = ("Online".to_string(), true);
-    let mut cached_bt = (false, String::new());
+    let mut cached_bt = (saved_bluetooth_enabled.unwrap_or(false), String::new());
+    let mut desired_bt_power: Option<bool> = saved_bluetooth_enabled;
+    let mut bt_startup_enforce_until: Option<Instant> =
+        if manage_audio_daemons && saved_bluetooth_enabled.is_some() {
+            Some(Instant::now() + Duration::from_secs(30))
+        } else {
+            None
+        };
     let mut cached_bt_devices: Vec<BluetoothDevice> = Vec::new();
     let mut cached_bt_audio: Vec<BluetoothAudioDevice> = Vec::new();
     let mut last_bt_dev_poll = Instant::now() - Duration::from_secs(60);
     let mut cached_media: Vec<MediaPlayerInfo> = Vec::new();
     let mut cached_power = "balanced".to_string();
+    let mut cached_mouse_batteries: Vec<MouseBatteryInfo> = Vec::new();
     let mut cached_procs: Vec<BgProcess> = Vec::new();
     let mut cached_mem = read_memory_telemetry();
     let mut auto_clean_mem = true;
@@ -1374,7 +1585,10 @@ fn worker_loop(
         }
 
         let mut latest_brightness: Option<u8> = None;
+        let mut latest_sync_brightness: Option<u8> = None;
         let mut latest_dyn_backlight: Option<Option<u8>> = None;
+        let mut latest_bt_power: Option<(bool, bool)> = None;
+        let mut bt_toggle_count: u8 = 0;
         let mut did_audio_cmd = false;
         let mut did_sys_cmd = false;
         let mut did_proc_cmd = false;
@@ -1395,8 +1609,24 @@ fn worker_loop(
                 SysCommand::SetBrightness { pct } => {
                     latest_brightness = Some(pct.clamp(5, 100));
                 }
+                SysCommand::SyncSavedBrightness { pct } => {
+                    latest_sync_brightness = Some(pct.clamp(5, 100));
+                }
                 SysCommand::SetDynamicBacklight { pct } => {
                     latest_dyn_backlight = Some(pct.map(|v| v.clamp(5, 100)));
+                }
+                SysCommand::SetBluetoothPower {
+                    enabled,
+                    startup_enforce,
+                } => {
+                    latest_bt_power = Some((enabled, startup_enforce));
+                }
+                SysCommand::ToggleBluetooth => {
+                    if let Some((cur, _)) = latest_bt_power {
+                        latest_bt_power = Some((!cur, false));
+                    } else {
+                        bt_toggle_count = bt_toggle_count.wrapping_add(1);
+                    }
                 }
                 SysCommand::SetShowSystemProcesses { .. } => {
                     did_proc_cmd = true;
@@ -1531,6 +1761,60 @@ fn worker_loop(
                             let _ = run_ok("pactl", &["set-default-source", &prev_src]);
                         }
                     }
+                    snapshot.lock().unwrap().bt_status_msg.clear();
+                    did_audio_cmd = true;
+                    did_sys_cmd = true;
+                }
+                SysCommand::SetBluetoothCodec {
+                    mac,
+                    name,
+                    profile_id,
+                    codec_label,
+                } => {
+                    let is_hfp = is_hfp_profile(&profile_id);
+                    if !is_hfp && bt_auto_hfp_mac.as_deref() == Some(mac.as_str()) {
+                        bt_auto_hfp_mac = None;
+                    }
+                    if is_hfp && bt_pre_hfp_default_source.is_none() {
+                        bt_pre_hfp_default_source = pick_non_bt_default_source(
+                            snapshot.lock().unwrap().comms_source.as_deref(),
+                            snapshot.lock().unwrap().media_source.as_deref(),
+                            &cached_audio.sources,
+                        );
+                    }
+                    bt_profile_switch_guard_until =
+                        Some((mac.clone(), Instant::now() + Duration::from_millis(3200)));
+                    let (ok, status_msg, bt_sink, bt_src) =
+                        apply_bluetooth_codec_profile(&mac, &name, &profile_id, &codec_label);
+                    if ok {
+                        if let Some(ref s) = bt_sink {
+                            preferred_hw_sink = Some(s.clone());
+                            last_auto_applied_hw_sig = None;
+                            last_pw_clock_sig = None;
+                        }
+                        if is_hfp {
+                            if let Some(src) = bt_src {
+                                active_bt_mic_source = Some(src);
+                            }
+                        } else {
+                            let was_bt_mic = active_bt_mic_source
+                                .as_ref()
+                                .is_some_and(|s| sink_matches_bt_mac(s, &mac));
+                            if was_bt_mic {
+                                active_bt_mic_source = None;
+                            }
+                            bt_comms_first_seen_at = None;
+                            bt_comms_last_active_at = None;
+                            if let Some(prev_src) = bt_pre_hfp_default_source.take() {
+                                let _ = run_ok("pactl", &["set-default-source", &prev_src]);
+                            }
+                        }
+                    }
+                    {
+                        let mut g = snapshot.lock().unwrap();
+                        g.bt_status_msg = status_msg;
+                        g.version = version_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+                    }
                     did_audio_cmd = true;
                     did_sys_cmd = true;
                 }
@@ -1585,7 +1869,6 @@ fn worker_loop(
                             | SysCommand::ConnectWifi { .. }
                             | SysCommand::DisconnectWifi { .. }
                             | SysCommand::ForgetWifi { .. }
-                            | SysCommand::ToggleBluetooth
                             | SysCommand::ScanBluetooth
                             | SysCommand::ConnectBluetooth { .. }
                             | SysCommand::DisconnectBluetooth { .. }
@@ -1615,12 +1898,49 @@ fn worker_loop(
             }
         }
 
+        let bt_cmd_target = latest_bt_power.map(|(en, enf)| (Some(en), enf)).or_else(|| {
+            if bt_toggle_count % 2 == 1 {
+                Some((None, false))
+            } else {
+                None
+            }
+        });
+        let mut bt_queried_this_tick = false;
+        if let Some((explicit_en, startup_enforce)) = bt_cmd_target {
+            did_sys_cmd = true;
+            let (next_bt, next_devs) = apply_bluetooth_power_command(
+                &snapshot,
+                &version_atomic,
+                explicit_en,
+                cached_bt_audio.as_slice(),
+            );
+            cached_bt = next_bt;
+            cached_bt_devices = next_devs;
+            desired_bt_power = Some(explicit_en.unwrap_or(cached_bt.0));
+            bt_startup_enforce_until = if startup_enforce {
+                Some(Instant::now() + Duration::from_secs(30))
+            } else {
+                None
+            };
+            bt_queried_this_tick = true;
+        }
+        if let Some(pct) = latest_sync_brightness {
+            cached_brightness.0 = pct;
+            explicit_brightness_target = Some(pct);
+            if dynamic_backlight_target.is_none() {
+                last_applied_hw_backlight = pct;
+            }
+        }
         if let Some(pct) = latest_brightness {
             apply_brightness(pct);
             cached_brightness.0 = pct;
+            explicit_brightness_target = Some(pct);
             dynamic_backlight_target = None;
             last_applied_hw_backlight = pct;
             last_hw_backlight_apply = Instant::now();
+            if brightness_restore_until.is_some_and(|dl| Instant::now() <= dl) {
+                brightness_restore_reapplies = 0;
+            }
         }
         if let Some(dyn_opt) = latest_dyn_backlight {
             dynamic_backlight_target = dyn_opt;
@@ -1728,7 +2048,6 @@ fn worker_loop(
         }
         let mut effective_dsp_params = dsp_params;
 
-        let mut bt_queried_this_tick = false;
         let mut target_hw_for_dsp: Option<String> = None;
         if did_audio_cmd || last_audio_poll.elapsed() >= Duration::from_secs(3) {
             cached_audio = query_audio_state(
@@ -1749,14 +2068,33 @@ fn worker_loop(
 
             // Refresh BT controller + card state right BEFORE disconnect/HFP/A2DP checks so we never
             // evaluate HFP/A2DP or BT disconnect transitions on stale bt_audio state.
-            if did_sys_cmd || did_audio_cmd || last_sys_poll.elapsed() >= Duration::from_secs(4) {
-                cached_bt = query_bluetooth_status();
+            let bt_enforce_due = manage_audio_daemons
+                && desired_bt_power.is_some()
+                && bt_startup_enforce_until.is_some_and(|dl| Instant::now() <= dl)
+                && last_sys_poll.elapsed() >= Duration::from_secs(2);
+            if !bt_queried_this_tick
+                && (did_sys_cmd
+                    || did_audio_cmd
+                    || bt_enforce_due
+                    || last_sys_poll.elapsed() >= Duration::from_secs(4))
+            {
+                cached_bt = poll_and_enforce_bt_status(
+                    desired_bt_power,
+                    bt_startup_enforce_until,
+                    Instant::now(),
+                );
                 cached_bt_audio = if cached_bt.0 {
                     query_bt_audio_devices(&cached_audio.sinks, &cached_audio.sources)
                 } else {
                     Vec::new()
                 };
                 bt_queried_this_tick = true;
+            } else if bt_queried_this_tick {
+                cached_bt_audio = if cached_bt.0 {
+                    query_bt_audio_devices(&cached_audio.sinks, &cached_audio.sources)
+                } else {
+                    Vec::new()
+                };
             }
 
             // Detect BT disconnect/connect events immediately
@@ -2433,7 +2771,14 @@ fn worker_loop(
             last_audio_poll = now;
         }
 
-        let brightness_poll_interval = if cached_brightness.1 || backlight_dir().is_some() {
+        let restore_bri_active = manage_audio_daemons
+            && brightness_restore_until.is_some_and(|dl| now <= dl)
+            && explicit_brightness_target.is_some()
+            && brightness_restore_reapplies < 3;
+        let is_sysfs_bl = backlight_dir().is_some();
+        let brightness_poll_interval = if restore_bri_active {
+            Duration::from_secs(4)
+        } else if cached_brightness.1 || is_sysfs_bl {
             Duration::from_secs(20)
         } else {
             // Avoid hammering unsupported HDMI DDC/CI I2C every 20s on external TVs.
@@ -2441,12 +2786,34 @@ fn worker_loop(
         };
         if last_brightness_poll.elapsed() >= brightness_poll_interval {
             if dynamic_backlight_target.is_none() {
-                cached_brightness = query_brightness();
-                last_applied_hw_backlight = cached_brightness.0;
+                let polled = query_brightness();
+                let (next_pct, supported, reapply) = reconcile_polled_brightness(
+                    cached_brightness.0,
+                    explicit_brightness_target,
+                    is_sysfs_bl,
+                    restore_bri_active,
+                    polled,
+                    last_hw_backlight_apply.elapsed(),
+                );
+                if reapply {
+                    apply_brightness(next_pct);
+                    last_hw_backlight_apply = Instant::now();
+                    brightness_restore_reapplies = brightness_restore_reapplies.saturating_add(1);
+                }
+                cached_brightness = (next_pct, supported);
+                last_applied_hw_backlight = next_pct;
             }
             last_brightness_poll = now;
         }
-        if did_sys_cmd || did_audio_cmd || last_sys_poll.elapsed() >= Duration::from_secs(5) {
+        let bt_enforce_active = manage_audio_daemons
+            && desired_bt_power.is_some()
+            && bt_startup_enforce_until.is_some_and(|dl| now <= dl);
+        let sys_poll_interval = if bt_enforce_active {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        if did_sys_cmd || did_audio_cmd || last_sys_poll.elapsed() >= sys_poll_interval {
             cached_net = query_network();
             if did_sys_cmd || snapshot.lock().unwrap().wifi_networks.is_empty() {
                 let scanned = query_wifi_networks(cached_net.1, false);
@@ -2455,7 +2822,8 @@ fn worker_loop(
                 g.wifi_scanning = false;
             }
             if !bt_queried_this_tick {
-                cached_bt = query_bluetooth_status();
+                cached_bt =
+                    poll_and_enforce_bt_status(desired_bt_power, bt_startup_enforce_until, now);
                 cached_bt_audio = if cached_bt.0 {
                     query_bt_audio_devices(&cached_audio.sinks, &cached_audio.sources)
                 } else {
@@ -2543,6 +2911,7 @@ fn worker_loop(
             }
             cached_media = query_mpris_players();
             cached_power = query_power_profile();
+            cached_mouse_batteries = query_mouse_batteries(&cached_bt_devices);
             last_sys_poll = now;
         }
         if did_proc_cmd || last_proc_poll.elapsed() >= Duration::from_secs(3) {
@@ -2685,6 +3054,7 @@ fn worker_loop(
         next.power_profile = cached_power.clone();
         next.bg_apps = cached_procs.clone();
         next.memory = cached_mem.clone();
+        next.mouse_batteries = cached_mouse_batteries.clone();
 
         {
             let mut cur = snapshot.lock().unwrap();
@@ -2924,8 +3294,11 @@ fn run_sys_command(snapshot: &Arc<Mutex<SystemSnapshot>>, cmd: SysCommand) {
             g.wifi_scanning = false;
             g.wifi_status_msg.clear();
         }
-        SysCommand::ConnectWifi { ssid, password } => {
+        SysCommand::ConnectWifi { ssid, mut password } => {
             let err_msg = connect_wifi_network(&ssid, password.as_deref());
+            if let Some(ref mut pw) = password {
+                zeroize_string(pw);
+            }
             let list = query_wifi_networks(true, false);
             let mut g = snapshot.lock().unwrap();
             g.wifi_networks = list;
@@ -2940,33 +3313,13 @@ fn run_sys_command(snapshot: &Arc<Mutex<SystemSnapshot>>, cmd: SysCommand) {
             g.wifi_status_msg.clear();
         }
         SysCommand::ForgetWifi { ssid } => {
-            let _ = run_ok("nmcli", &["connection", "delete", &ssid]);
+            if validate_wifi_ssid(&ssid).is_ok() {
+                let _ = run_ok("nmcli", &["connection", "delete", "id", &ssid]);
+            }
             let list = query_wifi_networks(true, false);
             let mut g = snapshot.lock().unwrap();
             g.wifi_networks = list;
             g.wifi_status_msg.clear();
-        }
-        SysCommand::ToggleBluetooth => {
-            let currently_on = query_bluetooth_status().0;
-            let (now_on, msg) = set_bluetooth_power(!currently_on);
-            let bt_devs = if now_on {
-                let g = snapshot.lock().unwrap();
-                query_bt_devices(&g.bt_audio_devices)
-            } else {
-                Vec::new()
-            };
-            let connected_name = bt_devs
-                .iter()
-                .find(|d| d.connected)
-                .map(|d| d.name.clone())
-                .unwrap_or_default();
-            let mut g = snapshot.lock().unwrap();
-            g.bluetooth_on = now_on;
-            g.bluetooth_connected_device = connected_name;
-            g.bt_devices = bt_devs;
-            g.bt_scanning = false;
-            g.bt_status_msg = msg;
-            g.version += 1;
         }
         SysCommand::ScanBluetooth => {
             if !query_bluetooth_status().0 {
@@ -3055,6 +3408,7 @@ fn run_sys_command(snapshot: &Arc<Mutex<SystemSnapshot>>, cmd: SysCommand) {
         SysCommand::MediaCyclePlayer => {}
         SysCommand::RefreshNow
         | SysCommand::SetBrightness { .. }
+        | SysCommand::SyncSavedBrightness { .. }
         | SysCommand::SetDynamicBacklight { .. }
         | SysCommand::SetAutoRouteRoles { .. }
         | SysCommand::SetShowSystemProcesses { .. }
@@ -3064,6 +3418,9 @@ fn run_sys_command(snapshot: &Arc<Mutex<SystemSnapshot>>, cmd: SysCommand) {
         | SysCommand::SetDisabledAudioLists { .. }
         | SysCommand::SyncDeviceProfiles { .. }
         | SysCommand::MaximizeHardwareDac { .. }
+        | SysCommand::ToggleBluetooth
+        | SysCommand::SetBluetoothPower { .. }
+        | SysCommand::SetBluetoothCodec { .. }
         | SysCommand::AudioTopologyChanged => {}
     }
 }
@@ -3336,6 +3693,7 @@ fn snapshots_materially_differ(a: &SystemSnapshot, b: &SystemSnapshot) -> bool {
         || a.media_players != b.media_players
         || a.active_media_player != b.active_media_player
         || a.power_profile != b.power_profile
+        || a.mouse_batteries != b.mouse_batteries
         || a.bg_apps.len() != b.bg_apps.len()
         || a.memory.used_pct.abs_diff(b.memory.used_pct) >= 3
         || a.memory.swap_used_mb.abs_diff(b.memory.swap_used_mb) >= 16
@@ -4120,6 +4478,46 @@ fn parse_ddcutil_vcp10_brief(out: &str) -> Option<u8> {
     None
 }
 
+pub fn parse_ddcutil_detect_displays(raw: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Display ") {
+            if let Some(num) = rest.split_whitespace().next() {
+                if !num.is_empty()
+                    && num.chars().all(|c| c.is_ascii_digit())
+                    && !ids.iter().any(|existing| existing == num)
+                {
+                    ids.push(num.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn cached_ddcutil_display_ids() -> Vec<String> {
+    static DDC_DISPLAY_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    let lock = DDC_DISPLAY_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((at, ref ids)) = *guard {
+            if !ids.is_empty() && at.elapsed() < Duration::from_secs(60) {
+                return ids.clone();
+            }
+        }
+    }
+    let ids = run_stdout("ddcutil", &["detect", "--brief"])
+        .map(|out| parse_ddcutil_detect_displays(&out))
+        .unwrap_or_default();
+    if !ids.is_empty() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((Instant::now(), ids.clone()));
+        }
+    }
+    ids
+}
+
 fn query_brightness() -> (u8, bool) {
     if let Some(dir) = backlight_dir() {
         if let (Ok(cur), Ok(max)) = (
@@ -4133,15 +4531,27 @@ fn query_brightness() -> (u8, bool) {
             }
         }
     }
-    if let Some(out) = run_stdout("ddcutil", &["getvcp", "10", "--brief"]) {
-        if let Some(pct) = parse_ddcutil_vcp10_brief(&out) {
-            return (pct, true);
+    if crate::apps::executable_exists("ddcutil") {
+        let ids = cached_ddcutil_display_ids();
+        if !ids.is_empty() {
+            for id in &ids {
+                if let Some(out) = run_stdout("ddcutil", &["getvcp", "10", "--brief", "-d", id]) {
+                    if let Some(pct) = parse_ddcutil_vcp10_brief(&out) {
+                        return (pct, true);
+                    }
+                }
+            }
+        } else if let Some(out) = run_stdout("ddcutil", &["getvcp", "10", "--brief"]) {
+            if let Some(pct) = parse_ddcutil_vcp10_brief(&out) {
+                return (pct, true);
+            }
         }
     }
     (80, false)
 }
 
 fn apply_brightness(pct: u8) {
+    let pct = pct.clamp(5, 100);
     if let Some(dir) = backlight_dir() {
         if let Ok(max_str) = fs::read_to_string(dir.join("max_brightness")) {
             if let Ok(max_val) = max_str.trim().parse::<u64>() {
@@ -4154,7 +4564,14 @@ fn apply_brightness(pct: u8) {
     }
     if crate::apps::executable_exists("ddcutil") {
         let val = pct.to_string();
-        let _ = run_ok("ddcutil", &["setvcp", "10", &val, "--noverify"]);
+        let ids = cached_ddcutil_display_ids();
+        if !ids.is_empty() {
+            for id in &ids {
+                let _ = run_ok("ddcutil", &["setvcp", "10", &val, "--noverify", "-d", id]);
+            }
+        } else {
+            let _ = run_ok("ddcutil", &["setvcp", "10", &val, "--noverify"]);
+        }
     }
 }
 
@@ -4307,17 +4724,250 @@ fn query_wifi_networks(wifi_enabled: bool, rescan: bool) -> Vec<WifiNetwork> {
     parse_nmcli_wifi_list(&list_raw, &saved_raw)
 }
 
-fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Option<String> {
-    let output = if let Some(pw) = password.filter(|s| !s.is_empty()) {
-        Command::new("nmcli")
-            .args(["dev", "wifi", "connect", ssid, "password", pw])
-            .output()
+fn validate_wifi_ssid(ssid: &str) -> Result<(), &'static str> {
+    if ssid.is_empty()
+        || ssid.len() > 32
+        || ssid.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("Invalid Wi-Fi network name");
+    }
+    Ok(())
+}
+
+fn validate_wifi_password(pw: &str) -> Result<(), &'static str> {
+    if pw.as_bytes().contains(&0) || pw.contains('\n') || pw.contains('\r') {
+        return Err("Invalid character in Wi-Fi password");
+    }
+    Ok(())
+}
+
+fn determine_wifi_key_mgmt(security: &str) -> &'static str {
+    let low = security.to_ascii_uppercase();
+    if low.contains("WEP") && !low.contains("WPA") && !low.contains("SAE") {
+        "none"
+    } else if low.contains("SAE") && !low.contains("WPA") {
+        "sae"
     } else {
-        match Command::new("nmcli").args(["connection", "up", ssid]).output() {
+        "wpa-psk"
+    }
+}
+
+fn format_nmcli_passwd_line(key_mgmt: &str, pw: &str) -> String {
+    if key_mgmt == "none" {
+        format!("802-11-wireless-security.wep-key0:{pw}\n")
+    } else {
+        format!("802-11-wireless-security.psk:{pw}\n")
+    }
+}
+
+fn has_saved_wifi_connection(saved_raw: &str, ssid: &str) -> bool {
+    for line in saved_raw.lines() {
+        let cols = split_nmcli_terse_fields(line.trim());
+        if cols.len() >= 2 && cols[1] == "802-11-wireless" && cols[0] == ssid {
+            return true;
+        }
+    }
+    false
+}
+
+static NM_PW_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct EphemeralPasswdFile {
+    path: PathBuf,
+}
+
+impl EphemeralPasswdFile {
+    fn create_in(dir: &Path, key_mgmt: &str, pw: &str) -> Result<Self, String> {
+        let euid = unsafe { libc::geteuid() };
+        if !ensure_private_parent_dir(dir, euid) {
+            return Err("Could not prepare private runtime dir for Wi-Fi auth".to_string());
+        }
+        let seq = NM_PW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("velox-nm-pw-{}-{seq}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("Could not create secret passwd-file: {e}"))?;
+        let mut line = format_nmcli_passwd_line(key_mgmt, pw);
+        let write_res = file.write_all(line.as_bytes()).and_then(|_| file.sync_data());
+        zeroize_string(&mut line);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&path);
+            return Err(format!("Failed writing Wi-Fi secret: {e}"));
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for EphemeralPasswdFile {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let len = (meta.len() as usize).clamp(64, 4096);
+                if let Ok(mut f) = OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&self.path)
+                {
+                    let mut zeros = vec![0u8; len];
+                    let _ = f.write_all(&zeros);
+                    let _ = f.sync_data();
+                    zeroize_bytes(&mut zeros);
+                }
+            }
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Option<String> {
+    if let Err(msg) = validate_wifi_ssid(ssid) {
+        return Some(msg.to_string());
+    }
+    let output = if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        if let Err(msg) = validate_wifi_password(pw) {
+            return Some(msg.to_string());
+        }
+        let saved_raw = run_stdout("nmcli", &["-t", "-f", "NAME,TYPE", "connection", "show"])
+            .unwrap_or_default();
+        let has_saved = has_saved_wifi_connection(&saved_raw, ssid);
+        let mut key_mgmt = "wpa-psk";
+        if !has_saved {
+            let scan_raw = run_stdout("nmcli", &["-t", "-f", "SSID,SECURITY", "dev", "wifi", "list"])
+                .unwrap_or_default();
+            for line in scan_raw.lines() {
+                let cols = split_nmcli_terse_fields(line.trim());
+                if cols.len() >= 2 && cols[0] == ssid {
+                    key_mgmt = determine_wifi_key_mgmt(&cols[1]);
+                    break;
+                }
+            }
+            let add_args: Vec<&str> = if key_mgmt == "none" {
+                vec![
+                    "connection",
+                    "add",
+                    "type",
+                    "wifi",
+                    "ifname",
+                    "*",
+                    "con-name",
+                    ssid,
+                    "ssid",
+                    ssid,
+                    "wifi-sec.key-mgmt",
+                    "none",
+                    "wifi-sec.wep-key-type",
+                    "phrase",
+                ]
+            } else {
+                vec![
+                    "connection",
+                    "add",
+                    "type",
+                    "wifi",
+                    "ifname",
+                    "*",
+                    "con-name",
+                    ssid,
+                    "ssid",
+                    ssid,
+                    "wifi-sec.key-mgmt",
+                    key_mgmt,
+                ]
+            };
+            match Command::new("nmcli").args(add_args).output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let short: String = err.chars().take(64).collect();
+                    return Some(if short.is_empty() {
+                        "Failed to create Wi-Fi profile".to_string()
+                    } else {
+                        short
+                    });
+                }
+                Err(_) => return Some("nmcli unavailable".to_string()),
+            }
+        } else {
+            if run_stdout(
+                "nmcli",
+                &[
+                    "-g",
+                    "802-11-wireless-security.key-mgmt",
+                    "connection",
+                    "show",
+                    "id",
+                    ssid,
+                ],
+            )
+            .is_some_and(|km| km.trim().eq_ignore_ascii_case("none"))
+            {
+                key_mgmt = "none";
+                let _ = Command::new("nmcli")
+                    .args(["connection", "modify", "id", ssid, "wifi-sec.wep-key0", ""])
+                    .output();
+            } else {
+                let _ = Command::new("nmcli")
+                    .args(["connection", "modify", "id", ssid, "wifi-sec.psk", ""])
+                    .output();
+            }
+        }
+
+        let pw_file = match EphemeralPasswdFile::create_in(&private_runtime_dir(), key_mgmt, pw) {
+            Ok(f) => f,
+            Err(err) => {
+                if !has_saved {
+                    let _ = run_ok("nmcli", &["connection", "delete", "id", ssid]);
+                }
+                return Some(err);
+            }
+        };
+        let res = Command::new("nmcli")
+            .args([
+                "connection",
+                "up",
+                "id",
+                ssid,
+                "passwd-file",
+                &pw_file.path.to_string_lossy(),
+            ])
+            .output();
+        drop(pw_file);
+        if !has_saved && !res.as_ref().is_ok_and(|o| o.status.success()) {
+            let _ = run_ok("nmcli", &["connection", "delete", "id", ssid]);
+        }
+        res
+    } else {
+        match Command::new("nmcli").args(["connection", "up", "id", ssid]).output() {
             Ok(out) if out.status.success() => Ok(out),
-            _ => Command::new("nmcli")
+            _ if !ssid.starts_with('-') => Command::new("nmcli")
                 .args(["dev", "wifi", "connect", ssid])
                 .output(),
+            _ => {
+                let add_res = Command::new("nmcli")
+                    .args([
+                        "connection",
+                        "add",
+                        "type",
+                        "wifi",
+                        "ifname",
+                        "*",
+                        "con-name",
+                        ssid,
+                        "ssid",
+                        ssid,
+                    ])
+                    .output();
+                match add_res {
+                    Ok(out) if out.status.success() => {
+                        Command::new("nmcli").args(["connection", "up", "id", ssid]).output()
+                    }
+                    other => other,
+                }
+            }
         }
     };
     match output {
@@ -4338,8 +4988,8 @@ fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Option<String> {
 }
 
 fn disconnect_wifi_network(ssid: Option<&str>) {
-    if let Some(id) = ssid.filter(|s| !s.trim().is_empty()) {
-        if run_ok("nmcli", &["connection", "down", id]) {
+    if let Some(id) = ssid.filter(|s| validate_wifi_ssid(s).is_ok()) {
+        if run_ok("nmcli", &["connection", "down", "id", id]) {
             return;
         }
     }
@@ -4489,10 +5139,7 @@ impl VeloxAudioDspManager {
     }
 
     fn runtime_dir() -> PathBuf {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
+        crate::updates::private_runtime_dir()
     }
 
     fn stop_child(&mut self) {
@@ -4511,7 +5158,7 @@ impl VeloxAudioDspManager {
 
     fn cleanup_stale_pid_file(&self) {
         let pid_file = Self::runtime_dir().join("velox-dsp.pid");
-        let Ok(raw) = fs::read_to_string(&pid_file) else {
+        let Some(raw) = crate::updates::read_private_file_to_string(&pid_file, false) else {
             return;
         };
         if let Ok(pid) = raw.trim().parse::<u32>() {
@@ -4617,7 +5264,7 @@ impl VeloxAudioDspManager {
         let rdir = Self::runtime_dir();
         let conf_path = rdir.join("velox-dsp-filter.conf");
         let pid_path = rdir.join("velox-dsp.pid");
-        if fs::write(&conf_path, conf).is_err() {
+        if crate::updates::write_private_file_atomic(&conf_path, conf.as_bytes()).is_err() {
             return false;
         }
 
@@ -4640,7 +5287,10 @@ impl VeloxAudioDspManager {
 
         match cmd.spawn() {
             Ok(ch) => {
-                let _ = fs::write(&pid_path, ch.id().to_string());
+                let _ = crate::updates::write_private_file_atomic(
+                    &pid_path,
+                    ch.id().to_string().as_bytes(),
+                );
                 self.child = Some(ch);
                 self.conf_path = Some(conf_path);
                 self.pid_path = Some(pid_path);
@@ -5174,6 +5824,152 @@ pub fn parse_bluetooth_connected_list(raw: &str) -> Vec<(String, String)> {
     out
 }
 
+fn is_hfp_profile(profile_id: &str) -> bool {
+    let lk = profile_id.to_ascii_lowercase();
+    lk.contains("headset") || lk.contains("hfp") || lk.contains("hsp")
+}
+
+fn format_codec_short_name(raw_codec: &str) -> Option<String> {
+    let low = raw_codec.trim().to_ascii_lowercase().replace('-', "_");
+    match low.as_str() {
+        "ldac" => Some("LDAC".to_string()),
+        "aptx_hd" => Some("aptX HD".to_string()),
+        "aptx_adaptive" => Some("aptX Adaptive".to_string()),
+        "aptx_ll" | "aptx_ll_duplex" => Some("aptX LL".to_string()),
+        "aptx" => Some("aptX".to_string()),
+        "aac" => Some("AAC".to_string()),
+        "sbc_xq" => Some("SBC-XQ".to_string()),
+        "sbc" => Some("SBC".to_string()),
+        "opus_05" | "opus_05_duplex" | "opus_05_51" | "opus_05_71" | "opus_05_pro" | "opus" => {
+            Some("Opus".to_string())
+        }
+        "lc3" => Some("LC3".to_string()),
+        "msbc" => Some("mSBC".to_string()),
+        "cvsd" => Some("CVSD".to_string()),
+        "" => None,
+        other => Some(other.to_ascii_uppercase()),
+    }
+}
+
+fn parse_codec_from_description(desc: &str) -> Option<String> {
+    let low = desc.to_ascii_lowercase();
+    let idx = low.find("codec ")?;
+    let tail = &desc[idx + 6..];
+    let tok: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    format_codec_short_name(&tok)
+}
+
+fn codec_meta_for_profile(profile_id: &str, profile_desc: &str) -> Option<(String, String, bool, u8)> {
+    let lk = profile_id.to_ascii_lowercase();
+    if lk == "off" || lk.is_empty() {
+        return None;
+    }
+    if !lk.contains("a2dp") && !is_hfp_profile(&lk) {
+        return None;
+    }
+    let meta = if lk.contains("ldac") {
+        ("LDAC".to_string(), "Hi-Res · up to 990 kbps".to_string(), false, 1)
+    } else if lk.contains("aptx_hd") || lk.contains("aptx-hd") {
+        ("aptX HD".to_string(), "HD 24-bit · 576 kbps".to_string(), false, 2)
+    } else if lk.contains("aptx_adaptive") || lk.contains("aptx-adaptive") {
+        ("aptX Adaptive".to_string(), "Adaptive · 279-420 kbps".to_string(), false, 3)
+    } else if lk.contains("aptx_ll") || lk.contains("aptx-ll") {
+        ("aptX LL".to_string(), "Low Latency · ~40 ms".to_string(), false, 4)
+    } else if lk.contains("aptx") {
+        ("aptX".to_string(), "Balanced · 352 kbps".to_string(), false, 5)
+    } else if lk.contains("opus") {
+        ("Opus".to_string(), "Low-Latency Opus".to_string(), false, 6)
+    } else if lk.contains("lc3") {
+        ("LC3".to_string(), "LE Audio · Low Power".to_string(), false, 7)
+    } else if lk.contains("aac") {
+        ("AAC".to_string(), "Balanced · 256 kbps".to_string(), false, 8)
+    } else if lk.contains("sbc_xq") || lk.contains("sbc-xq") {
+        ("SBC-XQ".to_string(), "High-Bitrate SBC · 452+ kbps".to_string(), false, 9)
+    } else if lk.ends_with("-sbc") || lk == "a2dp-sink-sbc" || lk.contains("_sbc") {
+        ("SBC".to_string(), "Standard · High Stability".to_string(), false, 10)
+    } else if lk == "a2dp-sink" || lk == "a2dp" || lk == "a2dp-source" {
+        let negotiated = parse_codec_from_description(profile_desc);
+        let lbl = negotiated
+            .as_deref()
+            .map(|c| format!("Auto ({c})"))
+            .unwrap_or_else(|| "Auto A2DP".to_string());
+        (lbl, "Best Auto-Negotiated Stereo".to_string(), false, 0)
+    } else if lk.contains("msbc") {
+        ("mSBC".to_string(), "HD Voice + Mic · 16 kHz".to_string(), true, 20)
+    } else if lk.contains("cvsd") {
+        ("CVSD".to_string(), "Legacy Voice + Mic · 8 kHz".to_string(), true, 21)
+    } else if is_hfp_profile(&lk) {
+        let negotiated = parse_codec_from_description(profile_desc);
+        let lbl = negotiated
+            .as_deref()
+            .map(|c| format!("HFP ({c})"))
+            .unwrap_or_else(|| "HFP Mic+Audio".to_string());
+        (lbl, "Bi-Directional Call + Mic".to_string(), true, 19)
+    } else {
+        (
+            profile_id.to_string(),
+            if profile_desc.is_empty() {
+                "Bluetooth Audio Profile".to_string()
+            } else {
+                profile_desc.to_string()
+            },
+            false,
+            15,
+        )
+    };
+    Some(meta)
+}
+
+/// Explains the real audio/mic/latency/battery impact of switching to `target` before applying it.
+pub fn describe_bt_codec_switch_impact(
+    from_codec: &str,
+    from_is_hfp: bool,
+    target: &BluetoothCodecOption,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push("Audio pauses for ~0.5-1.5s while Bluetooth renegotiates PipeWire.".to_string());
+
+    if from_is_hfp && !target.is_hfp {
+        lines.push("Headset mic will turn OFF (A2DP is playback-only); calls use fallback mic.".to_string());
+    } else if !from_is_hfp && target.is_hfp {
+        lines.push("Headset microphone turns ON, but playback drops to mono voice quality.".to_string());
+    } else if target.is_hfp {
+        lines.push("Keeps headset microphone active and changes only the voice SCO codec.".to_string());
+    } else {
+        lines.push("Keeps high-fidelity stereo output active (headset mic remains off).".to_string());
+    }
+
+    let low_lbl = target.label.to_ascii_lowercase();
+    let low_pid = target.profile_id.to_ascii_lowercase();
+    let tradeoff = if low_lbl.contains("ldac") || low_pid.contains("ldac") {
+        "LDAC (up to 990 kbps): sharpest detail, uses more battery & is distance-sensitive."
+    } else if low_lbl.contains("aptx hd") || low_pid.contains("aptx_hd") {
+        "aptX HD (576 kbps / 24-bit): high fidelity with slightly higher power draw."
+    } else if low_lbl.contains("aptx") || low_pid.contains("aptx") {
+        "aptX (~352 kbps): responsive lower-latency stereo with balanced battery use."
+    } else if low_lbl.contains("opus") || low_pid.contains("opus") {
+        "Opus: ultra-low latency high efficiency when supported by your headset."
+    } else if low_lbl.contains("aac") || low_pid.contains("aac") {
+        "AAC (~256 kbps): smooth balanced clarity, low battery drain & solid stability."
+    } else if low_lbl.contains("sbc-xq") || low_pid.contains("sbc_xq") {
+        "SBC-XQ (452+ kbps): near-HD bitrate upgrade over base SBC across most gear."
+    } else if low_pid.ends_with("-sbc") || low_lbl == "sbc" {
+        "SBC: universal codec with strongest RF range & stability in busy Wi-Fi areas."
+    } else if low_lbl.contains("msbc") || low_pid.contains("msbc") {
+        "mSBC (16 kHz): clearest wideband voice for Discord, Meet, and calls."
+    } else if low_lbl.contains("cvsd") || low_pid.contains("cvsd") {
+        "CVSD (8 kHz): legacy narrowband voice fallback if mSBC crackles or drops."
+    } else {
+        "Uses PipeWire's automatic best negotiated Bluetooth transport codec."
+    };
+    let _ = from_codec;
+    lines.push(tradeoff.to_string());
+    lines
+}
+
 pub fn parse_bt_audio_devices_from_data(
     btctl_raw: &str,
     cards_json: &str,
@@ -5202,9 +5998,19 @@ pub fn parse_bt_audio_devices_from_data(
             .and_then(|c| c.get("active_profile").and_then(|v| v.as_str()))
             .unwrap_or("")
             .to_string();
+        let prop_codec = card
+            .and_then(|c| c.get("properties"))
+            .and_then(|p| {
+                p.get("api.bluez5.codec")
+                    .or_else(|| p.get("bluetooth.codec"))
+                    .and_then(|v| v.as_str())
+            })
+            .and_then(format_codec_short_name);
 
         let mut card_has_a2dp = false;
         let mut card_has_hfp = false;
+        let mut ranked_codecs: Vec<(u8, BluetoothCodecOption)> = Vec::new();
+        let mut active_desc = String::new();
         if let Some(Value::Object(profiles)) = card.and_then(|c| c.get("profiles")) {
             for (k, pval) in profiles {
                 let avail = pval
@@ -5214,15 +6020,54 @@ pub fn parse_bt_audio_devices_from_data(
                 if !avail {
                     continue;
                 }
+                let pdesc = pval
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if k == &active_profile {
+                    active_desc = pdesc.to_string();
+                }
                 let lk = k.to_ascii_lowercase();
                 if lk.contains("a2dp") {
                     card_has_a2dp = true;
                 }
-                if lk.contains("headset") || lk.contains("hfp") || lk.contains("hsp") {
+                if is_hfp_profile(&lk) {
                     card_has_hfp = true;
+                }
+                if let Some((label, quality_tier, is_hfp, rank)) = codec_meta_for_profile(k, pdesc) {
+                    ranked_codecs.push((
+                        rank,
+                        BluetoothCodecOption {
+                            profile_id: k.clone(),
+                            label,
+                            quality_tier,
+                            is_hfp,
+                            active: k == &active_profile,
+                        },
+                    ));
                 }
             }
         }
+        ranked_codecs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.label.cmp(&b.1.label)));
+        let available_codecs: Vec<BluetoothCodecOption> =
+            ranked_codecs.into_iter().map(|(_, c)| c).collect();
+
+        let active_codec_label = prop_codec
+            .or_else(|| parse_codec_from_description(&active_desc))
+            .or_else(|| {
+                available_codecs
+                    .iter()
+                    .find(|c| c.active)
+                    .map(|c| c.label.clone())
+            })
+            .or_else(|| {
+                if active_profile.is_empty() {
+                    None
+                } else {
+                    codec_meta_for_profile(&active_profile, &active_desc).map(|(l, _, _, _)| l)
+                }
+            })
+            .unwrap_or_default();
 
         let sink = sinks.iter().find(|s| {
             let un = s.name.to_ascii_uppercase();
@@ -5259,6 +6104,8 @@ pub fn parse_bt_audio_devices_from_data(
             has_mic,
             active_profile,
             active_mode,
+            active_codec_label,
+            available_codecs,
         });
     }
     out
@@ -5362,6 +6209,17 @@ fn apply_bluetooth_audio_mode(
 
     let need_sink = matches!(mode, "mic_audio" | "audio_only");
     let need_src = matches!(mode, "mic_audio" | "mic_only");
+    let (activated_sink, activated_source) = wait_and_activate_bt_nodes(mac, need_sink, need_src);
+    (activated_sink, activated_source)
+}
+
+fn wait_and_activate_bt_nodes(
+    mac: &str,
+    need_sink: bool,
+    need_src: bool,
+) -> (Option<String>, Option<String>) {
+    let mac_us = mac.replace(':', "_").to_ascii_uppercase();
+    let mac_colon = mac.to_ascii_uppercase();
     let mut matched_sink: Option<AudioDevice> = None;
     let mut matched_source: Option<AudioDevice> = None;
 
@@ -5437,6 +6295,51 @@ fn apply_bluetooth_audio_mode(
         }
     }
     (activated_sink, activated_source)
+}
+
+fn apply_bluetooth_codec_profile(
+    mac: &str,
+    name: &str,
+    profile_id: &str,
+    codec_label: &str,
+) -> (bool, String, Option<String>, Option<String>) {
+    let cards_json = run_stdout("pactl", &["-f", "json", "list", "cards"]).unwrap_or_default();
+    let mac_us = mac.replace(':', "_").to_ascii_uppercase();
+    let mac_colon = mac.to_ascii_uppercase();
+    let cards: Vec<Value> = serde_json::from_str::<Vec<Value>>(&cards_json).unwrap_or_default();
+    let Some(cname) = cards
+        .iter()
+        .find_map(|c| {
+            let cname = c.get("name").and_then(|v| v.as_str())?;
+            let up = cname.to_ascii_uppercase();
+            (up.contains(&mac_us) || up.contains(&mac_colon)).then(|| cname.to_string())
+        })
+    else {
+        return (
+            false,
+            format!("No PipeWire audio card found for {name}"),
+            None,
+            None,
+        );
+    };
+
+    if !run_ok("pactl", &["set-card-profile", &cname, profile_id]) {
+        return (
+            false,
+            format!("{name} rejected codec {codec_label}"),
+            None,
+            None,
+        );
+    }
+
+    let need_src = is_hfp_profile(profile_id);
+    let (sink, src) = wait_and_activate_bt_nodes(mac, true, need_src);
+    (
+        true,
+        format!("{name} codec set to {codec_label}"),
+        sink,
+        src,
+    )
 }
 
 pub fn parse_rfkill_bluetooth_state(raw: &str) -> (Vec<String>, bool, bool) {
@@ -5528,13 +6431,13 @@ fn bluez_set_powered_dbus(enable: bool) -> bool {
 fn set_bluetooth_power(enable: bool) -> (bool, String) {
     if !enable {
         let _ = run_ok("bluetoothctl", &["power", "off"]);
-        thread::sleep(Duration::from_millis(80));
         if query_bluetooth_status().0 {
             let _ = bluez_set_powered_dbus(false);
             thread::sleep(Duration::from_millis(80));
         }
+        // Soft-block via rfkill so BlueZ AutoEnable=true or late USB adapter init cannot turn it back on.
+        let _ = run_ok("rfkill", &["block", "bluetooth"]);
         if query_bluetooth_status().0 {
-            let _ = run_ok("rfkill", &["block", "bluetooth"]);
             thread::sleep(Duration::from_millis(80));
         }
         let now_on = query_bluetooth_status().0;
@@ -5628,6 +6531,9 @@ pub fn parse_bluetooth_devices_list(
             has_audio: audio.is_some_and(|a| a.has_audio),
             has_mic: audio.is_some_and(|a| a.has_mic),
             rssi: None,
+            battery_pct: None,
+            battery_parts: Vec::new(),
+            battery_status: String::new(),
         });
         entry.paired |= paired;
         entry.connected |= connected;
@@ -5681,17 +6587,598 @@ pub fn parse_bluez_info_rssi(info_raw: &str) -> Option<i16> {
     None
 }
 
+/// Parses battery percentage from `bluetoothctl info <mac>` (`Battery Percentage: 0x5a (90)`).
+pub fn parse_bluez_info_battery(info_raw: &str) -> Option<u8> {
+    for line in info_raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Battery Percentage:") {
+            let val_s = rest.trim();
+            if let (Some(l), Some(r)) = (val_s.rfind('('), val_s.rfind(')')) {
+                if let Ok(v) = val_s[l + 1..r].trim().parse::<u16>() {
+                    return Some(v.min(100) as u8);
+                }
+            }
+            if let Some(tok) = val_s.split_whitespace().next() {
+                if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                    if let Ok(v) = u16::from_str_radix(hex, 16) {
+                        return Some(v.min(100) as u8);
+                    }
+                } else if let Ok(v) = tok.parse::<u16>() {
+                    return Some(v.min(100) as u8);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedBtBatterySample {
+    pub mac: Option<String>,
+    pub model_hint: String,
+    pub part_label: String,
+    pub pct: u8,
+    pub charging: bool,
+    pub status_text: String,
+}
+
+fn normalize_mac_key(raw: &str) -> Option<String> {
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if hex.len() == 12 {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+fn extract_mac_from_text(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 17 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 17 {
+        let slice = &text[i..i + 17];
+        let mut ok = true;
+        let mut sep: Option<u8> = None;
+        for (idx, b) in slice.bytes().enumerate() {
+            if idx % 3 == 2 {
+                if b == b':' || b == b'_' || b == b'-' {
+                    if let Some(s) = sep {
+                        if s != b {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        sep = Some(b);
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else if !b.is_ascii_hexdigit() {
+                ok = false;
+                break;
+            }
+        }
+        if ok && sep.is_some() {
+            return normalize_mac_key(slice);
+        }
+    }
+    None
+}
+
+fn infer_battery_part_label(hints: &[&str]) -> String {
+    let combined = hints.join(" ").to_ascii_lowercase();
+    if combined.contains("case") || combined.contains("cradle") || combined.contains("dock") {
+        "Case".to_string()
+    } else if combined.contains("left")
+        || combined.contains("_l_")
+        || combined.ends_with("_l")
+        || combined.contains("bud l")
+        || combined.contains("earbud l")
+    {
+        "Left".to_string()
+    } else if combined.contains("right")
+        || combined.contains("_r_")
+        || combined.ends_with("_r")
+        || combined.contains("bud r")
+        || combined.contains("earbud r")
+    {
+        "Right".to_string()
+    } else {
+        "Battery".to_string()
+    }
+}
+
+/// Parses `upower -d` output to capture Bluetooth headset, earbud (L/R/Case), mouse, keyboard,
+/// and controller batteries alongside BlueZ `Battery1`.
+pub fn parse_upower_bt_batteries(raw: &str) -> Vec<ParsedBtBatterySample> {
+    let mut out = Vec::new();
+    let mut cur_dev = String::new();
+    let mut cur_native = String::new();
+    let mut cur_model = String::new();
+    let mut cur_serial = String::new();
+    let mut cur_state = String::new();
+    let mut cur_pct: Option<u8> = None;
+    let mut in_block = false;
+
+    let flush = |out: &mut Vec<ParsedBtBatterySample>,
+                 dev: &str,
+                 native: &str,
+                 model: &str,
+                 serial: &str,
+                 state: &str,
+                 pct_opt: Option<u8>| {
+        let Some(pct) = pct_opt else {
+            return;
+        };
+        let dev_low = dev.to_ascii_lowercase();
+        let nat_low = native.to_ascii_lowercase();
+        if dev_low.contains("displaydevice")
+            || dev_low.contains("line_power")
+            || nat_low.starts_with("bat")
+            || nat_low == "ac"
+            || nat_low.starts_with("acad")
+        {
+            return;
+        }
+        let mac = normalize_mac_key(serial)
+            .or_else(|| extract_mac_from_text(dev))
+            .or_else(|| extract_mac_from_text(native));
+        let is_bt = mac.is_some()
+            || dev_low.contains("bluez")
+            || dev_low.contains("headset")
+            || dev_low.contains("headphones")
+            || nat_low.contains("bluez")
+            || nat_low.contains("hid");
+        if !is_bt {
+            return;
+        }
+        let st_low = state.trim().to_ascii_lowercase();
+        let charging = st_low.contains("charging") && !st_low.contains("discharging");
+        let status_text = if charging {
+            "Charging".to_string()
+        } else if st_low.contains("fully-charged") {
+            "Full".to_string()
+        } else {
+            String::new()
+        };
+        out.push(ParsedBtBatterySample {
+            mac,
+            model_hint: model.trim().to_string(),
+            part_label: infer_battery_part_label(&[dev, native, model]),
+            pct,
+            charging,
+            status_text,
+        });
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(dev_path) = trimmed.strip_prefix("Device:") {
+            if in_block {
+                flush(
+                    &mut out,
+                    &cur_dev,
+                    &cur_native,
+                    &cur_model,
+                    &cur_serial,
+                    &cur_state,
+                    cur_pct,
+                );
+            }
+            in_block = true;
+            cur_dev = dev_path.trim().to_string();
+            cur_native.clear();
+            cur_model.clear();
+            cur_serial.clear();
+            cur_state.clear();
+            cur_pct = None;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("native-path:") {
+            cur_native = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("model:") {
+            cur_model = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("serial:") {
+            cur_serial = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("state:") {
+            cur_state = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("percentage:") {
+            let num_s = v.trim().trim_end_matches('%').trim();
+            if let Ok(f) = num_s.parse::<f32>() {
+                cur_pct = Some(f.round().clamp(0.0, 100.0) as u8);
+            }
+        }
+    }
+    if in_block {
+        flush(
+            &mut out,
+            &cur_dev,
+            &cur_native,
+            &cur_model,
+            &cur_serial,
+            &cur_state,
+            cur_pct,
+        );
+    }
+    out
+}
+
+fn query_sysfs_bt_batteries() -> Vec<ParsedBtBatterySample> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let dir = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        let low = name.to_ascii_lowercase();
+        let scope = fs::read_to_string(dir.join("scope")).unwrap_or_default();
+        let serial = fs::read_to_string(dir.join("serial_number")).unwrap_or_default();
+        let model = fs::read_to_string(dir.join("model_name")).unwrap_or_default();
+        let dev_uevent = fs::read_to_string(dir.join("device/uevent")).unwrap_or_default();
+        let mac = normalize_mac_key(&serial)
+            .or_else(|| extract_mac_from_text(&name))
+            .or_else(|| extract_mac_from_text(&dev_uevent));
+        let is_bt = mac.is_some()
+            || low.contains("bluez")
+            || (scope.trim().eq_ignore_ascii_case("Device")
+                && (dev_uevent.to_ascii_lowercase().contains("bluetooth")
+                    || dev_uevent.to_ascii_lowercase().contains("hid")));
+        if !is_bt {
+            continue;
+        }
+        let Ok(cap_raw) = fs::read_to_string(dir.join("capacity")) else {
+            continue;
+        };
+        let Ok(pct) = cap_raw.trim().parse::<u16>() else {
+            continue;
+        };
+        let status_raw = fs::read_to_string(dir.join("status")).unwrap_or_default();
+        let st_low = status_raw.trim().to_ascii_lowercase();
+        let charging = st_low == "charging";
+        let status_text = if charging {
+            "Charging".to_string()
+        } else if st_low == "full" {
+            "Full".to_string()
+        } else {
+            String::new()
+        };
+        out.push(ParsedBtBatterySample {
+            mac,
+            model_hint: model.trim().to_string(),
+            part_label: infer_battery_part_label(&[&name, &model, &dev_uevent]),
+            pct: pct.min(100) as u8,
+            charging,
+            status_text,
+        });
+    }
+    out
+}
+
+fn is_mouse_battery_hint(dev_low: &str, nat_low: &str, model_low: &str, uevent_low: &str) -> bool {
+    let blocked = dev_low.contains("keyboard")
+        || model_low.contains("keyboard")
+        || dev_low.contains("headset")
+        || dev_low.contains("headphones")
+        || model_low.contains("headset")
+        || model_low.contains("controller");
+    if blocked {
+        return false;
+    }
+    dev_low.contains("/mouse")
+        || dev_low.contains("mouse_")
+        || dev_low.contains("gaming_input")
+        || nat_low.contains("hidpp_battery")
+        || nat_low.contains("mouse")
+        || model_low.contains("mouse")
+        || uevent_low.contains("mouse")
+}
+
+/// Parses `upower -d` output for directly connected wireless/wired mouse batteries
+/// (e.g. Logitech Lightspeed `hidpp_battery`, Razer, Pulsar, Keychron, or BT mice).
+pub fn parse_upower_mouse_batteries(raw: &str) -> Vec<MouseBatteryInfo> {
+    let mut out = Vec::new();
+    let mut cur_dev = String::new();
+    let mut cur_native = String::new();
+    let mut cur_model = String::new();
+    let mut cur_state = String::new();
+    let mut cur_pct: Option<u8> = None;
+    let mut has_mouse_section = false;
+    let mut in_block = false;
+
+    let flush = |out: &mut Vec<MouseBatteryInfo>,
+                 dev: &str,
+                 native: &str,
+                 model: &str,
+                 state: &str,
+                 pct_opt: Option<u8>,
+                 mouse_sec: bool| {
+        let Some(pct) = pct_opt else {
+            return;
+        };
+        let dev_low = dev.to_ascii_lowercase();
+        let nat_low = native.to_ascii_lowercase();
+        let model_low = model.to_ascii_lowercase();
+        if dev_low.contains("displaydevice")
+            || dev_low.contains("line_power")
+            || nat_low.starts_with("bat")
+            || nat_low == "ac"
+            || nat_low.starts_with("acad")
+        {
+            return;
+        }
+        if !mouse_sec && !is_mouse_battery_hint(&dev_low, &nat_low, &model_low, "") {
+            return;
+        }
+        let st_low = state.trim().to_ascii_lowercase();
+        let charging = st_low.contains("charging") && !st_low.contains("discharging");
+        let status_text = if charging {
+            "Charging".to_string()
+        } else if st_low.contains("fully-charged") {
+            "Full".to_string()
+        } else {
+            "Discharging".to_string()
+        };
+        let label = if !model.trim().is_empty() {
+            model.trim().to_string()
+        } else {
+            native.trim().to_string()
+        };
+        out.push(MouseBatteryInfo {
+            model: label,
+            pct,
+            charging,
+            status_text,
+        });
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(dev_path) = trimmed.strip_prefix("Device:") {
+            if in_block {
+                flush(
+                    &mut out,
+                    &cur_dev,
+                    &cur_native,
+                    &cur_model,
+                    &cur_state,
+                    cur_pct,
+                    has_mouse_section,
+                );
+            }
+            in_block = true;
+            cur_dev = dev_path.trim().to_string();
+            cur_native.clear();
+            cur_model.clear();
+            cur_state.clear();
+            cur_pct = None;
+            has_mouse_section = false;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        if trimmed == "mouse" || trimmed == "gaming-input" {
+            has_mouse_section = true;
+        } else if let Some(v) = trimmed.strip_prefix("native-path:") {
+            cur_native = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("model:") {
+            cur_model = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("state:") {
+            cur_state = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("percentage:") {
+            let num_s = v.trim().trim_end_matches('%').trim();
+            if let Ok(f) = num_s.parse::<f32>() {
+                cur_pct = Some(f.round().clamp(0.0, 100.0) as u8);
+            }
+        }
+    }
+    if in_block {
+        flush(
+            &mut out,
+            &cur_dev,
+            &cur_native,
+            &cur_model,
+            &cur_state,
+            cur_pct,
+            has_mouse_section,
+        );
+    }
+    out
+}
+
+fn query_mouse_batteries(bt_devices: &[BluetoothDevice]) -> Vec<MouseBatteryInfo> {
+    let mut out = if let Some(up_raw) = run_stdout("upower", &["-d"]) {
+        parse_upower_mouse_batteries(&up_raw)
+    } else {
+        Vec::new()
+    };
+
+    if out.is_empty() {
+        if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+            for ent in entries.flatten() {
+                let dir = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                let scope = fs::read_to_string(dir.join("scope")).unwrap_or_default();
+                if !scope.trim().eq_ignore_ascii_case("Device") {
+                    continue;
+                }
+                let model = fs::read_to_string(dir.join("model_name")).unwrap_or_default();
+                let dev_uevent = fs::read_to_string(dir.join("device/uevent")).unwrap_or_default();
+                if !is_mouse_battery_hint(
+                    &name.to_ascii_lowercase(),
+                    &name.to_ascii_lowercase(),
+                    &model.to_ascii_lowercase(),
+                    &dev_uevent.to_ascii_lowercase(),
+                ) {
+                    continue;
+                }
+                let Ok(cap_raw) = fs::read_to_string(dir.join("capacity")) else {
+                    continue;
+                };
+                let Ok(pct) = cap_raw.trim().parse::<u16>() else {
+                    continue;
+                };
+                let status_raw = fs::read_to_string(dir.join("status")).unwrap_or_default();
+                let st_low = status_raw.trim().to_ascii_lowercase();
+                let charging = st_low == "charging";
+                let label = if !model.trim().is_empty() {
+                    model.trim().to_string()
+                } else {
+                    name
+                };
+                out.push(MouseBatteryInfo {
+                    model: label,
+                    pct: pct.min(100) as u8,
+                    charging,
+                    status_text: if charging {
+                        "Charging".to_string()
+                    } else {
+                        "Discharging".to_string()
+                    },
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        for dev in bt_devices
+            .iter()
+            .filter(|d| d.connected && !d.has_audio && !d.has_mic)
+        {
+            let nl = dev.name.to_ascii_lowercase();
+            if !is_mouse_battery_hint("", "", &nl, "") {
+                continue;
+            }
+            if let Some(pct) = dev.battery_pct {
+                out.push(MouseBatteryInfo {
+                    model: dev.name.clone(),
+                    pct,
+                    charging: dev.battery_status.eq_ignore_ascii_case("charging"),
+                    status_text: if dev.battery_status.is_empty() {
+                        "Connected".to_string()
+                    } else {
+                        dev.battery_status.clone()
+                    },
+                });
+            }
+        }
+    }
+
+    out
+}
+
+/// Merges UPower / sysfs multi-part battery telemetry with BlueZ device entries cleanly.
+pub fn merge_bt_device_batteries(
+    devs: &mut [BluetoothDevice],
+    samples: &[ParsedBtBatterySample],
+) {
+    let connected_count = devs.iter().filter(|d| d.connected).count();
+    for dev in devs.iter_mut() {
+        let dev_mac_key = normalize_mac_key(&dev.mac);
+        let dev_name_low = dev.name.trim().to_ascii_lowercase();
+        let mut matched: Vec<&ParsedBtBatterySample> = samples
+            .iter()
+            .filter(|s| {
+                if let (Some(sm), Some(dm)) = (&s.mac, &dev_mac_key) {
+                    return sm == dm;
+                }
+                if !dev.connected {
+                    return false;
+                }
+                let mh = s.model_hint.trim().to_ascii_lowercase();
+                !mh.is_empty()
+                    && !dev_name_low.is_empty()
+                    && (mh == dev_name_low
+                        || (connected_count == 1
+                            && (mh.contains(&dev_name_low) || dev_name_low.contains(&mh))))
+            })
+            .collect();
+
+        if let Some(bluez_pct) = dev.battery_pct {
+            if dev.battery_parts.is_empty() {
+                dev.battery_parts.push(BluetoothBatteryPart {
+                    label: "Battery".to_string(),
+                    pct: bluez_pct,
+                    charging: dev.battery_status.eq_ignore_ascii_case("charging"),
+                });
+            }
+        }
+
+        if !matched.is_empty() {
+            let has_named_subparts = matched.iter().any(|s| s.part_label != "Battery");
+            if has_named_subparts {
+                dev.battery_parts.retain(|p| p.label != "Battery");
+            }
+            for s in matched.drain(..) {
+                if has_named_subparts && s.part_label == "Battery" {
+                    continue;
+                }
+                if let Some(existing) = dev.battery_parts.iter_mut().find(|p| p.label == s.part_label) {
+                    existing.pct = s.pct;
+                    existing.charging |= s.charging;
+                } else {
+                    dev.battery_parts.push(BluetoothBatteryPart {
+                        label: s.part_label.clone(),
+                        pct: s.pct,
+                        charging: s.charging,
+                    });
+                }
+                if dev.battery_status.is_empty() && !s.status_text.is_empty() {
+                    dev.battery_status = s.status_text.clone();
+                }
+            }
+        }
+
+        let rank_part = |lbl: &str| match lbl {
+            "Left" => 0u8,
+            "Right" => 1,
+            "Battery" => 2,
+            "Case" => 3,
+            _ => 4,
+        };
+        dev.battery_parts
+            .sort_by(|a, b| rank_part(&a.label).cmp(&rank_part(&b.label)).then_with(|| a.label.cmp(&b.label)));
+
+        if let Some(primary) = dev
+            .battery_parts
+            .iter()
+            .filter(|p| p.label != "Case")
+            .map(|p| p.pct)
+            .min()
+            .or_else(|| dev.battery_parts.first().map(|p| p.pct))
+        {
+            dev.battery_pct = Some(primary);
+        }
+    }
+}
+
 /// Parses BlueZ `ObjectManager.GetManagedObjects` GVariant output to obtain live device RSSI,
-/// audio capabilities, paired status, and connection state in one non-blocking IPC call.
+/// audio capabilities, `Battery1` level, paired status, and connection state in one IPC call.
 pub fn parse_bluez_managed_objects(
     raw: &str,
     bt_audio: &[BluetoothAudioDevice],
 ) -> Vec<BluetoothDevice> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    let marker = "'org.bluez.Device1': ";
+    let marker = "objectpath '/org/bluez/";
     while let Some(pos) = raw[cursor..].find(marker) {
-        let start = cursor + pos + marker.len();
+        let path_start = cursor + pos + "objectpath '".len();
+        let Some(path_end_rel) = raw[path_start..].find("': ") else {
+            cursor = path_start;
+            continue;
+        };
+        let obj_path = &raw[path_start..path_start + path_end_rel];
+        let start = path_start + path_end_rel + "': ".len();
         if !raw[start..].starts_with('{') {
             cursor = start;
             continue;
@@ -5729,20 +7216,23 @@ pub fn parse_bluez_managed_objects(
         if end <= start {
             break;
         }
-        let block = &raw[start..end];
+        let obj_block = &raw[start..end];
         cursor = end;
+        if !obj_path.contains("/dev_") || !obj_block.contains("'org.bluez.Device1'") {
+            continue;
+        }
 
-        let extract_str = |key: &str| -> Option<String> {
+        let extract_str = |block: &str, key: &str| -> Option<String> {
             let needle = format!("'{key}': <'");
             let p = block.find(&needle)? + needle.len();
             let q = block[p..].find("'>")?;
             Some(block[p..p + q].to_string())
         };
-        let extract_bool = |key: &str| -> bool {
+        let extract_bool = |block: &str, key: &str| -> bool {
             let needle = format!("'{key}': <true>");
             block.contains(&needle)
         };
-        let extract_rssi = || -> Option<i16> {
+        let extract_rssi = |block: &str| -> Option<i16> {
             for pat in ["'RSSI': <int16 ", "'RSSI': <"] {
                 if let Some(p) = block.find(pat) {
                     let s = p + pat.len();
@@ -5755,18 +7245,42 @@ pub fn parse_bluez_managed_objects(
             }
             None
         };
+        let extract_battery = |block: &str| -> Option<u8> {
+            let bp = block.find("'org.bluez.Battery1'")?;
+            let sub = &block[bp..];
+            for pat in ["'Percentage': <byte ", "'Percentage': <"] {
+                if let Some(p) = sub.find(pat) {
+                    let s = p + pat.len();
+                    if let Some(q) = sub[s..].find('>') {
+                        let tok = sub[s..s + q].trim();
+                        if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+                            if let Ok(v) = u16::from_str_radix(hex, 16) {
+                                return Some(v.min(100) as u8);
+                            }
+                        } else if let Ok(v) = tok.parse::<u16>() {
+                            return Some(v.min(100) as u8);
+                        }
+                    }
+                }
+            }
+            None
+        };
 
-        let Some(mac) = extract_str("Address") else {
+        let Some(mac) = extract_str(obj_block, "Address") else {
             continue;
         };
-        let alias = extract_str("Name").or_else(|| extract_str("Alias")).unwrap_or_else(|| mac.clone());
-        let paired = extract_bool("Paired");
-        let connected = extract_bool("Connected");
+        let alias = extract_str(obj_block, "Name")
+            .or_else(|| extract_str(obj_block, "Alias"))
+            .unwrap_or_else(|| mac.clone());
+        let paired = extract_bool(obj_block, "Paired");
+        let connected = extract_bool(obj_block, "Connected");
         if !paired && !connected && looks_like_raw_mac_alias(&alias, &mac) {
             continue;
         }
-        let icon = extract_str("Icon").unwrap_or_default().to_ascii_lowercase();
-        let low_block = block.to_ascii_lowercase();
+        let icon = extract_str(obj_block, "Icon")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let low_block = obj_block.to_ascii_lowercase();
         let audio = bt_audio.iter().find(|a| a.mac.eq_ignore_ascii_case(&mac));
         let has_audio = audio.is_some_and(|a| a.has_audio)
             || low_block.contains("0000110b-")
@@ -5778,6 +7292,16 @@ pub fn parse_bluez_managed_objects(
             || low_block.contains("0000111e-")
             || low_block.contains("00001108-")
             || icon.contains("headset");
+        let battery_pct = extract_battery(obj_block);
+        let battery_parts = battery_pct
+            .map(|pct| {
+                vec![BluetoothBatteryPart {
+                    label: "Battery".to_string(),
+                    pct,
+                    charging: false,
+                }]
+            })
+            .unwrap_or_default();
 
         out.push(BluetoothDevice {
             mac,
@@ -5786,7 +7310,10 @@ pub fn parse_bluez_managed_objects(
             connected,
             has_audio,
             has_mic,
-            rssi: extract_rssi(),
+            rssi: extract_rssi(obj_block),
+            battery_pct,
+            battery_parts,
+            battery_status: String::new(),
         });
     }
     sort_bt_devices_by_proximity(&mut out);
@@ -5878,11 +7405,18 @@ fn query_bt_devices_for_scan(
     ) {
         let managed = parse_bluez_managed_objects(&dbus_raw, bt_audio);
         if !managed.is_empty() {
-            let (kept, prune_macs) = filter_bt_devices_by_proximity(managed, active_scan);
+            let (mut kept, prune_macs) = filter_bt_devices_by_proximity(managed, active_scan);
             if active_scan {
                 for mac in prune_macs.into_iter().take(12) {
                     let _ = run_ok("bluetoothctl", &["remove", &mac]);
                 }
+            }
+            if kept.iter().any(|d| d.connected) {
+                let mut samples = query_sysfs_bt_batteries();
+                if let Some(up_raw) = run_stdout("upower", &["-d"]) {
+                    samples.extend(parse_upower_bt_batteries(&up_raw));
+                }
+                merge_bt_device_batteries(&mut kept, &samples);
             }
             return kept;
         }
@@ -5898,6 +7432,9 @@ fn query_bt_devices_for_scan(
     for dev in devs.iter_mut().take(16) {
         if let Some(info) = run_stdout("bluetoothctl", &["info", &dev.mac]) {
             dev.rssi = parse_bluez_info_rssi(&info);
+            if let Some(bat) = parse_bluez_info_battery(&info) {
+                dev.battery_pct = Some(bat);
+            }
             let low = info.to_ascii_lowercase();
             if low.contains("0000110b-") || low.contains("audio sink") {
                 dev.has_audio = true;
@@ -5907,11 +7444,18 @@ fn query_bt_devices_for_scan(
             }
         }
     }
-    let (kept, prune_macs) = filter_bt_devices_by_proximity(devs, active_scan);
+    let (mut kept, prune_macs) = filter_bt_devices_by_proximity(devs, active_scan);
     if active_scan {
         for mac in prune_macs.into_iter().take(12) {
             let _ = run_ok("bluetoothctl", &["remove", &mac]);
         }
+    }
+    if kept.iter().any(|d| d.connected) {
+        let mut samples = query_sysfs_bt_batteries();
+        if let Some(up_raw) = run_stdout("upower", &["-d"]) {
+            samples.extend(parse_upower_bt_batteries(&up_raw));
+        }
+        merge_bt_device_batteries(&mut kept, &samples);
     }
     kept
 }
@@ -6656,9 +8200,14 @@ mod tests {
         let cards_json = r#"[{
             "name": "bluez_card.AA_BB_CC_DD_EE_FF",
             "active_profile": "a2dp-sink",
+            "properties": {
+                "api.bluez5.codec": "ldac"
+            },
             "profiles": {
-                "a2dp-sink": {"available": true},
-                "headset-head-unit-msbc": {"available": true}
+                "a2dp-sink": {"description": "High Fidelity Playback (A2DP Sink, codec LDAC)", "available": true},
+                "a2dp-sink-ldac": {"description": "High Fidelity Playback (A2DP Sink, codec LDAC)", "available": true},
+                "a2dp-sink-aac": {"description": "High Fidelity Playback (A2DP Sink, codec AAC)", "available": true},
+                "headset-head-unit-msbc": {"description": "Headset Head Unit (HSP/HFP, codec mSBC)", "available": true}
             }
         }]"#;
         let devs = parse_bt_audio_devices_from_data(bt_raw, cards_json, &[], &[]);
@@ -6666,6 +8215,23 @@ mod tests {
         assert_eq!(devs[0].name, "Sony WH-1000XM5");
         assert!(devs[0].has_audio);
         assert!(devs[0].has_mic);
+        assert_eq!(devs[0].active_codec_label, "LDAC");
+        assert_eq!(devs[0].available_codecs.len(), 4);
+        let ldac_opt = devs[0]
+            .available_codecs
+            .iter()
+            .find(|c| c.profile_id == "a2dp-sink-ldac")
+            .unwrap();
+        let msbc_opt = devs[0]
+            .available_codecs
+            .iter()
+            .find(|c| c.profile_id == "headset-head-unit-msbc")
+            .unwrap();
+        let to_msbc = describe_bt_codec_switch_impact("LDAC", false, msbc_opt);
+        assert!(to_msbc.iter().any(|l| l.contains("microphone turns ON")));
+        let to_ldac = describe_bt_codec_switch_impact("mSBC", true, ldac_opt);
+        assert!(to_ldac.iter().any(|l| l.contains("mic will turn OFF")));
+        assert!(to_ldac.iter().any(|l| l.contains("LDAC")));
     }
 
     #[test]
@@ -7027,17 +8593,52 @@ Device AA:BB:CC:DD:EE:03 Keychron K8\n";
         assert_eq!(parse_bluez_info_rssi("RSSI: 0xffffffca (-54)"), Some(-54));
         assert_eq!(parse_bluez_info_rssi("RSSI: -72"), Some(-72));
 
-        let gvariant = "({objectpath '/org/bluez/hci0/dev_AA': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:01'>, 'Alias': <'JBL Xtreme 3'>, 'Paired': <false>, 'Connected': <false>, 'RSSI': <int16 -44>, 'UUIDs': <['0000110b-0000-1000-8000-00805f9b34fb']>}}, objectpath '/org/bluez/hci0/dev_BB': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:02'>, 'Alias': <'Far TV'>, 'Paired': <false>, 'Connected': <false>, 'RSSI': <int16 -92>}}, objectpath '/org/bluez/hci0/dev_CC': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:03'>, 'Alias': <'Galaxy Buds'>, 'Paired': <true>, 'Connected': <false>, 'RSSI': <int16 -52>, 'UUIDs': <['0000110b-0000-1000-8000-00805f9b34fb', '0000111e-0000-1000-8000-00805f9b34fb']>}}, objectpath '/org/bluez/hci0/dev_DD': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:04'>, 'Alias': <'Offline Speaker'>, 'Paired': <true>, 'Connected': <false>}}},)";
-        let parsed = parse_bluez_managed_objects(gvariant, &[]);
+        let gvariant = "({objectpath '/org/bluez/hci0/dev_AA': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:01'>, 'Alias': <'JBL Xtreme 3'>, 'Paired': <false>, 'Connected': <false>, 'RSSI': <int16 -44>, 'UUIDs': <['0000110b-0000-1000-8000-00805f9b34fb']>}}, objectpath '/org/bluez/hci0/dev_BB': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:02'>, 'Alias': <'Far TV'>, 'Paired': <false>, 'Connected': <false>, 'RSSI': <int16 -92>}}, objectpath '/org/bluez/hci0/dev_CC': {'org.bluez.Battery1': {'Percentage': <byte 0x55>}, 'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:03'>, 'Alias': <'Galaxy Buds'>, 'Paired': <true>, 'Connected': <true>, 'RSSI': <int16 -52>, 'UUIDs': <['0000110b-0000-1000-8000-00805f9b34fb', '0000111e-0000-1000-8000-00805f9b34fb']>}}, objectpath '/org/bluez/hci0/dev_DD': {'org.bluez.Device1': {'Address': <'AA:BB:CC:00:00:04'>, 'Alias': <'Offline Speaker'>, 'Paired': <true>, 'Connected': <false>}}},)";
+        let mut parsed = parse_bluez_managed_objects(gvariant, &[]);
         assert_eq!(parsed.len(), 4);
-        assert_eq!(parsed[0].name, "JBL Xtreme 3");
-        assert!(parsed[0].has_audio);
+        assert_eq!(parsed[0].name, "Galaxy Buds");
+        assert_eq!(parsed[0].battery_pct, Some(85));
+        assert_eq!(parse_bluez_info_battery("Battery Percentage: 0x5a (90)\n"), Some(90));
+
+        let upower_sample = "\
+Device: /org/freedesktop/UPower/devices/headset_dev_AA_BB_CC_00_00_03_left
+  native-path:          /org/bluez/hci0/dev_AA_BB_CC_00_00_03_left
+  model:                Galaxy Buds Left
+  serial:               AA:BB:CC:00:00:03
+  state:                discharging
+  percentage:           80%
+
+Device: /org/freedesktop/UPower/devices/headset_dev_AA_BB_CC_00_00_03_right
+  native-path:          /org/bluez/hci0/dev_AA_BB_CC_00_00_03_right
+  model:                Galaxy Buds Right
+  serial:               AA:BB:CC:00:00:03
+  state:                charging
+  percentage:           90%
+
+Device: /org/freedesktop/UPower/devices/headset_dev_AA_BB_CC_00_00_03_case
+  native-path:          /org/bluez/hci0/dev_AA_BB_CC_00_00_03_case
+  model:                Galaxy Buds Case
+  serial:               AA:BB:CC:00:00:03
+  state:                charging
+  percentage:           60%
+";
+        let up_samples = parse_upower_bt_batteries(upower_sample);
+        assert_eq!(up_samples.len(), 3);
+        merge_bt_device_batteries(&mut parsed, &up_samples);
+        assert_eq!(parsed[0].battery_pct, Some(80));
+        assert_eq!(parsed[0].battery_parts.len(), 3);
+        assert_eq!(parsed[0].battery_parts[0].label, "Left");
+        assert_eq!(parsed[0].battery_parts[1].label, "Right");
+        assert!(parsed[0].battery_parts[1].charging);
+        assert_eq!(parsed[0].battery_parts[2].label, "Case");
+
         let (kept, pruned) = filter_bt_devices_by_proximity(parsed, true);
-        // Closest unpaired (-44) + nearby paired (-52) kept; far -92 & offline pruned out
+        // Connected Galaxy Buds + closest unpaired (-44) kept; far -92 & offline pruned out
         assert_eq!(kept.len(), 2);
-        assert_eq!(kept[0].name, "JBL Xtreme 3");
-        assert_eq!(kept[1].name, "Galaxy Buds");
-        assert!(kept[1].has_mic && kept[1].has_audio);
+        assert_eq!(kept[0].name, "Galaxy Buds");
+        assert_eq!(kept[1].name, "JBL Xtreme 3");
+        assert!(kept[1].has_audio);
+        assert!(kept[0].has_mic && kept[0].has_audio);
         assert!(pruned.contains(&"AA:BB:CC:00:00:02".to_string()));
 
         let clean = strip_ansi_escapes("\x1b[0;94m[agent]\x1b[0m Confirm passkey 482913 (yes/no):");
@@ -7224,5 +8825,131 @@ Device AA:BB:CC:DD:EE:03 Keychron K8\n";
         assert_eq!(parse_ddcutil_vcp10_brief("VCP 10 C 75 100\n"), Some(75));
         assert_eq!(parse_ddcutil_vcp10_brief("VCP 10 C 128 255\n"), Some(50));
         assert_eq!(parse_ddcutil_vcp10_brief("VCP 10 C 2 100\n"), Some(5));
+    }
+
+    #[test]
+    fn parse_ddcutil_detect_displays_extracts_numeric_ids() {
+        let sample = "\
+Display 1
+   I2C bus:  /dev/i2c-4
+   Monitor:  SAM:Odyssey G6:ABC
+Display 2
+   I2C bus:  /dev/i2c-5
+   Monitor:  LG:TV:XYZ
+Invalid display
+   I2C bus:  /dev/i2c-6
+Display 2
+";
+        assert_eq!(parse_ddcutil_detect_displays(sample), vec!["1", "2"]);
+        assert!(parse_ddcutil_detect_displays("No displays found\n").is_empty());
+    }
+
+    #[test]
+    fn reconcile_polled_brightness_never_resets_saved_five_pct_to_80() {
+        // Unsupported DDC / HDMI TV fallback `(80, false)` must keep user's 5%.
+        assert_eq!(
+            reconcile_polled_brightness(5, Some(5), false, false, (80, false), Duration::from_secs(300)),
+            (5, false, false)
+        );
+        // Settle window after explicit slider change preserves 5% even if hardware momentarily reads 80%.
+        assert_eq!(
+            reconcile_polled_brightness(5, Some(5), true, false, (80, true), Duration::from_secs(2)),
+            (5, true, false)
+        );
+        // During startup restore window, stale 80% from waking monitor triggers re-apply of 5%.
+        assert_eq!(
+            reconcile_polled_brightness(5, Some(5), false, true, (80, true), Duration::from_secs(10)),
+            (5, true, true)
+        );
+        // On desktop DDC monitors after restore window, stale/ignored 80% must not overwrite saved 5%.
+        assert_eq!(
+            reconcile_polled_brightness(5, Some(5), false, false, (80, true), Duration::from_secs(40)),
+            (5, true, false)
+        );
+        // Without an explicit target, supported hardware brightness is adopted normally.
+        assert_eq!(
+            reconcile_polled_brightness(80, None, false, false, (65, true), Duration::from_secs(20)),
+            (65, true, false)
+        );
+        // On sysfs laptop backlights outside restore window, hardware key changes are reflected.
+        assert_eq!(
+            reconcile_polled_brightness(5, Some(5), true, false, (35, true), Duration::from_secs(20)),
+            (35, true, false)
+        );
+    }
+
+    #[test]
+    fn wifi_secrets_use_private_0600_passwd_file_and_validate_ssids() {
+        assert!(validate_wifi_ssid("Home-5G").is_ok());
+        assert!(validate_wifi_ssid("-FlagLike").is_ok());
+        assert!(validate_wifi_ssid("").is_err());
+        assert!(validate_wifi_ssid(&"a".repeat(33)).is_err());
+        assert!(validate_wifi_ssid("bad\nssid").is_err());
+
+        assert!(validate_wifi_password("pass word \"quote\" $hash").is_ok());
+        assert!(validate_wifi_password("bad\npass").is_err());
+        assert!(validate_wifi_password("bad\0pass").is_err());
+
+        assert_eq!(determine_wifi_key_mgmt("WPA2"), "wpa-psk");
+        assert_eq!(determine_wifi_key_mgmt("WPA2 SAE"), "wpa-psk");
+        assert_eq!(determine_wifi_key_mgmt("SAE"), "sae");
+        assert_eq!(determine_wifi_key_mgmt("WEP"), "none");
+        assert_eq!(
+            format_nmcli_passwd_line("wpa-psk", "p@ss:123"),
+            "802-11-wireless-security.psk:p@ss:123\n"
+        );
+        assert_eq!(
+            format_nmcli_passwd_line("none", "abcde"),
+            "802-11-wireless-security.wep-key0:abcde\n"
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_nm_pw_test_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        let created_path = {
+            let ef = EphemeralPasswdFile::create_in(&dir, "wpa-psk", "SuperSecret#WiFi")
+                .expect("create ephemeral passwd-file");
+            let meta = fs::symlink_metadata(&ef.path).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::read_to_string(&ef.path).unwrap(),
+                "802-11-wireless-security.psk:SuperSecret#WiFi\n"
+            );
+            ef.path.clone()
+        };
+        assert!(!created_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upower_mouse_battery_parser_reads_wireless_dongle_and_bt_mice() {
+        let sample = "\
+Device: /org/freedesktop/UPower/devices/mouse_hidpp_battery_0
+  native-path:          hidpp_battery_0
+  model:                PRO X SUPERLIGHT 2
+  mouse
+    present:             yes
+    state:               discharging
+    percentage:          74%
+Device: /org/freedesktop/UPower/devices/keyboard_hid_dev
+  native-path:          hid-001122334455-battery
+  model:                Wireless Keyboard
+  keyboard
+    percentage:          88%
+Device: /org/freedesktop/UPower/devices/battery_BAT0
+  native-path:          BAT0
+  battery
+    percentage:          55%
+";
+        let mice = parse_upower_mouse_batteries(sample);
+        assert_eq!(mice.len(), 1);
+        assert_eq!(mice[0].model, "PRO X SUPERLIGHT 2");
+        assert_eq!(mice[0].pct, 74);
+        assert!(!mice[0].charging);
     }
 }

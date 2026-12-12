@@ -14,23 +14,17 @@ mod xwayland;
 
 use std::{
     io::Write,
-    os::unix::process::CommandExt,
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
     path::PathBuf,
 };
 
 use tracing_subscriber::EnvFilter;
 
 fn crash_log_path() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|s| !s.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/state"))
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("velox-wm").join("crash.log")
+    updates::state_base_dir().join("crash.log")
 }
 
 fn install_panic_hook() {
@@ -58,19 +52,28 @@ fn install_panic_hook() {
             "velox-wm panic captured:\n{bt}"
         );
         let crash_path = crash_log_path();
-        if let Some(parent) = crash_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&crash_path)
-        {
-            let _ = writeln!(
-                file,
-                "=== velox-wm panic ===\nthread: {thread}\nlocation: {loc}\npayload: {msg}\nbacktrace:\n{bt}\n"
-            );
-            let _ = file.flush();
+        let euid = unsafe { libc::geteuid() };
+        let parent_ok = crash_path
+            .parent()
+            .is_none_or(|p| p.as_os_str().is_empty() || updates::ensure_private_parent_dir(p, euid));
+        let target_ok = parent_ok
+            && std::fs::symlink_metadata(&crash_path)
+                .map(|m| !m.file_type().is_symlink() && m.is_file() && m.uid() == euid)
+                .unwrap_or(true);
+        if target_ok {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&crash_path)
+            {
+                let _ = writeln!(
+                    file,
+                    "=== velox-wm panic ===\nthread: {thread}\nlocation: {loc}\npayload: {msg}\nbacktrace:\n{bt}\n"
+                );
+                let _ = file.flush();
+            }
         }
         let _ = std::io::stderr().flush();
         default_hook(info);

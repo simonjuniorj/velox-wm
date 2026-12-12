@@ -14,13 +14,18 @@
   <img src="https://img.shields.io/badge/Compositor-Smithay%200.7-5C6BC0?style=flat&logo=linux&logoColor=white" alt="Smithay 0.7">
   <img src="https://img.shields.io/badge/Protocol-Wayland%20%2B%20XWayland-FFBC00?style=flat&logo=wayland&logoColor=black" alt="Wayland + XWayland">
   <img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat" alt="License: GPL-3.0">
-  <img src="https://img.shields.io/badge/Status-Early%20Dev%20(v0.6.0)-orange?style=flat" alt="Status: Early Development">
+  <img src="https://img.shields.io/badge/Version-v0.7.2-2ea44f?style=flat" alt="Version: v0.7.2">
+  <a href="https://simonjuniorj.github.io/velox-wm/"><img src="https://img.shields.io/badge/Docs-GitHub%20Page-4d8dff?style=flat&logo=github&logoColor=white" alt="Velox WM GitHub Page"></a>
+  <a href="https://github.com/simonjuniorj/velox-wm/releases"><img src="https://img.shields.io/badge/Releases-GitHub%20Releases-53e2ae?style=flat&logo=github&logoColor=white" alt="GitHub Releases"></a>
+  <a href="https://github.com/simonjuniorj/velox-wm/actions"><img src="https://img.shields.io/badge/CI-Build%20%26%20Release-blue?style=flat&logo=githubactions&logoColor=white" alt="GitHub CI & Releases"></a>
   <a href="https://github.com/simonjuniorj"><img src="https://img.shields.io/badge/Author-simonjuniorj-181717?style=flat&logo=github&logoColor=white" alt="GitHub simonjuniorj"></a>
 </p>
 
 <p align="center">
-  <a href="#-news--updates-aktualno%C5%9Bci">News &amp; Updates</a> &nbsp;&middot;&nbsp;
+  <a href="https://simonjuniorj.github.io/velox-wm/"><strong>GitHub Page</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://github.com/simonjuniorj/velox-wm/releases">Releases</a> &nbsp;&middot;&nbsp;
   <a href="CHANGELOG.md">Changelog</a> &nbsp;&middot;&nbsp;
+  <a href="#-news--updates-aktualno%C5%9Bci">News &amp; Updates</a> &nbsp;&middot;&nbsp;
   <a href="#-known-bugs--current-limitations">Known Bugs</a> &nbsp;&middot;&nbsp;
   <a href="#-resource-usage-ram-vs-vram">RAM &amp; VRAM</a> &nbsp;&middot;&nbsp;
   <a href="#-key-features">Features</a> &nbsp;&middot;&nbsp;
@@ -28,20 +33,24 @@
   <a href="#-installation">Install</a> &nbsp;&middot;&nbsp;
   <a href="#-uninstallation">Uninstall</a> &nbsp;&middot;&nbsp;
   <a href="#-roadmap--to-do">To-Do</a> &nbsp;&middot;&nbsp;
-  <a href="#-more-projects-by-simonjuniorj">Other Projects</a> &nbsp;&middot;&nbsp;
   <a href="#-contributing--bug-reporting">Contribute</a>
 </p>
 
 ---
 
 > [!NOTE]
-> **Active Development Notice (`v0.6.0-dev`)**
-> **Velox WM** is **under active rapid development** (the project started on **2026-11-26**). Expect frequent updates, rough edges, and occasional bugs or glitches.
+> **Active Development Notice (`v0.7.2`)**
+> **Velox WM** is **under active rapid development** (started **2026-11-26**). Expect frequent updates and improvements — check the live [GitHub Page](https://simonjuniorj.github.io/velox-wm/) or [GitHub Releases](https://github.com/simonjuniorj/velox-wm/releases) for release downloads, SHA-256 verification sums, and detailed changelogs.
 > Please **report any bugs, visual glitches, memory spikes, XWayland issues, or frame stutters** in [GitHub Issues](../../issues) using the [Bug / Glitch / Stutter Report template](.github/ISSUE_TEMPLATE/bug_report.md) and attach `~/.local/state/velox-wm/velox.log`.
 
 ---
 
 ## 📰 News & Updates (Aktualności)
+
+- **2026-12-12** ⚡ **Precision Cursor, Low Latency Mode, Bluetooth Codec Switcher & GitHub Releases (`v0.7.2`)**:
+  - Eliminated battery-saver cursor stalls (`Duration::ZERO` wakeup on cursor commits, unified `2.2s` sustain, 8ms rate-limited snapshot checks under `1000Hz+` mice), added optical/RF **Anti-Jump Spike Guard**, **1:1 Flat Mouse Acceleration** toggle, **Direct Raw Sensor Input** (`delta_unaccel`), live **Polling Rate (Hz)** + **Mouse Battery** telemetry, and **Low Latency Mode** (unthrottled native refresh + shader bypass).
+  - Upgraded taskbar **Bluetooth Popup** with PipeWire **Codec Switcher** + pre-switch prompt, **Multi-Part L/R/Case Battery UI**, right-click Bluetooth tile quick toggle, and persistent login **Bluetooth / Brightness** state.
+  - Added English UI cleanup, **Dolphin (`kde`) FileChooser portal fallback**, Steam Minimal View fixes, hardened `0700`/`0600` updater/SHM/Wi-Fi/lock isolation, **GitHub Pages** site ([simonjuniorj.github.io/velox-wm](https://simonjuniorj.github.io/velox-wm/)), and automated **GitHub Releases + SHA-256 CI** (with multi-line **"What Was Changed"** notes in Velox WM & Settings).
 
 - **2026-12-05** 🎧 **Audiophile DSP Crate, 5.1/7.1 Spatial Audio (DTS:X / THX / Atmos) & Security Hardening**:
   - Built [`velox-dsp`](velox-dsp) (`libvelox_dsp.so` LADSPA plugin + lock-free SHM telemetry) integrated directly into native PipeWire `libpipewire-module-filter-chain` graphs.
@@ -263,7 +272,7 @@ sudo rm -f \
 - [ ] **Pure-Rust Notification D-Bus Bridge (`zbus`):** Replace the `python3`/PyGObject helper with an in-process Rust D-Bus server to shave memory & startup overhead.
 - [ ] **System Tray (`StatusNotifierItem` / AppIndicator):** Native third-party app tray icons inside the Quick Access panel.
 - [ ] **Lightweight GPU Shaders & Night Light:** Opt-in subtle panel blur, workspace slide transitions, and Night Light color temperature schedules.
-- [ ] **CI & Distro Packaging:** GitHub Actions build/test checks, Arch AUR `PKGBUILD`, Debian/Fedora packaging, and GitHub release tarballs for auto-update checks.
+- [x] **CI & Release Tarballs + GitHub Page:** Automated GitHub Actions build/test checks, `.tar.gz` + `.sha256` GitHub Releases with changelog notes, and live GitHub Pages site (`docs/`). _(Distro AUR/Debian/Fedora packages planned.)_
 - [ ] **Gaming & Scaling Polish:** Per-app XWayland DPI controls, HDR display reporting, and custom cursor theme/size pickers in `velox-settings`.
 
 ---
@@ -304,9 +313,10 @@ Licensed under the **GNU General Public License v3.0** — see the [LICENSE](LIC
 **Velox WM** to płynny, adaptacyjny kompozytor **Wayland** oraz zintegrowane środowisko pulpitu napisane w języku **Rust** (`smithay`), działające na dowolnym odświeżaniu monitora (**60Hz, 75Hz, 120Hz, 144Hz, 240Hz+** oraz **VRR**). Zamiast łączyć kilkanaście osobnych programów, łączy pasek, launcher, powiadomienia, ekran blokady i ustawienia w jednej spójnej całości przy bardzo niskim zużyciu pamięci **VRAM**.
 
 > ⚠️ **Wczesny etap rozwoju / Produkt nieukończony:**  
-> Projekt powstał **2026-11-26** i znajduje się w aktywnym rozwoju (`v0.6.0-dev`). Mogą zdarzać się błędy, artefakty graficzne, przycięcia lub wycieki pamięci. Jeśli coś nie działa jak należy — **zgłoś błąd, glitch lub stutter w zakładce [Issues](../../issues)** i dołącz log `~/.local/state/velox-wm/velox.log`.
+> Projekt powstał **2026-11-26** i znajduje się w aktywnym rozwoju (`v0.7.2`). Strona projektu i lista zmian: **[simonjuniorj.github.io/velox-wm](https://simonjuniorj.github.io/velox-wm/)** &bull; Jeśli coś nie działa jak należy — **zgłoś błąd, glitch lub stutter w zakładce [Issues](../../issues)** i dołącz log `~/.local/state/velox-wm/velox.log`.
 
 ### 📰 Aktualności
+- **2026-12-12** ⚡ **Precyzja Myszy, Tryb Low Latency, Kodeki Bluetooth i Wydania GitHub (`v0.7.2`)**: Poprawiono opóźnienia kursora w oszczędzaniu baterii, dodano ochronę przed skokami sensora (**Anti-Jump**), wyłączenie akceleracji (**1:1 Flat**), bezpośredni odczyt surowy (`delta_unaccel`), pomiar odświeżania (`Hz`) i baterii myszy, **Low Latency Mode**, przełącznik kodeków BT + wieloczęściową baterię L/R/Etui, pamiętanie stanu Bluetooth i jasności po restarcie, portal **Dolphin** dla okien wyboru plików oraz automatyczne wydania GitHub + stronę **GitHub Page**.
 - **2026-12-05** 🎧 **Silnik Audio DSP (`velox-dsp`), Dźwięk Przestrzenny 5.1/7.1 (DTS:X / THX / Atmos) i Bezpieczeństwo**: Dodano plugin LADSPA `libvelox_dsp.so` w PipeWire z trybami **2.0 / 5.1 / 7.1**, wirtualizacją **DTS:X Headphone**, **THX Spatial** i **Dolby Atmos**, głębokim basem dotykowym z ochroną membran (od `28 Hz`), **102 profilami urządzeń** (w tym **Logitech PRO X Lightspeed DTS:X 7.1**, **Z623**, **Philips TAK5500AL**) oraz utwardzoną weryfikacją hasła ekranu blokady (pełna historia w [CHANGELOG.md](CHANGELOG.md)).
 - **2026-12-04** 🖥️ **Dynamiczna Jasność OLED/VA, Ostry Shader 1:1 i Gry XWayland/Proton**: Dodano adaptacyjny shader kontrastu (**Eco**, **Samsung Dynamic**, **True OLED Contrast**) z mapowaniem 1:1 bez rozmycia tekstu, synchronizację podświetlenia/`ddcutil`, ochronę VA przed wypaleniem, **6 układów okien**, remapper skrótów, pełną obsługę układów klawiatury XKB, parowanie Bluetooth PTY, menedżer Wi-Fi oraz poprawki fokusu i wpisywania kodów w oknach Proton/Wine.
 - **2026-11-27** 🚀 **Publikacja i rozbudowa dokumentacji (`v0.6.0`)**: Dodano **Minimal View**, powiadomienia Pixel, personalizację kafelków, `wp_fractional_scale_manager_v1`, wykrywanie wideo 24/60fps w Video Battery Saver oraz automatyczne przeładowanie przez LightDM (`exit 42`).

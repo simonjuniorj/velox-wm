@@ -411,7 +411,8 @@ pub fn compose_output_elements(
         }
         let is_or = meta.override_redirect;
         let is_fullscreen = meta.fullscreen;
-        let is_minimal = !is_fullscreen && !is_or && meta.minimal_view && state.config.minimal_view_enabled;
+        let is_minimal =
+            VeloxState::meta_is_minimal_active(&meta, state.config.minimal_view_enabled);
         let minimal_slot = meta.minimal_slot_size;
         let unfs_hold_until = meta.unfullscreen_hold_until;
         drop(meta);

@@ -141,6 +141,35 @@ impl CompositorHandler for VeloxState {
 
             window.on_commit();
             self.sync_fractional_scale_for_surface(surface, &window);
+            if ws_idx == self.active_workspace
+                && VeloxState::window_meta(&window).pending_initial_placement
+            {
+                self.finalize_wayland_toplevel_placement(&window);
+            }
+            if ws_idx == self.active_workspace && !self.is_pointer_grabbed() {
+                let (was_dialog, centered) = {
+                    let m = VeloxState::window_meta(&window);
+                    (m.is_dialog_utility, m.dialog_centered)
+                };
+                if !was_dialog && self.is_dialog_or_utility_window(&window) {
+                    {
+                        let mut m = VeloxState::window_meta_mut(&window);
+                        m.floating = true;
+                        m.maximized = false;
+                        m.snapped = None;
+                        m.is_dialog_utility = true;
+                        m.multitask_checked = true;
+                    }
+                    self.center_dialog_window(&window);
+                    self.relayout_active_workspace();
+                } else if was_dialog
+                    && !centered
+                    && window.geometry().size.w > 0
+                    && window.geometry().size.h > 0
+                {
+                    self.center_dialog_window(&window);
+                }
+            }
             let (check_count, check_multitask) = {
                 let mut meta = VeloxState::window_meta_mut(&window);
                 if meta.restore_fallback_checks < 4 {
@@ -151,7 +180,9 @@ impl CompositorHandler for VeloxState {
                 }
                 let do_mt = commit_area > 0
                     && ws_idx == self.active_workspace
-                    && !meta.multitask_checked;
+                    && !meta.multitask_checked
+                    && !meta.pending_initial_placement
+                    && !meta.is_dialog_utility;
                 if do_mt {
                     meta.multitask_checked = true;
                 }

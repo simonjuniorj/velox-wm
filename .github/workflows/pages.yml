@@ -1,0 +1,72 @@
+name: Deploy Velox WM GitHub Page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "README.md"
+      - ".github/workflows/pages.yml"
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Build & Deploy GitHub Page
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bundle fallback changelog metadata into site
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          sections = re.split(r"(?=^## \[)", text, flags=re.M)
+          releases = []
+          for sec in sections:
+              m = re.match(r"^## \[([^\]]+)\](?:\s+[—-]\s+([^\n(]+))?", sec.strip())
+              if not m:
+                  continue
+              ver = m.group(1).strip()
+              date = (m.group(2) or "").strip()
+              body = sec.strip()
+              releases.append({
+                  "version": ver,
+                  "tag": f"v{ver}" if not ver.startswith("v") and ver[0].isdigit() else ver,
+                  "date": date,
+                  "body": body,
+              })
+          pathlib.Path("docs").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("docs/changelog.json").write_text(
+              json.dumps({"releases": releases}, indent=2, ensure_ascii=False),
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

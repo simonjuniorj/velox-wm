@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Velox WM — Adaptive Wayland Compositor &amp; Integrated Desktop</title>
+  <meta name="description" content="A smooth, adaptive Wayland compositor and integrated desktop shell written in Rust with Smithay. Direct raw mouse telemetry, Low Latency Mode, velox-dsp 5.1/7.1 audio, OLED/VA dynamic contrast &amp; verified GitHub self-updater." />
+  <style>
+    :root {
+      --bg: #040714;
+      --panel: #0b1124;
+      --panel-2: #101935;
+      --border: rgba(114, 154, 255, 0.22);
+      --text: #edf2ff;
+      --muted: #9eb0d8;
+      --accent: #4d8dff;
+      --mint: #53e2ae;
+      --warn: #f4b860;
+      --code-bg: #070c1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background:
+        radial-gradient(1100px 540px at 15% -10%, rgba(77, 141, 255, 0.20), transparent 60%),
+        radial-gradient(900px 480px at 85% 0%, rgba(83, 226, 174, 0.12), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    a { color: #7bb2ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1100px; margin: 0 auto; padding: 28px 20px 64px; }
+    header.nav {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 14px; padding-bottom: 24px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 1.15rem; }
+    .pill-ver {
+      font-size: 0.78rem; padding: 3px 10px; border-radius: 999px;
+      background: rgba(77, 141, 255, 0.16); border: 1px solid rgba(77, 141, 255, 0.45);
+      color: #a9ceff; font-weight: 600;
+    }
+    nav.links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.94rem; }
+    .hero { padding: 48px 0 36px; text-align: center; }
+    .hero h1 { font-size: clamp(2rem, 4.2vw, 3.2rem); margin: 0 0 14px; letter-spacing: -0.02em; }
+    .hero p { max-width: 740px; margin: 0 auto 26px; color: var(--muted); font-size: 1.08rem; }
+    .cta-row { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px;
+      border-radius: 10px; font-weight: 600; font-size: 0.95rem;
+      border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+      transition: transform 0.12s ease, border-color 0.12s ease;
+    }
+    .btn:hover { transform: translateY(-1px); border-color: rgba(123, 178, 255, 0.65); text-decoration: none; }
+    .btn.primary { background: linear-gradient(135deg, #3b7dff, #5267ff); border-color: transparent; color: #fff; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(245px, 1fr));
+      gap: 16px; margin: 28px 0 42px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.03rem; color: #dbe7ff; }
+    .card p { margin: 0; font-size: 0.92rem; color: var(--muted); }
+    .section-title {
+      display: flex; align-items: baseline; justify-content: space-between;
+      flex-wrap: wrap; gap: 10px; margin: 36px 0 14px;
+    }
+    .section-title h2 { margin: 0; font-size: 1.45rem; }
+    .sub { color: var(--muted); font-size: 0.9rem; }
+    .release-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 20px 22px; margin-bottom: 16px;
+    }
+    .release-card.latest { border-color: rgba(83, 226, 174, 0.45); }
+    .rel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .rel-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 1.15rem; font-weight: 700; }
+    .badge { font-size: 0.75rem; padding: 2px 9px; border-radius: 999px; font-weight: 600; }
+    .badge.new { background: rgba(83, 226, 174, 0.16); color: var(--mint); border: 1px solid rgba(83, 226, 174, 0.4); }
+    .badge.tag { background: rgba(77, 141, 255, 0.14); color: #a9ceff; border: 1px solid rgba(77, 141, 255, 0.35); }
+    .rel-meta { color: var(--muted); font-size: 0.86rem; }
+    .rel-body {
+      background: var(--code-bg); border: 1px solid rgba(114, 154, 255, 0.14);
+      border-radius: 10px; padding: 14px 16px; font-size: 0.9rem; color: #d5e0fa;
+      white-space: pre-wrap; overflow-x: auto;
+    }
+    .rel-assets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .asset-chip {
+      font-size: 0.82rem; padding: 5px 10px; border-radius: 8px;
+      background: var(--panel-2); border: 1px solid var(--border); color: #bdd4ff;
+    }
+    pre.install {
+      background: var(--code-bg); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px 18px; overflow-x: auto; font-size: 0.9rem; color: #cfe0ff;
+    }
+    footer {
+      margin-top: 48px; padding-top: 22px; border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+      color: var(--muted); font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="nav">
+      <div class="brand">
+        <span>Velox WM</span>
+        <span class="pill-ver" id="nav-version">v0.7.2</span>
+      </div>
+      <nav class="links">
+        <a href="#features">Features</a>
+        <a href="#releases">Releases &amp; Changelog</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/simonjuniorj/velox-wm">GitHub Repo</a>
+        <a href="https://github.com/simonjuniorj/velox-wm/releases">All Releases</a>
+        <a href="https://github.com/simonjuniorj/velox-wm/issues">Report Bug</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <h1>Adaptive Wayland Compositor &amp; Desktop</h1>
+      <p>
+        Built in Rust with <strong>Smithay 0.7</strong>, integrating bare-metal DRM/KMS/VRR refresh pacing,
+        direct optical mouse &amp; Low Latency controls, real-time <strong>velox-dsp</strong> 5.1/7.1 spatial audio,
+        Bluetooth codec switching, and verified GitHub self-updates in one lean stack.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" id="hero-latest-dl" href="https://github.com/simonjuniorj/velox-wm/releases/latest">Latest GitHub Release (v0.7.2)</a>
+        <a class="btn" href="#releases">See What Changed</a>
+        <a class="btn" href="https://github.com/simonjuniorj/velox-wm/blob/main/CHANGELOG.md">CHANGELOG.md</a>
+      </div>
+    </section>
+
+    <section id="features" class="grid">
+      <div class="card">
+        <h3>Zero-Lag Cursor &amp; Low Latency Mode</h3>
+        <p>Direct zero-wait cursor flips over idle battery-saver pacing, optical/RF Anti-Jump guard, 1:1 Flat libinput profiles, live Hz telemetry, HID mouse battery reading, and raw <code>delta_unaccel</code> tracking.</p>
+      </div>
+      <div class="card">
+        <h3>Adaptive Refresh, VRR &amp; OLED Contrast</h3>
+        <p>Supports 60Hz–240Hz+ &amp; FreeSync VRR, 24/60fps video cadence saver, hardware backlight / multi-monitor <code>ddcutil</code> sync, and 1:1 pixel-sharp OLED/VA contrast shaders.</p>
+      </div>
+      <div class="card">
+        <h3>velox-dsp 5.1/7.1 Spatial Audio</h3>
+        <p>Lock-free Rust LADSPA &amp; PipeWire filter-chain engine featuring DTS:X Headphone, THX Spatial, Dolby Atmos HRTF virtualization, sub-bass servo guard, and 102 calibrated device profiles.</p>
+      </div>
+      <div class="card">
+        <h3>Bluetooth Codec &amp; Multi-Part Battery</h3>
+        <p>Live PipeWire Bluetooth profile &amp; codec switching with pre-switch warnings, L/R/Case multi-part battery UI via BlueZ/UPower/sysfs, and persistent login power state.</p>
+      </div>
+      <div class="card">
+        <h3>Smart Tiling, Gaming &amp; Portals</h3>
+        <p>6 window layouts, XWayland/Proton focus restoration, Minimal View window recovery, game cursor lock, and Dolphin/files app XDG FileChooser routing.</p>
+      </div>
+      <div class="card">
+        <h3>Verified SHA-256 GitHub Self-Updater</h3>
+        <p>Automatic background check against GitHub Releases, SHA-256 checksum &amp; archive safety verification, pre-install snapshots, structured What's New notes, and seamless LightDM <code>exit 42</code> reload.</p>
+      </div>
+    </section>
+
+    <section id="releases">
+      <div class="section-title">
+        <h2>GitHub Releases &amp; What Was Changed</h2>
+        <span class="sub" id="release-source-note">Syncing live releases from GitHub API with offline changelog fallback...</span>
+      </div>
+      <div id="release-list"></div>
+    </section>
+
+    <section id="install">
+      <div class="section-title">
+        <h2>Quick Install / Upgrade</h2>
+        <span class="sub">Also updates directly inside Velox Settings &rarr; Apps &amp; Updates</span>
+      </div>
+      <pre class="install">git clone https://github.com/simonjuniorj/velox-wm.git
+cd velox-wm
+./install.sh</pre>
+    </section>
+
+    <footer>
+      <span>Velox WM &bull; GNU GPL v3.0 &bull; <a href="https://github.com/simonjuniorj/velox-wm">github.com/simonjuniorj/velox-wm</a></span>
+      <span id="build-stamp">Target Release: v0.7.2</span>
+    </footer>
+  </div>
+
+  <script>
+    const FALLBACK_RELEASES = [
+      {
+        tag_name: "v0.7.2",
+        name: "Velox WM v0.7.2",
+        published_at: "2026-12-12",
+        html_url: "https://github.com/simonjuniorj/velox-wm/releases/tag/v0.7.2",
+        body: "Zero-lag cursor flips & reliable battery-saver wake, physics-aware optical/RF Anti-Jump guard, 1:1 Flat mouse accel toggle, direct raw sensor delta & live polling Hz / mouse battery telemetry, Low Latency Mode shader/throttle bypass, Bluetooth codec switcher + multi-part battery popup, persistent login Bluetooth/brightness state, English translations, Dolphin portal picker fallback, Steam Minimal View fixes, and security hardening across updater, SHM, Wi-Fi, and VT lock state.",
+        assets: []
+      },
+      {
+        tag_name: "v0.7.0",
+        name: "Velox WM v0.7.0",
+        published_at: "2026-12-05",
+        html_url: "https://github.com/simonjuniorj/velox-wm/releases/tag/v0.7.0",
+        body: "Introduced velox-dsp 5.1/7.1 Spatial Audio LADSPA engine, OLED/VA dynamic brightness shaders, 6 tiling layouts, interactive Bluetooth PTY agent, custom shortcut remapper, XWayland/Proton focus fixes, and fail-closed built-in lock authentication.",
+        assets: []
+      },
+      {
+        tag_name: "v0.6.0",
+        name: "Velox WM v0.6.0",
+        published_at: "2026-11-27",
+        html_url: "https://github.com/simonjuniorj/velox-wm/releases/tag/v0.6.0",
+        body: "Initial public release of Velox WM Wayland compositor & integrated desktop shell with Minimal View cards, fractional scaling, Video Battery Saver, Notification Organizer, App Library editor, and seamless LightDM reload.",
+        assets: []
+      }
+    ];
+
+    function formatNotesLines(raw) {
+      return (raw || "")
+        .replace(/\r/g, "")
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .split("\n")
+        .map(line => line.trim())
+        .filter(line => line && line !== "---" && !line.startsWith("[!["))
+        .slice(0, 26)
+        .join("\n");
+    }
+
+    function createEl(tag, cls, text) {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined) el.textContent = text;
+      return el;
+    }
+
+    function renderReleases(list, live) {
+      const root = document.getElementById("release-list");
+      root.replaceChildren();
+      if (list.length > 0 && list[0].tag_name) {
+        document.getElementById("nav-version").textContent = list[0].tag_name;
+        const heroDl = document.getElementById("hero-latest-dl");
+        heroDl.textContent = `Latest GitHub Release (${list[0].tag_name})`;
+        if (list[0].html_url) heroDl.href = list[0].html_url;
+      }
+      document.getElementById("release-source-note").textContent = live
+        ? "Loaded directly from GitHub Releases API (live tags, release notes & SHA-256 checksums)"
+        : "Showing repository changelog snapshot (live GitHub API sync updates once released)";
+
+      list.forEach((rel, idx) => {
+        const card = createEl("article", idx === 0 ? "release-card latest" : "release-card");
+        const head = createEl("div", "rel-head");
+        const title = createEl("div", "rel-title");
+        title.appendChild(createEl("span", "", rel.name || rel.tag_name));
+        title.appendChild(createEl("span", "badge tag", rel.tag_name || ""));
+        if (idx === 0) title.appendChild(createEl("span", "badge new", "Latest"));
+
+        const meta = createEl("div", "rel-meta");
+        const dateStr = (rel.published_at || "").slice(0, 10);
+        const link = document.createElement("a");
+        link.href = rel.html_url || "https://github.com/simonjuniorj/velox-wm/releases";
+        link.textContent = "Open on GitHub";
+        meta.textContent = dateStr ? `${dateStr} • ` : "";
+        meta.appendChild(link);
+        head.appendChild(title);
+        head.appendChild(meta);
+        card.appendChild(head);
+
+        const body = createEl("div", "rel-body", formatNotesLines(rel.body) || "No release notes listed.");
+        card.appendChild(body);
+
+        if (Array.isArray(rel.assets) && rel.assets.length > 0) {
+          const assets = createEl("div", "rel-assets");
+          rel.assets.forEach(a => {
+            if (!a || !a.browser_download_url) return;
+            const chip = document.createElement("a");
+            chip.className = "asset-chip";
+            chip.href = a.browser_download_url;
+            const mb = a.size ? ` (${(a.size / (1024 * 1024)).toFixed(1)} MB)` : "";
+            chip.textContent = `${a.name}${mb}`;
+            assets.appendChild(chip);
+          });
+          card.appendChild(assets);
+        }
+        root.appendChild(card);
+      });
+    }
+
+    async function loadReleases() {
+      try {
+        const res = await fetch("https://api.github.com/repos/simonjuniorj/velox-wm/releases?per_page=8", {
+          headers: { "Accept": "application/vnd.github+json" }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data) && data.length > 0) {
+            renderReleases(data, true);
+            return;
+          }
+        }
+      } catch (_) {}
+
+      try {
+        const local = await fetch("./changelog.json");
+        if (local.ok) {
+          const parsed = await local.json();
+          if (parsed && Array.isArray(parsed.releases) && parsed.releases.length > 0) {
+            renderReleases(parsed.releases.map(r => ({
+              tag_name: r.tag,
+              name: `Velox WM ${r.tag}`,
+              published_at: r.date,
+              html_url: `https://github.com/simonjuniorj/velox-wm/releases/tag/${encodeURIComponent(r.tag)}`,
+              body: r.body,
+              assets: []
+            })), false);
+            return;
+          }
+        }
+      } catch (_) {}
+
+      renderReleases(FALLBACK_RELEASES, false);
+    }
+
+    loadReleases();
+  </script>
+</body>
+</html>

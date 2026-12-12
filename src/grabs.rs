@@ -837,8 +837,7 @@ impl ResizeSurfaceGrab {
             {
                 let mut meta = VeloxState::window_meta_mut(&self.window);
                 if meta.minimal_view {
-                    meta.minimal_view = false;
-                    meta.minimal_card_sig.clear();
+                    VeloxState::clear_minimal_view_state(&mut meta);
                 }
             }
             if let Some(toplevel) = self.window.toplevel() {

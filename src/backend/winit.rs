@@ -72,6 +72,7 @@ pub fn run_winit() -> Result<bool, Box<dyn std::error::Error>> {
     unsafe {
         std::env::set_var("WAYLAND_DISPLAY", &socket_name);
         std::env::set_var("XDG_CURRENT_DESKTOP", "velox");
+        std::env::set_var("GTK_USE_PORTAL", "1");
     }
     tracing::info!(%socket_name, "velox-wm (nested) listening on Wayland socket");
 

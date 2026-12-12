@@ -28,7 +28,7 @@ use crate::{
         SuggestedActionKind, ORGANIZER_SILENCEABLE_CATEGORIES,
     },
     system_ctrl::SystemSnapshot,
-    updates::UpdateStatus,
+    updates::{zeroize_string, UpdateStatus},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +140,19 @@ pub enum SliderTarget {
     CornerRadius,
     GapPx,
     MasterRatio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtCodecSwitchPrompt {
+    pub mac: String,
+    pub device_name: String,
+    pub from_codec: String,
+    pub from_is_hfp: bool,
+    pub target_profile_id: String,
+    pub target_codec_label: String,
+    pub target_quality_tier: String,
+    pub target_is_hfp: bool,
+    pub impact_lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +275,7 @@ pub enum UiAction {
     CancelRevertDisplayChange,
     CycleVrrMode,
     ToggleVideoBatterySaver,
+    ToggleLowLatencyMode,
     CycleIdleRefreshHz,
     ToggleBatterySaverModeset,
     ToggleDimUnfocused,
@@ -291,6 +305,9 @@ pub enum UiAction {
     ToggleNotifExpanded(u32),
     SelectNotifOption { notif_id: u32, key: String },
     ApplyBluetoothAudioMode { mac: String, name: String, mode: String },
+    PromptBluetoothCodecSwitch(BtCodecSwitchPrompt),
+    ConfirmBluetoothCodecSwitch,
+    CancelBluetoothCodecSwitch,
     RespondBluetoothPairing { prompt_id: u64, accepted: bool, input: Option<String> },
     CheckUpdatesNow,
     UpdateDownloadInstall,
@@ -304,6 +321,9 @@ pub enum UiAction {
     CancelReloadConfirm,
     SeamlessReloadWm,
     ToggleGamePointerLock,
+    ToggleMouseAccel,
+    ToggleMouseRawInput,
+    ToggleMouseAntiJump,
     ToggleFullscreenTaskbarLock,
     ToggleFocusFollowsMouse,
     ToggleAnimations,
@@ -553,6 +573,7 @@ pub struct ShellUi {
     pub wifi_scroll: usize,
     pub bt_scroll: usize,
     pub bt_pin_draft: String,
+    pub bt_codec_prompt: Option<BtCodecSwitchPrompt>,
     pub reload_report: Option<crate::updates::ReloadPreflightReport>,
     pub unresponsive_app: Option<UnresponsiveAppInfo>,
     pub wifi_password_target: Option<String>,
@@ -616,6 +637,77 @@ pub struct ShellUi {
     cached_clock_sec: u64,
     cached_clock: (String, String, String),
     cached_uptime: String,
+}
+
+fn effective_bt_device_list(sys: &SystemSnapshot) -> Vec<crate::system_ctrl::BluetoothDevice> {
+    if !sys.bt_devices.is_empty() {
+        sys.bt_devices.clone()
+    } else {
+        sys.bt_audio_devices
+            .iter()
+            .map(|a| crate::system_ctrl::BluetoothDevice {
+                mac: a.mac.clone(),
+                name: a.name.clone(),
+                paired: true,
+                connected: true,
+                has_audio: a.has_audio,
+                has_mic: a.has_mic,
+                ..Default::default()
+            })
+            .collect()
+    }
+}
+
+fn bt_popup_codec_prompt_active(
+    prompt: Option<&BtCodecSwitchPrompt>,
+    sys: &SystemSnapshot,
+) -> bool {
+    sys.bluetooth_on
+        && prompt.is_some_and(|p| {
+            sys.bt_audio_devices
+                .iter()
+                .any(|a| a.mac.eq_ignore_ascii_case(&p.mac))
+        })
+}
+
+fn bt_device_card_layout(
+    dev: &crate::system_ctrl::BluetoothDevice,
+    audio_dev: Option<&crate::system_ctrl::BluetoothAudioDevice>,
+) -> (i32, usize) {
+    let parts_h = if dev.battery_parts.len() > 1 { 26 } else { 0 };
+    let show_audio = dev.connected && audio_dev.is_some_and(|a| a.has_audio || a.has_mic);
+    let codec_count = if show_audio {
+        audio_dev.map(|a| a.available_codecs.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let codec_rows = if codec_count > 0 {
+        ((codec_count + 3) / 4).min(3)
+    } else {
+        0
+    };
+    let audio_h = if show_audio {
+        32 + if codec_rows > 0 {
+            20 + codec_rows as i32 * 26
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    (46 + parts_h + audio_h, codec_rows)
+}
+
+fn bt_battery_color(pct: u8, charging: bool) -> [u8; 4] {
+    if charging {
+        [96, 210, 255, 255]
+    } else if pct >= 50 {
+        [72, 226, 152, 255]
+    } else if pct >= 20 {
+        [244, 196, 76, 255]
+    } else {
+        [244, 92, 108, 255]
+    }
 }
 
 impl ShellUi {
@@ -683,6 +775,7 @@ impl ShellUi {
             wifi_scroll: 0,
             bt_scroll: 0,
             bt_pin_draft: String::new(),
+            bt_codec_prompt: None,
             reload_report: None,
             unresponsive_app: None,
             wifi_password_target: None,
@@ -1219,8 +1312,9 @@ impl ShellUi {
             self.newly_installed_app_ids.clear();
         }
         self.wifi_password_target = None;
-        self.wifi_password_draft.clear();
-        self.bt_pin_draft.clear();
+        zeroize_string(&mut self.wifi_password_draft);
+        zeroize_string(&mut self.bt_pin_draft);
+        self.bt_codec_prompt = None;
         self.release_popup_buffers();
     }
 
@@ -1282,15 +1376,17 @@ impl ShellUi {
             if matches!(popup, ActivePopup::NetworkBt) {
                 self.wifi_scroll = 0;
                 self.wifi_password_target = None;
-                self.wifi_password_draft.clear();
+                zeroize_string(&mut self.wifi_password_draft);
             } else {
                 self.wifi_password_target = None;
-                self.wifi_password_draft.clear();
+                zeroize_string(&mut self.wifi_password_draft);
             }
             if matches!(popup, ActivePopup::Bluetooth) {
                 self.bt_scroll = 0;
+                self.bt_codec_prompt = None;
             } else {
-                self.bt_pin_draft.clear();
+                zeroize_string(&mut self.bt_pin_draft);
+                self.bt_codec_prompt = None;
             }
         }
     }
@@ -2674,8 +2770,8 @@ impl ShellUi {
             let clock_w = (self.painter.measure_text(&clock_label, 12.5) + 20).max(118);
             right_w += clock_w + 6;
             if self.taskbar_edit_mode {
-                let lock_w = (self.painter.measure_text("🔓 Edycja (Zablokuj)", 11.0) + 18)
-                    .clamp(112, 148);
+                let lock_w = (self.painter.measure_text("🔓 Edit Mode (Lock)", 11.0) + 18)
+                    .clamp(112, 152);
                 right_w += lock_w + 6;
             }
             for tile_id in config.effective_taskbar_tiles().iter().rev() {
@@ -3406,8 +3502,8 @@ impl ShellUi {
         self.anchor_media = fallback_anchor;
 
         if self.taskbar_edit_mode {
-            let lock_lbl = "🔓 Edycja (Zablokuj)";
-            let lock_w = (self.painter.measure_text(lock_lbl, 11.0) + 18).clamp(112, 148);
+            let lock_lbl = "🔓 Edit Mode (Lock)";
+            let lock_w = (self.painter.measure_text(lock_lbl, 11.0) + 18).clamp(112, 152);
             if right_x - lock_w > cursor_x + 48 {
                 right_x -= lock_w;
                 fill_rounded_rect(buf, pw, ph, right_x, btn_y, lock_w, btn_h, 10, [212, 142, 36, 235]);
@@ -3714,12 +3810,16 @@ impl ShellUi {
                             } else {
                                 UiAction::ToggleBluetoothPopup
                             },
-                            right_action: Some(UiAction::OpenContextMenu {
-                                target: ContextTarget::TaskbarPanel {
-                                    tile_id: Some("bluetooth".to_string()),
-                                },
-                                pos: (px + tx, py),
-                            }),
+                            right_action: if self.taskbar_edit_mode {
+                                Some(UiAction::OpenContextMenu {
+                                    target: ContextTarget::TaskbarPanel {
+                                        tile_id: Some("bluetooth".to_string()),
+                                    },
+                                    pos: (px + tx, py),
+                                })
+                            } else {
+                                Some(UiAction::ToggleBluetooth)
+                            },
                             scroll_action: None,
                             id: next_id,
                         });
@@ -4630,30 +4730,36 @@ impl ShellUi {
                 (w, h, anchored_x(anchors.net, w), shelf_y(h))
             }
             ActivePopup::Bluetooth => {
-                let w = 400.min(panel_geo.size.w - 24).max(316);
-                let bt_count = if !sys.bt_devices.is_empty() {
-                    sys.bt_devices.len()
-                } else {
-                    sys.bt_audio_devices.len()
-                };
+                let w = 456.min(panel_geo.size.w - 24).max(340);
+                let devices = effective_bt_device_list(sys);
                 let status_h = if !sys.bt_status_msg.is_empty() { 26 } else { 0 };
                 let prompt_h = match sys.bt_pairing_prompt.as_ref().map(|p| &p.kind) {
                     Some(crate::system_ctrl::BtPairingPromptKind::ConfirmPasskey(_)) => 76,
                     Some(_) => 94,
                     None => 0,
                 };
-                let list_h = if !sys.bluetooth_on {
-                    52
-                } else if bt_count == 0 {
+                let codec_prompt_h = if bt_popup_codec_prompt_active(self.bt_codec_prompt.as_ref(), sys) {
+                    142
+                } else {
+                    0
+                };
+                let list_h = if !sys.bluetooth_on || devices.is_empty() {
                     52
                 } else {
-                    let visible = bt_count.min(4) as i32;
-                    let audio_bonus = sys.bt_audio_devices.len().min(2) as i32 * 34;
-                    visible * 50 + audio_bonus
+                    let mut total = 0i32;
+                    for dev in devices.iter().skip(self.bt_scroll).take(4) {
+                        let audio_dev = sys
+                            .bt_audio_devices
+                            .iter()
+                            .find(|a| a.mac.eq_ignore_ascii_case(&dev.mac));
+                        let (row_h, _) = bt_device_card_layout(dev, audio_dev);
+                        total += row_h + 6;
+                    }
+                    total.max(52)
                 };
-                let h = (176 + status_h + prompt_h + list_h)
+                let h = (168 + status_h + prompt_h + codec_prompt_h + list_h)
                     .min(panel_geo.size.h - ph - 32)
-                    .max(246);
+                    .max(256);
                 (w, h, anchored_x(anchors.bt, w), shelf_y(h))
             }
             ActivePopup::MediaPlayer => {
@@ -4695,7 +4801,7 @@ impl ShellUi {
             }
             ActivePopup::ControlCenter => {
                 let w = 740.min(panel_geo.size.w - 24).max(480);
-                let h = 606.min(panel_geo.size.h - ph - 32).max(380);
+                let h = 720.min(panel_geo.size.h - ph - 32).max(380);
                 (w, h, anchored_x(anchors.control, w), shelf_y(h))
             }
             ActivePopup::PowerMenu => {
@@ -4736,8 +4842,8 @@ impl ShellUi {
                 (w, h, cx, cy)
             }
             ActivePopup::UpdateAvailable => {
-                let w = 560.min(popup_geo.size.w - 32).max(360);
-                let h = 296;
+                let w = 620.min(popup_geo.size.w - 32).max(380);
+                let h = 424.min(popup_geo.size.h - 40).max(320);
                 let (cx, cy) = center_in_popup(w, h);
                 (w, h, cx, cy)
             }
@@ -4748,7 +4854,10 @@ impl ShellUi {
                 (w, h, cx, cy)
             }
             ActivePopup::ContextMenu { target, pos } => {
-                let w = 276;
+                let w = match target {
+                    ContextTarget::TaskbarPanel { .. } => 316,
+                    _ => 276,
+                };
                 let h = match target {
                     ContextTarget::Desktop => match self.context_submenu {
                         ContextSubmenu::Apps => 420,
@@ -4763,6 +4872,8 @@ impl ShellUi {
                     ContextTarget::TaskbarPanel { tile_id } => {
                         if tile_id.as_deref() == Some("float") {
                             628
+                        } else if tile_id.as_deref() == Some("bluetooth") {
+                            464
                         } else if tile_id.is_some() {
                             432
                         } else {
@@ -4887,7 +4998,7 @@ impl ShellUi {
             confirm_sig,
             tiles_sig,
             format!(
-                "{}-{}-{}-{}-{}-{}-{}-{}-{}-{:?}-{}-{}-{}-{}-{}-{}-{}-{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                "{}-{}-{}-{}-{}-{}-{}-{}-{}-{:?}-{}-{}-{}-{}-{}-{}-{}-{}:{}:{}:{}:{}:{}:{}:{}:{}-{}-{}-{}-{}",
                 config.gap_px,
                 (config.master_ratio * 100.0).round() as i32,
                 config.border_width,
@@ -4899,6 +5010,10 @@ impl ShellUi {
                 config.auto_route_audio_roles,
                 config.vrr_mode,
                 config.video_battery_saver,
+                config.low_latency_mode,
+                config.mouse_accel_enabled,
+                config.mouse_raw_input,
+                config.mouse_anti_jump,
                 config.idle_refresh_hz,
                 config.dim_unfocused_windows,
                 config.freeze_hidden_windows,
@@ -4924,29 +5039,47 @@ impl ShellUi {
                     sys.bt_scanning,
                     sys.bt_status_msg,
                     format!(
-                        "{}|{}|{}|{}|{}",
+                        "{}|{}|{}|{}|{}|{:?}",
                         sys.bt_devices.len(),
                         self.bt_pin_draft,
                         sys.bt_devices
                             .iter()
                             .map(|d| format!(
-                                "{}:{}:{}:{:?}",
-                                d.mac, d.connected as u8, d.paired as u8, d.rssi
+                                "{}:{}:{}:{:?}:{:?}:{}:{}",
+                                d.mac,
+                                d.connected as u8,
+                                d.paired as u8,
+                                d.rssi,
+                                d.battery_pct,
+                                d.battery_status,
+                                d.battery_parts
+                                    .iter()
+                                    .map(|p| format!("{}={}:{}", p.label, p.pct, p.charging as u8))
+                                    .collect::<Vec<_>>()
+                                    .join("+")
                             ))
                             .collect::<Vec<_>>()
                             .join(","),
                         sys.bt_audio_devices
                             .iter()
                             .map(|a| format!(
-                                "{}:{}:{}",
-                                a.mac, a.active_mode, a.is_headset_hfp_active()
+                                "{}:{}:{}:{}:{}:{}",
+                                a.mac,
+                                a.active_mode,
+                                a.active_profile,
+                                a.active_codec_label,
+                                a.available_codecs.len(),
+                                a.is_headset_hfp_active()
                             ))
                             .collect::<Vec<_>>()
                             .join(","),
                         sys.bt_pairing_prompt
                             .as_ref()
                             .map(|p| format!("{}:{}:{:?}", p.id, p.mac, p.kind))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        self.bt_codec_prompt
+                            .as_ref()
+                            .map(|p| (&p.mac, &p.target_profile_id))
                     )
                 ),
                 format_args!(
@@ -4965,8 +5098,9 @@ impl ShellUi {
                 ),
                 updates.checking,
                 format!(
-                    "{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}",
+                    "{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}",
                     updates.github_latest_tag.as_deref().unwrap_or(""),
+                    updates.github_latest_known_tag.as_deref().unwrap_or(""),
                     config.audio_prevent_clipping,
                     self.reload_report
                         .as_ref()
@@ -4976,6 +5110,8 @@ impl ShellUi {
                     updates.download_verified,
                     updates.install_in_progress,
                     updates.install_error.as_deref().unwrap_or(""),
+                    updates.github_release_notes,
+                    updates.last_check_note,
                     sys.default_sink,
                     sys.default_source,
                     sys.dsp_target_sink.as_deref().unwrap_or(""),
@@ -5649,9 +5785,9 @@ impl ShellUi {
             ContextTarget::TaskbarPanel { tile_id } => {
                 items.push((
                     if self.taskbar_edit_mode {
-                        "🔒 Zablokuj pasek (Zakończ Drag & Drop)".into()
+                        "🔒 Lock Taskbar (Finish Drag & Drop)".into()
                     } else {
-                        "🔓 Odblokuj pasek / Tryb edycji (Drag & Drop)".into()
+                        "🔓 Unlock Taskbar / Edit Mode (Drag & Drop)".into()
                     },
                     UiAction::ToggleTaskbarEditMode,
                     self.taskbar_edit_mode,
@@ -5671,17 +5807,23 @@ impl ShellUi {
                                 config.layout_mode == mode,
                             ));
                         }
+                    } else if id == "bluetooth" {
+                        items.push((
+                            "📶 Quick Toggle Bluetooth ON / OFF".into(),
+                            UiAction::ToggleBluetooth,
+                            false,
+                        ));
                     }
                     let lbl = quick_tile_label(id);
                     items.push((
-                        format!("👁 Ukryj kafelek: {lbl}"),
+                        format!("👁 Hide Tile: {lbl}"),
                         UiAction::ToggleTaskbarQuickTileVisible(id.clone()),
                         false,
                     ));
                 }
                 items.push((
                     format!(
-                        "⇄ Wyrównanie aplikacji: {}",
+                        "⇄ App Alignment: {}",
                         config.taskbar_app_alignment.short_label()
                     ),
                     UiAction::CycleTaskbarAppAlignment,
@@ -5689,10 +5831,10 @@ impl ShellUi {
                 ));
                 items.push((
                     format!(
-                        "✨ Rozwijanie: {}",
+                        "✨ Tile Expansion: {}",
                         match config.taskbar_expansion_mode {
-                            TaskbarExpansionMode::DynamicInline => "Dynamiczne",
-                            TaskbarExpansionMode::AnchoredPopover => "Kompaktowe",
+                            TaskbarExpansionMode::DynamicInline => "Dynamic Inline",
+                            TaskbarExpansionMode::AnchoredPopover => "Compact Popover",
                         }
                     ),
                     UiAction::ToggleTaskbarExpansionMode,
@@ -5749,17 +5891,17 @@ impl ShellUi {
                     config.taskbar_dynamic_width,
                 ));
                 items.push((
-                    "🧩 Dostosuj i odkryj ukryte kafelki...".into(),
+                    "🧩 Customize & Show Hidden Tiles...".into(),
                     UiAction::OpenQuickTileCustomizer,
                     false,
                 ));
                 items.push((
-                    "🔄 Przywróć domyślne kafelki paska".into(),
+                    "🔄 Reset Taskbar Tiles to Default".into(),
                     UiAction::ResetTaskbarQuickTiles,
                     false,
                 ));
                 items.push((
-                    "⚙ Ustawienia systemowe...".into(),
+                    "⚙ System Settings...".into(),
                     UiAction::LaunchSystemSettings,
                     false,
                 ));
@@ -6661,8 +6803,9 @@ impl ShellUi {
                 .draw_text(buf, w, h, tx, fy + 16, btn_w - 6, label, 11.5, [236, 242, 255, 255]);
             self.popup_hits.push(HitRegion {
                 rect: Rectangle::new((ox + bx, oy + fy + 8).into(), (btn_w, 28).into()),
+                right_action: matches!(act, UiAction::ToggleBluetoothPopup)
+                    .then_some(UiAction::ToggleBluetooth),
                 action: act,
-                right_action: None,
                 scroll_action: None,
                 id: hit_id,
             });
@@ -6709,14 +6852,81 @@ impl ShellUi {
             h,
             40,
             y,
-            175,
+            100,
             "Bluetooth",
             15.5,
             [244, 247, 255, 255],
         );
+        let conn_count = sys.bt_devices.iter().filter(|d| d.connected).count();
+        let (hdr_badge_txt, hdr_badge_bg, hdr_badge_fg) = if sys.bt_scanning {
+            ("Scanning".to_string(), [38, 66, 114, 230], [156, 208, 255, 255])
+        } else if !sys.bluetooth_on {
+            ("Off".to_string(), [36, 42, 62, 220], [156, 168, 198, 225])
+        } else if conn_count > 0 {
+            (
+                format!("{conn_count} Active"),
+                [22, 68, 56, 235],
+                [108, 238, 182, 255],
+            )
+        } else {
+            ("Ready".to_string(), [28, 46, 78, 225], [142, 194, 255, 245])
+        };
+        let badge_w = (self.painter.measure_text(&hdr_badge_txt, 10.0) + 14).clamp(42, 86);
+        let badge_x = 124;
+        fill_rounded_rect(buf, w, h, badge_x, y, badge_w, 20, 10, hdr_badge_bg);
+        let btx = badge_x + (badge_w - self.painter.measure_text(&hdr_badge_txt, 10.0)) / 2;
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            btx,
+            y + 5,
+            badge_w - 6,
+            &hdr_badge_txt,
+            10.0,
+            hdr_badge_fg,
+        );
+
         let scan_lbl = if sys.bt_scanning { "Scanning..." } else { "Scan" };
         let scan_w = if sys.bt_scanning { 84 } else { 58 };
         let scan_x = w - 42 - scan_w - 8;
+        let ref_x = scan_x - 32;
+        let ref_hov = self.hovered_hit_id == Some(hit_id);
+        fill_rounded_rect(
+            buf,
+            w,
+            h,
+            ref_x,
+            y - 2,
+            26,
+            24,
+            7,
+            if ref_hov {
+                [accent[0], accent[1], accent[2], 215]
+            } else {
+                [28, 36, 58, 225]
+            },
+        );
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            ref_x + 7,
+            y + 3,
+            16,
+            "↻",
+            12.0,
+            [236, 244, 255, 255],
+        );
+        self.popup_hits.push(HitRegion {
+            rect: Rectangle::new((ox + ref_x, oy + y - 2).into(), (26, 24).into()),
+            action: UiAction::RefreshSystem,
+            right_action: None,
+            scroll_action: None,
+            id: hit_id,
+        });
+        hit_id += 1;
+
         let scan_hov = self.hovered_hit_id == Some(hit_id);
         fill_rounded_rect(
             buf,
@@ -7140,25 +7350,152 @@ impl ShellUi {
             }
         }
 
+        // 1.75. Interactive Codec Switch Impact Confirmation Prompt
+        if bt_popup_codec_prompt_active(self.bt_codec_prompt.as_ref(), sys) {
+            if let Some(ref prompt) = self.bt_codec_prompt.clone() {
+                fill_rounded_rect(buf, w, h, 14, y, w - 28, 134, 11, [20, 32, 58, 246]);
+                stroke_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    14,
+                    y,
+                    w - 28,
+                    134,
+                    11,
+                    1,
+                    [accent[0], accent[1], accent[2], 230],
+                );
+                let title_txt = format!(
+                    "Switch {} codec: {} -> {}?",
+                    prompt.device_name, prompt.from_codec, prompt.target_codec_label
+                );
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    24,
+                    y + 8,
+                    w - 48,
+                    &title_txt,
+                    12.0,
+                    [244, 248, 255, 255],
+                );
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    24,
+                    y + 25,
+                    w - 48,
+                    &format!("What happens next ({}):", prompt.target_quality_tier),
+                    10.5,
+                    [126, 206, 255, 245],
+                );
+                for (li, line) in prompt.impact_lines.iter().take(3).enumerate() {
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        26,
+                        y + 42 + li as i32 * 16,
+                        w - 52,
+                        &format!("• {line}"),
+                        10.0,
+                        [214, 226, 248, 240],
+                    );
+                }
+
+                let cancel_x = w - 216;
+                let cancel_hov = self.hovered_hit_id == Some(hit_id);
+                fill_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    cancel_x,
+                    y + 99,
+                    72,
+                    24,
+                    7,
+                    if cancel_hov { [62, 74, 104, 240] } else { [38, 48, 72, 228] },
+                );
+                let ctx_can = cancel_x + (72 - self.painter.measure_text("Cancel", 10.5)) / 2;
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    ctx_can,
+                    y + 105,
+                    64,
+                    "Cancel",
+                    10.5,
+                    [236, 242, 255, 255],
+                );
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + cancel_x, oy + y + 99).into(), (72, 24).into()),
+                    action: UiAction::CancelBluetoothCodecSwitch,
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+                hit_id += 1;
+
+                let conf_x = w - 136;
+                let conf_hov = self.hovered_hit_id == Some(hit_id);
+                fill_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    conf_x,
+                    y + 99,
+                    114,
+                    24,
+                    7,
+                    if conf_hov {
+                        [accent[0], accent[1], accent[2], 252]
+                    } else {
+                        [accent[0], accent[1], accent[2], 222]
+                    },
+                );
+                let conf_lbl = "Continue & Switch";
+                let ctx_conf = conf_x + (114 - self.painter.measure_text(conf_lbl, 10.5)) / 2;
+                self.painter.draw_text(
+                    buf,
+                    w,
+                    h,
+                    ctx_conf,
+                    y + 105,
+                    106,
+                    conf_lbl,
+                    10.5,
+                    [250, 252, 255, 255],
+                );
+                self.popup_hits.push(HitRegion {
+                    rect: Rectangle::new((ox + conf_x, oy + y + 99).into(), (114, 24).into()),
+                    action: UiAction::ConfirmBluetoothCodecSwitch,
+                    right_action: None,
+                    scroll_action: None,
+                    id: hit_id,
+                });
+                hit_id += 1;
+                y += 142;
+            }
+        }
+
         // 2. Scrollable Paired & Available Devices
         let footer_h = 44;
-        let devices: Vec<crate::system_ctrl::BluetoothDevice> = if !sys.bt_devices.is_empty() {
-            sys.bt_devices.clone()
-        } else {
-            sys.bt_audio_devices
-                .iter()
-                .map(|a| crate::system_ctrl::BluetoothDevice {
-                    mac: a.mac.clone(),
-                    name: a.name.clone(),
-                    paired: true,
-                    connected: true,
-                    has_audio: a.has_audio,
-                    has_mic: a.has_mic,
-                    rssi: None,
-                })
-                .collect()
-        };
+        let devices = effective_bt_device_list(sys);
 
+        let dev_hdr = if devices.len() > 3 {
+            format!(
+                "Devices ({})  ·  Scroll to view all ({}/{})",
+                devices.len(),
+                (self.bt_scroll + 1).min(devices.len()),
+                devices.len()
+            )
+        } else {
+            format!("Devices ({})", devices.len())
+        };
         self.painter.draw_text(
             buf,
             w,
@@ -7166,7 +7503,7 @@ impl ShellUi {
             18,
             y,
             w - 36,
-            &format!("Devices ({})", devices.len()),
+            &dev_hdr,
             11.5,
             [162, 178, 212, 235],
         );
@@ -7183,7 +7520,7 @@ impl ShellUi {
                     26,
                     y + 15,
                     w - 52,
-                    "Turn Bluetooth ON or click Scan to connect devices",
+                    "Turn Bluetooth ON (or right-click taskbar tile) to connect",
                     11.5,
                     [150, 165, 198, 225],
                 );
@@ -7219,17 +7556,17 @@ impl ShellUi {
                     .find(|a| a.mac.eq_ignore_ascii_case(&dev.mac));
                 let show_audio_modes = dev.connected
                     && audio_dev.is_some_and(|a| a.has_audio || a.has_mic);
-                let row_h = if show_audio_modes { 78 } else { 44 };
+                let (row_h, _) = bt_device_card_layout(dev, audio_dev);
                 if y + row_h > list_bottom {
                     break;
                 }
 
                 let row_bg = if dev.connected {
-                    [22, 34, 58, 232]
+                    [20, 32, 56, 236]
                 } else {
                     [20, 26, 44, 215]
                 };
-                fill_rounded_rect(buf, w, h, 14, y, w - 28, row_h, 9, row_bg);
+                fill_rounded_rect(buf, w, h, 14, y, w - 28, row_h, 10, row_bg);
                 if dev.connected {
                     stroke_rounded_rect(
                         buf,
@@ -7239,7 +7576,7 @@ impl ShellUi {
                         y,
                         w - 28,
                         row_h,
-                        9,
+                        10,
                         1,
                         [72, 226, 152, 165],
                     );
@@ -7247,43 +7584,84 @@ impl ShellUi {
 
                 let btn_w = if dev.connected { 78 } else { 68 };
                 let forget_w = if dev.paired && !dev.connected { 24 } else { 0 };
-                let right_reserved = btn_w + forget_w + 24;
+                let bat_w = if dev.battery_pct.is_some() { 58 } else { 0 };
+                let right_reserved = btn_w
+                    + forget_w
+                    + if forget_w > 0 { 6 } else { 0 }
+                    + bat_w
+                    + if bat_w > 0 { 8 } else { 0 }
+                    + 26;
+                let dev_glyph = if dev.has_audio {
+                    "\u{1F3A7}\u{FE0E}"
+                } else {
+                    "\u{1F517}\u{FE0E}"
+                };
+                self.painter.draw_text_monochrome(
+                    buf,
+                    w,
+                    h,
+                    22,
+                    y + 9,
+                    16,
+                    dev_glyph,
+                    11.5,
+                    if dev.connected {
+                        [114, 232, 182, 245]
+                    } else {
+                        [162, 182, 218, 220]
+                    },
+                );
                 self.painter.draw_text(
                     buf,
                     w,
                     h,
-                    24,
-                    y + 7,
-                    w - 24 - right_reserved,
+                    40,
+                    y + 8,
+                    (w - 40 - right_reserved).max(80),
                     &dev.name,
                     12.5,
                     [242, 246, 255, 255],
                 );
                 let rssi_lbl = match dev.rssi {
-                    Some(r) if r >= -55 => Some(format!("Closest ({r} dBm)")),
-                    Some(r) if r >= -68 => Some(format!("Near ({r} dBm)")),
-                    Some(r) if r >= -80 => Some(format!("Fair ({r} dBm)")),
-                    Some(r) => Some(format!("Weak ({r} dBm)")),
+                    Some(r) if r >= -55 => Some(format!("Closest {r} dBm")),
+                    Some(r) if r >= -68 => Some(format!("Near {r} dBm")),
+                    Some(r) if r >= -80 => Some(format!("Fair {r} dBm")),
+                    Some(r) => Some(format!("Weak {r} dBm")),
                     None => None,
                 };
+                let codec_tag = audio_dev
+                    .map(|a| a.active_codec_label.as_str())
+                    .filter(|s| !s.is_empty());
+                let bat_note = if !dev.battery_status.is_empty() {
+                    Some(dev.battery_status.as_str())
+                } else {
+                    None
+                };
                 let sub = if dev.connected {
-                    let base = if audio_dev.is_some_and(|a| a.is_headset_hfp_active()) {
-                        "Connected · Mic+Audio"
+                    let mut parts = Vec::new();
+                    if audio_dev.is_some_and(|a| a.is_headset_hfp_active()) {
+                        parts.push("Mic+Audio".to_string());
                     } else if audio_dev.is_some_and(|a| a.has_audio) {
-                        "Connected · HD Audio"
+                        parts.push("HD Stereo".to_string());
                     } else {
-                        "Connected"
-                    };
-                    if let Some(ref rl) = rssi_lbl {
-                        format!("{base} · {rl}")
-                    } else {
-                        base.to_string()
+                        parts.push("Connected".to_string());
                     }
-                } else if dev.paired {
+                    if let Some(c) = codec_tag {
+                        parts.push(c.to_string());
+                    }
+                    if let Some(bn) = bat_note {
+                        parts.push(bn.to_string());
+                    }
                     if let Some(ref rl) = rssi_lbl {
-                        format!("Paired · {rl}")
-                    } else {
-                        "Paired · Ready to connect".to_string()
+                        parts.push(rl.clone());
+                    }
+                    parts.join(" · ")
+                } else if dev.paired {
+                    match (&rssi_lbl, dev.battery_pct) {
+                        (Some(rl), Some(bp)) => format!("Paired · {bp}% · {rl}"),
+                        (Some(rl), None) => format!("Paired · {rl}"),
+                        (None, Some(bp)) => format!("Paired · Battery {bp}%"),
+                        (None, None) => "Paired · Ready to connect".to_string(),
                     }
                 } else if let Some(ref rl) = rssi_lbl {
                     format!("Nearby · {rl}")
@@ -7294,9 +7672,9 @@ impl ShellUi {
                     buf,
                     w,
                     h,
-                    24,
-                    y + 24,
-                    w - 24 - right_reserved,
+                    40,
+                    y + 25,
+                    (w - 40 - right_reserved).max(80),
                     &sub,
                     10.5,
                     if dev.connected {
@@ -7309,6 +7687,47 @@ impl ShellUi {
                 );
 
                 let abx = w - 22 - forget_w - if forget_w > 0 { 6 } else { 0 } - btn_w;
+                if let Some(pct) = dev.battery_pct {
+                    let bat_x = abx - 8 - bat_w;
+                    let charging = dev.battery_status.eq_ignore_ascii_case("charging")
+                        || dev.battery_parts.iter().any(|p| p.charging);
+                    let bat_col = bt_battery_color(pct, charging);
+                    fill_rounded_rect(buf, w, h, bat_x, y + 10, bat_w, 24, 6, [15, 22, 38, 235]);
+                    stroke_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        bat_x,
+                        y + 10,
+                        bat_w,
+                        24,
+                        6,
+                        1,
+                        [bat_col[0], bat_col[1], bat_col[2], 165],
+                    );
+                    let fill_w = (((bat_w - 8) as f32) * (pct.min(100) as f32 / 100.0))
+                        .round()
+                        .clamp(3.0, (bat_w - 8) as f32) as i32;
+                    fill_rounded_rect(buf, w, h, bat_x + 4, y + 29, fill_w, 3, 1, bat_col);
+                    let blbl = if charging {
+                        format!("⚡{pct}%")
+                    } else {
+                        format!("{pct}%")
+                    };
+                    let btx = bat_x + (bat_w - self.painter.measure_text(&blbl, 10.0)) / 2;
+                    self.painter.draw_text(
+                        buf,
+                        w,
+                        h,
+                        btx,
+                        y + 14,
+                        bat_w - 6,
+                        &blbl,
+                        10.0,
+                        bat_col,
+                    );
+                }
+
                 let a_hov = self.hovered_hit_id == Some(hit_id);
                 fill_rounded_rect(
                     buf,
@@ -7379,6 +7798,36 @@ impl ShellUi {
                     hit_id += 1;
                 }
 
+                let mut cy_inner = y + 44;
+                if dev.battery_parts.len() > 1 {
+                    let bar_w = w - 44;
+                    fill_rounded_rect(buf, w, h, 22, cy_inner, bar_w, 22, 6, [14, 20, 36, 225]);
+                    let count = dev.battery_parts.len().min(4) as i32;
+                    let part_w = (bar_w - 8) / count.max(1);
+                    for (pi, part) in dev.battery_parts.iter().take(4).enumerate() {
+                        let px_part = 26 + pi as i32 * part_w;
+                        let pcol = bt_battery_color(part.pct, part.charging);
+                        let charge_sym = if part.charging { "⚡" } else { "" };
+                        let p_txt = format!("{} {}{}%", part.label, charge_sym, part.pct);
+                        self.painter.draw_text(
+                            buf,
+                            w,
+                            h,
+                            px_part + 4,
+                            cy_inner + 4,
+                            part_w - 8,
+                            &p_txt,
+                            9.5,
+                            pcol,
+                        );
+                        let pfill = (((part_w - 10) as f32) * (part.pct.min(100) as f32 / 100.0))
+                            .round()
+                            .clamp(2.0, (part_w - 10).max(2) as f32) as i32;
+                        fill_rounded_rect(buf, w, h, px_part + 4, cy_inner + 18, pfill, 2, 1, pcol);
+                    }
+                    cy_inner += 26;
+                }
+
                 if show_audio_modes {
                     if let Some(bt) = audio_dev {
                         let mac_us = bt.mac.replace(':', "_").to_ascii_lowercase();
@@ -7411,7 +7860,7 @@ impl ShellUi {
                             } else {
                                 [28, 38, 62, 220]
                             };
-                            fill_rounded_rect(buf, w, h, mx, y + 44, mw, 24, 6, bg);
+                            fill_rounded_rect(buf, w, h, mx, cy_inner, mw, 24, 6, bg);
                             let check = if active { "✓\u{FE0E} " } else { "" };
                             let full_lbl = format!("{check}{lbl}");
                             self.painter.draw_text(
@@ -7419,7 +7868,7 @@ impl ShellUi {
                                 w,
                                 h,
                                 mx + 5,
-                                y + 50,
+                                cy_inner + 6,
                                 mw - 8,
                                 &full_lbl,
                                 9.5,
@@ -7431,7 +7880,7 @@ impl ShellUi {
                             );
                             if avail {
                                 self.popup_hits.push(HitRegion {
-                                    rect: Rectangle::new((ox + mx, oy + y + 44).into(), (mw, 24).into()),
+                                    rect: Rectangle::new((ox + mx, oy + cy_inner).into(), (mw, 24).into()),
                                     action: UiAction::ApplyBluetoothAudioMode {
                                         mac: bt.mac.clone(),
                                         name: bt.name.clone(),
@@ -7443,6 +7892,107 @@ impl ShellUi {
                                 });
                             }
                             hit_id += 1;
+                        }
+                        cy_inner += 32;
+
+                        if !bt.available_codecs.is_empty() {
+                            let cur_codec_display = if bt.active_codec_label.is_empty() {
+                                "Auto".to_string()
+                            } else {
+                                bt.active_codec_label.clone()
+                            };
+                            let active_tier = bt
+                                .available_codecs
+                                .iter()
+                                .find(|c| c.active)
+                                .map(|c| c.quality_tier.as_str())
+                                .unwrap_or("Click any codec below to preview & switch");
+                            self.painter.draw_text(
+                                buf,
+                                w,
+                                h,
+                                24,
+                                cy_inner + 2,
+                                w - 48,
+                                &format!("Codec: {cur_codec_display} · {active_tier}"),
+                                9.5,
+                                [154, 184, 226, 235],
+                            );
+                            cy_inner += 18;
+
+                            let cur_is_hfp = bt.is_headset_hfp_active();
+                            let cols = 4i32;
+                            let cw = (w - 56) / cols;
+                            for (ci, codec) in bt.available_codecs.iter().take(12).enumerate() {
+                                let row = ci as i32 / cols;
+                                let col = ci as i32 % cols;
+                                let cx_chip = 22 + col * (cw + 4);
+                                let cy_chip = cy_inner + row * 26;
+                                let is_pending = self.bt_codec_prompt.as_ref().is_some_and(|p| {
+                                    p.mac.eq_ignore_ascii_case(&bt.mac)
+                                        && p.target_profile_id == codec.profile_id
+                                });
+                                let bg = if codec.active {
+                                    [38, 128, 96, 235]
+                                } else if is_pending {
+                                    [188, 128, 36, 235]
+                                } else if self.hovered_hit_id == Some(hit_id) {
+                                    [52, 68, 108, 232]
+                                } else {
+                                    [24, 34, 56, 220]
+                                };
+                                fill_rounded_rect(buf, w, h, cx_chip, cy_chip, cw, 22, 6, bg);
+                                let prefix = if codec.active {
+                                    "✓\u{FE0E} "
+                                } else if is_pending {
+                                    "⏳ "
+                                } else {
+                                    ""
+                                };
+                                let chip_lbl = format!("{prefix}{}", codec.label);
+                                self.painter.draw_text(
+                                    buf,
+                                    w,
+                                    h,
+                                    cx_chip + 5,
+                                    cy_chip + 5,
+                                    cw - 8,
+                                    &chip_lbl,
+                                    9.5,
+                                    [242, 246, 255, 255],
+                                );
+                                if !codec.active {
+                                    let impact_lines =
+                                        crate::system_ctrl::describe_bt_codec_switch_impact(
+                                            &cur_codec_display,
+                                            cur_is_hfp,
+                                            codec,
+                                        );
+                                    self.popup_hits.push(HitRegion {
+                                        rect: Rectangle::new(
+                                            (ox + cx_chip, oy + cy_chip).into(),
+                                            (cw, 22).into(),
+                                        ),
+                                        action: UiAction::PromptBluetoothCodecSwitch(
+                                            BtCodecSwitchPrompt {
+                                                mac: bt.mac.clone(),
+                                                device_name: bt.name.clone(),
+                                                from_codec: cur_codec_display.clone(),
+                                                from_is_hfp: cur_is_hfp,
+                                                target_profile_id: codec.profile_id.clone(),
+                                                target_codec_label: codec.label.clone(),
+                                                target_quality_tier: codec.quality_tier.clone(),
+                                                target_is_hfp: codec.is_hfp,
+                                                impact_lines,
+                                            },
+                                        ),
+                                        right_action: None,
+                                        scroll_action: None,
+                                        id: hit_id,
+                                    });
+                                }
+                                hit_id += 1;
+                            }
                         }
                     }
                 }
@@ -7518,13 +8068,13 @@ impl ShellUi {
             18,
             y,
             210,
-            "🎵 Odtwarzacz multimediów",
+            "🎵 Media Player",
             15.0,
             [244, 247, 255, 255],
         );
         if sys.media_players.len() > 1 {
             let src_lbl = format!(
-                "Źródło ({}/{})",
+                "Source ({}/{})",
                 sys.active_media_player + 1,
                 sys.media_players.len()
             );
@@ -7585,7 +8135,7 @@ impl ShellUi {
                 24,
                 y + 14,
                 w - 48,
-                "Brak aktywnego odtwarzacza MPRIS2",
+                "No active MPRIS2 media player",
                 13.0,
                 [214, 226, 248, 240],
             );
@@ -7596,7 +8146,7 @@ impl ShellUi {
                 24,
                 y + 36,
                 w - 48,
-                "Uruchom Spotify, przeglądarkę, VLC lub mpv",
+                "Open Spotify, a browser, VLC, or mpv",
                 11.0,
                 [142, 160, 194, 225],
             );
@@ -7607,13 +8157,13 @@ impl ShellUi {
         let b3 = (w - 28 - 16) / 3;
         let is_playing = sys.current_media_player().is_some_and(|p| p.is_playing());
         let controls = [
-            ("⏮ Poprzedni", false, UiAction::MediaPrev),
+            ("⏮ Previous", false, UiAction::MediaPrev),
             (
-                if is_playing { "⏸ Pauza" } else { "▶️ Odtwórz" },
+                if is_playing { "⏸ Pause" } else { "▶️ Play" },
                 true,
                 UiAction::MediaPlayPause,
             ),
-            ("Następny ⏭", false, UiAction::MediaNext),
+            ("Next ⏭", false, UiAction::MediaNext),
         ];
         for (i, (lbl, primary, act)) in controls.into_iter().enumerate() {
             let bx = 14 + (i as i32) * (b3 + 8);
@@ -7651,9 +8201,9 @@ impl ShellUi {
 
         let (vol_pct, vol_muted) = sys.default_output_vol();
         let vol_lbl = if vol_muted {
-            format!("Głośność wyjścia: {vol_pct}% (Wyciszono)")
+            format!("Output Volume: {vol_pct}% (Muted)")
         } else {
-            format!("Głośność wyjścia: {vol_pct}%")
+            format!("Output Volume: {vol_pct}%")
         };
         fill_rounded_rect(buf, w, h, 14, y, w - 28, 56, 9, [20, 26, 44, 220]);
         self.painter
@@ -7790,6 +8340,12 @@ impl ShellUi {
                     if config.video_battery_saver { "Vid Saver: ON".into() } else { "Vid Saver: OFF".into() },
                     config.video_battery_saver,
                     UiAction::ToggleVideoBatterySaver,
+                )),
+                "low_latency" => Some((
+                    k.clone(),
+                    if config.low_latency_mode { "Low Lat: ON".into() } else { "Low Lat: OFF".into() },
+                    config.low_latency_mode,
+                    UiAction::ToggleLowLatencyMode,
                 )),
                 _ => None,
             })
@@ -8258,28 +8814,34 @@ impl ShellUi {
         }
         y += 34;
 
-        let u2 = (w - 34) / 2;
+        let u3 = (w - 40) / 3;
         let util_tiles = [
             (
-                if config.dim_unfocused_windows {
-                    "Dim Inactive: ON".to_string()
+                if config.low_latency_mode {
+                    "Low Lat: ON".to_string()
                 } else {
-                    "Dim Inactive: OFF".to_string()
+                    "Low Lat: OFF".to_string()
                 },
-                config.dim_unfocused_windows,
-                UiAction::ToggleDimUnfocused,
+                config.low_latency_mode,
+                UiAction::ToggleLowLatencyMode,
             ),
             (
-                format!(
-                    "Trim RAM ({}% • {}MB free)",
-                    sys.memory.used_pct, sys.memory.available_mb
-                ),
+                if !config.mouse_accel_enabled {
+                    "Mouse: Flat 1:1".to_string()
+                } else {
+                    "Mouse: Adapt".to_string()
+                },
+                !config.mouse_accel_enabled,
+                UiAction::ToggleMouseAccel,
+            ),
+            (
+                format!("Trim RAM ({}%)", sys.memory.used_pct),
                 false,
                 UiAction::CleanRamCacheNow { deep_kernel: false },
             ),
         ];
         for (i, (lbl, on, act)) in util_tiles.into_iter().enumerate() {
-            let ux = 14 + i as i32 * (u2 + 6);
+            let ux = 14 + i as i32 * (u3 + 6);
             let hovered = self.hovered_hit_id == Some(hit_id);
             fill_rounded_rect(
                 buf,
@@ -8287,7 +8849,7 @@ impl ShellUi {
                 h,
                 ux,
                 y,
-                u2,
+                u3,
                 28,
                 7,
                 if on {
@@ -8298,11 +8860,11 @@ impl ShellUi {
                     [24, 31, 50, 220]
                 },
             );
-            let tx = ux + (u2 - self.painter.measure_text(&lbl, 11.0)) / 2;
+            let tx = ux + (u3 - self.painter.measure_text(&lbl, 10.5)) / 2;
             self.painter
-                .draw_text(buf, w, h, tx, y + 8, u2 - 8, &lbl, 11.0, [240, 246, 255, 255]);
+                .draw_text(buf, w, h, tx, y + 8, u3 - 6, &lbl, 10.5, [240, 246, 255, 255]);
             self.popup_hits.push(HitRegion {
-                rect: Rectangle::new((ox + ux, oy + y).into(), (u2, 28).into()),
+                rect: Rectangle::new((ox + ux, oy + y).into(), (u3, 28).into()),
                 action: act,
                 right_action: None,
                 scroll_action: None,
@@ -10829,6 +11391,66 @@ impl ShellUi {
                     cw,
                     &mut y,
                     &mut hit_id,
+                    "Low Latency Mode (Direct Scanout, Unthrottled Refresh)",
+                    config.low_latency_mode,
+                    accent,
+                    UiAction::ToggleLowLatencyMode,
+                );
+                self.draw_cc_toggle(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    "Disable Mouse Acceleration (1:1 Flat Curve)",
+                    !config.mouse_accel_enabled,
+                    accent,
+                    UiAction::ToggleMouseAccel,
+                );
+                self.draw_cc_toggle(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    "Direct Raw Mouse Sensor Input (delta_unaccel)",
+                    config.mouse_raw_input,
+                    accent,
+                    UiAction::ToggleMouseRawInput,
+                );
+                self.draw_cc_toggle(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
+                    "Anti-Jump Mouse Spike Protection",
+                    config.mouse_anti_jump,
+                    accent,
+                    UiAction::ToggleMouseAntiJump,
+                );
+                self.draw_cc_toggle(
+                    buf,
+                    w,
+                    h,
+                    ox,
+                    oy,
+                    cx,
+                    cw,
+                    &mut y,
+                    &mut hit_id,
                     "Dim Unfocused Windows (Keeps Active Bright)",
                     config.dim_unfocused_windows,
                     accent,
@@ -11233,40 +11855,89 @@ impl ShellUi {
     ) {
         let accent = config.accent_rgb();
         let mut hit_id = 9870usize;
-        let tag = updates.github_latest_tag.clone().unwrap_or_default();
+        let tag = updates
+            .github_latest_tag
+            .clone()
+            .or_else(|| updates.github_latest_known_tag.clone())
+            .unwrap_or_default();
         self.painter
-            .draw_text(buf, w, h, 24, 20, w - 48, "Update available", 17.0, [246, 249, 255, 255]);
-        let head = format!("Velox {} is ready (you have v{})", tag, updates.current_version);
-        self.painter
-            .draw_text(buf, w, h, 24, 46, w - 48, &head, 12.0, [accent[0], accent[1], accent[2], 255]);
-        fill_rounded_rect(buf, w, h, 24, 70, w - 48, 1, 0, [68, 88, 132, 120]);
-
-        let notes = if updates.github_release_notes.is_empty() {
-            "No release notes provided.".to_string()
+            .draw_text(buf, w, h, 24, 18, w - 48, "Velox WM GitHub Update", 17.0, [246, 249, 255, 255]);
+        let head = if tag.is_empty() {
+            format!("Running Velox v{}", updates.current_version)
         } else {
-            updates.github_release_notes.chars().take(190).collect::<String>()
+            format!("Release {tag} is ready (installed: v{})", updates.current_version)
         };
         self.painter
-            .draw_text(buf, w, h, 24, 82, w - 48, &notes, 11.0, [176, 192, 222, 235]);
+            .draw_text(buf, w, h, 24, 44, w - 48, &head, 12.2, [accent[0], accent[1], accent[2], 255]);
+
+        let box_y = 70;
+        let box_h = (h - 166).max(120);
+        fill_rounded_rect(buf, w, h, 24, box_y, w - 48, box_h, 10, [13, 19, 34, 228]);
+        stroke_rounded_rect(buf, w, h, 24, box_y, w - 48, box_h, 10, 1, [68, 92, 138, 135]);
+        let notes_hdr = if tag.is_empty() {
+            "What Was Changed (Release Notes)".to_string()
+        } else {
+            format!("What Was Changed in {tag}")
+        };
+        self.painter.draw_text(
+            buf,
+            w,
+            h,
+            34,
+            box_y + 10,
+            w - 68,
+            &notes_hdr,
+            11.5,
+            [156, 212, 255, 245],
+        );
+
+        let wrapped = if updates.github_release_notes.trim().is_empty() {
+            vec![
+                "No release notes body provided on this GitHub release.".to_string(),
+                "Check CHANGELOG.md or GitHub Releases for full details.".to_string(),
+            ]
+        } else {
+            let max_chars = ((w - 76) / 6).max(40) as usize;
+            let max_lines = ((box_h - 44) / 18).max(4) as usize;
+            crate::updates::wrap_release_note_lines(&updates.github_release_notes, max_chars, max_lines)
+        };
+        let mut ly = box_y + 32;
+        for line in wrapped {
+            let col = if line.starts_with('[') {
+                [136, 224, 192, 248]
+            } else {
+                [198, 212, 238, 240]
+            };
+            self.painter.draw_text(buf, w, h, 34, ly, w - 68, &line, 11.0, col);
+            ly += 18;
+        }
 
         let (status, col) = if let Some(err) = &updates.install_error {
             (err.clone(), [236, 120, 120, 255])
         } else if updates.downloading {
-            ("Downloading and verifying...".to_string(), [244, 212, 100, 255])
+            ("Downloading package & verifying SHA-256 checksum...".to_string(), [244, 212, 100, 255])
+        } else if updates.install_in_progress {
+            ("Installing verified binaries & creating rollback snapshot...".to_string(), [244, 212, 100, 255])
         } else if updates.download_verified {
             let sha = updates.download_sha256.clone().unwrap_or_default();
             (format!("Downloaded & verified (SHA-256 {}...)", &sha[..sha.len().min(12)]), [72, 224, 152, 255])
+        } else if let Some(url) = &updates.github_release_url {
+            (
+                format!("Snapshot created before install • {url}"),
+                [140, 162, 198, 230],
+            )
         } else {
             (
                 "A verified rollback snapshot is created before anything is installed.".to_string(),
-                [140, 158, 192, 230],
+                [140, 162, 198, 230],
             )
         };
-        self.painter.draw_text(buf, w, h, 24, 150, w - 48, &status, 11.2, col);
+        self.painter
+            .draw_text(buf, w, h, 24, box_y + box_h + 12, w - 48, &status, 11.0, col);
 
         let busy = updates.downloading || updates.install_in_progress;
         let btn_h = 36;
-        let by = h - 56;
+        let by = h - 54;
         let gap = 10;
         let bw = (w - 48 - gap * 2) / 3;
         let buttons: [(&str, UiAction, bool); 3] = [
@@ -14822,9 +15493,22 @@ mod tests {
         cfg.taskbar_dynamic_width = true;
         ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
 
-        // 2. Separate Wi-Fi, Bluetooth, and Media Player tiles exist and open their own popups
+        // 2. Separate Wi-Fi, Bluetooth, and Media Player tiles exist and open their own popups;
+        // right-clicking the Bluetooth tile quick-toggles Bluetooth directly unless in Edit Mode.
         assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleNetworkPopup));
-        assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleBluetoothPopup));
+        let bt_hit_rect = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::ToggleBluetoothPopup)
+            .expect("bluetooth tile hit")
+            .rect;
+        let bt_pt: Point<f64, Logical> = (
+            (bt_hit_rect.loc.x + bt_hit_rect.size.w / 2) as f64,
+            (bt_hit_rect.loc.y + bt_hit_rect.size.h / 2) as f64,
+        )
+            .into();
+        assert_eq!(ui.click_at(bt_pt, false), Some(UiAction::ToggleBluetoothPopup));
+        assert_eq!(ui.click_at(bt_pt, true), Some(UiAction::ToggleBluetooth));
         assert!(ui.panel_hits.iter().any(|h| h.action == UiAction::ToggleMediaPopup));
 
         ui.toggle_media_popup();
@@ -14850,8 +15534,37 @@ mod tests {
         ));
 
         // 4. Unlocking taskbar edit mode enables direct Drag-and-Drop reordering of tiles
+        // and exposes the tile-scoped taskbar context menu on Bluetooth right-click.
         ui.taskbar_edit_mode = true;
         ui.ensure_panel(primary_geo, &cfg, 0, &ws_counts, &tasks, 1, &sys, &notifs, &updates, "14:30", "Thu 26 Nov");
+        let bt_edit_rect = ui
+            .panel_hits
+            .iter()
+            .find(|h| h.action == UiAction::BeginTaskbarTileDrag("bluetooth".to_string()))
+            .expect("bluetooth drag hit in edit mode")
+            .rect;
+        let bt_edit_pt: Point<f64, Logical> = (
+            (bt_edit_rect.loc.x + bt_edit_rect.size.w / 2) as f64,
+            (bt_edit_rect.loc.y + bt_edit_rect.size.h / 2) as f64,
+        )
+            .into();
+        let bt_edit_act = ui.click_at(bt_edit_pt, true);
+        assert!(matches!(
+            bt_edit_act,
+            Some(UiAction::OpenContextMenu {
+                target: ContextTarget::TaskbarPanel {
+                    tile_id: Some(ref id),
+                },
+                ..
+            }) if id == "bluetooth"
+        ));
+        if let Some(UiAction::OpenContextMenu { target, pos }) = bt_edit_act {
+            ui.open_context_menu(target, pos);
+            ui.ensure_popup(primary_geo, primary_geo, &cfg, &ws_counts, &tasks, &globals, &apps, &sys, &notifs, &updates, "14:30:00");
+            assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleBluetooth));
+            assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleTaskbarEditMode));
+            ui.close_popup();
+        }
         assert!(ui
             .panel_hits
             .iter()
@@ -15594,6 +16307,25 @@ mod tests {
                 has_audio: true,
                 has_mic: true,
                 rssi: Some(-46),
+                battery_pct: Some(82),
+                battery_parts: vec![
+                    crate::system_ctrl::BluetoothBatteryPart {
+                        label: "Left".into(),
+                        pct: 82,
+                        charging: false,
+                    },
+                    crate::system_ctrl::BluetoothBatteryPart {
+                        label: "Right".into(),
+                        pct: 88,
+                        charging: false,
+                    },
+                    crate::system_ctrl::BluetoothBatteryPart {
+                        label: "Case".into(),
+                        pct: 60,
+                        charging: true,
+                    },
+                ],
+                battery_status: "Charging".into(),
             },
             crate::system_ctrl::BluetoothDevice {
                 mac: "AA:BB:CC:DD:EE:02".into(),
@@ -15603,6 +16335,7 @@ mod tests {
                 has_audio: false,
                 has_mic: false,
                 rssi: Some(-62),
+                ..Default::default()
             },
         ];
         sys.bt_audio_devices.push(crate::system_ctrl::BluetoothAudioDevice {
@@ -15610,7 +16343,32 @@ mod tests {
             name: "WH-1000XM5".into(),
             has_audio: true,
             has_mic: true,
+            active_profile: "a2dp-sink-aac".into(),
             active_mode: "audio_only".into(),
+            active_codec_label: "AAC".into(),
+            available_codecs: vec![
+                crate::system_ctrl::BluetoothCodecOption {
+                    profile_id: "a2dp-sink-ldac".into(),
+                    label: "LDAC".into(),
+                    quality_tier: "Hi-Res · up to 990 kbps".into(),
+                    is_hfp: false,
+                    active: false,
+                },
+                crate::system_ctrl::BluetoothCodecOption {
+                    profile_id: "a2dp-sink-aac".into(),
+                    label: "AAC".into(),
+                    quality_tier: "Balanced · 256 kbps".into(),
+                    is_hfp: false,
+                    active: true,
+                },
+                crate::system_ctrl::BluetoothCodecOption {
+                    profile_id: "headset-head-unit-msbc".into(),
+                    label: "mSBC".into(),
+                    quality_tier: "HD Voice + Mic · 16 kHz".into(),
+                    is_hfp: true,
+                    active: false,
+                },
+            ],
             ..Default::default()
         });
         sys.bt_pairing_prompt = Some(crate::system_ctrl::BtPairingPrompt {
@@ -15628,9 +16386,28 @@ mod tests {
         ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ToggleBluetooth));
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ScanBluetooth));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::RefreshSystem));
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::DisconnectBluetooth("AA:BB:CC:DD:EE:01".into())));
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ConnectBluetooth("AA:BB:CC:DD:EE:02".into())));
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ForgetBluetooth("AA:BB:CC:DD:EE:02".into())));
+
+        // Clicking an inactive codec opens an impact confirmation prompt with Continue & Cancel actions.
+        let ldac_prompt = ui
+            .popup_hits
+            .iter()
+            .find_map(|h| match &h.action {
+                UiAction::PromptBluetoothCodecSwitch(p) if p.target_codec_label == "LDAC" => {
+                    Some(p.clone())
+                }
+                _ => None,
+            })
+            .expect("LDAC codec chip prompt action");
+        assert!(ldac_prompt.impact_lines.iter().any(|l| l.contains("LDAC")));
+        ui.bt_codec_prompt = Some(ldac_prompt);
+        ui.ensure_popup(geo, geo, &cfg, &ws_counts, &[], &[], &[], &sys, &notifs, &updates, "14:30:00");
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::ConfirmBluetoothCodecSwitch));
+        assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::CancelBluetoothCodecSwitch));
+        ui.bt_codec_prompt = None;
         assert!(ui.popup_hits.iter().any(|h| h.action == UiAction::RespondBluetoothPairing {
             prompt_id: 7,
             accepted: true,

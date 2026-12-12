@@ -316,8 +316,9 @@ class NotifServer:
             )
             return
         if method == "GetServerInformation":
+            ver = sys.argv[1] if len(sys.argv) > 1 else "0.7.2"
             invocation.return_value(
-                GLib.Variant("(ssss)", ("velox-wm", "Velox", "0.6.0", "1.2"))
+                GLib.Variant("(ssss)", ("velox-wm", "Velox", ver, "1.2"))
             )
             return
         if method == "CloseNotification":
@@ -435,7 +436,7 @@ impl NotificationService {
                 .spawn(move || {
                     while !stop_bg.load(Ordering::Relaxed) {
                         let Ok(mut child) = Command::new("python3")
-                            .args(["-u", "-c", DBUS_NOTIFY_BRIDGE_PY])
+                            .args(["-u", "-c", DBUS_NOTIFY_BRIDGE_PY, env!("CARGO_PKG_VERSION")])
                             .stdin(Stdio::piped())
                             .stdout(Stdio::piped())
                             .stderr(Stdio::null())

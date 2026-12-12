@@ -1,7 +1,8 @@
 use std::{
     collections::HashSet,
-    fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    fs::{self, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -33,13 +34,16 @@ pub enum SnapZone {
 
 pub const SEAMLESS_RELOAD_EXIT_CODE: i32 = 42;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpdateStatus {
     pub current_version: String,
     pub local_update_ready: bool,
     pub github_latest_tag: Option<String>,
     pub github_release_url: Option<String>,
     pub github_release_notes: String,
+    pub github_latest_known_tag: Option<String>,
+    pub github_known_release_url: Option<String>,
     pub github_tarball_url: Option<String>,
     pub github_asset_name: Option<String>,
     pub github_asset_url: Option<String>,
@@ -54,6 +58,36 @@ pub struct UpdateStatus {
     pub install_error: Option<String>,
     pub last_snapshot_path: Option<String>,
     pub last_check_note: String,
+}
+
+impl UpdateStatus {
+    pub fn status_path() -> PathBuf {
+        private_runtime_dir().join("velox-update-status.json")
+    }
+
+    pub fn save_to(&self, path: &Path) -> bool {
+        let Ok(bytes) = serde_json::to_vec(self) else {
+            return false;
+        };
+        write_private_file_atomic(path, &bytes).is_ok()
+    }
+
+    pub fn save(&self) -> bool {
+        self.save_to(&Self::status_path())
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let raw = read_private_file_to_string(path, false)?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn load() -> Option<Self> {
+        Self::load_from(&Self::status_path())
+    }
+
+    pub fn modified_nanos() -> u128 {
+        private_file_modified_nanos(&Self::status_path())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +148,7 @@ pub struct ReloadWindowEntry {
 pub struct ReloadSessionSnapshot {
     pub created_epoch: u64,
     pub active_workspace: usize,
+    pub locked: bool,
     pub windows: Vec<ReloadWindowEntry>,
     pub notifications: Vec<NotificationItem>,
 }
@@ -179,6 +214,10 @@ impl UpdateWatcher {
             last_snapshot_path: latest_verified_snapshot_label(),
             ..Default::default()
         }));
+        {
+            let initial = status.lock().unwrap().clone();
+            let _ = initial.save();
+        }
         let version = Arc::new(AtomicU64::new(1));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -224,7 +263,7 @@ impl UpdateWatcher {
                     // 1. Detect freshly installed /usr/local/bin/velox-wm (e.g. after running install.sh)
                     if let (Some(boot), Some(now_fp)) = (boot_fp, read_fingerprint(&boot_path)) {
                         if now_fp != boot {
-                            {
+                            let snap = {
                                 let mut st = status_bg.lock().unwrap();
                                 if !st.local_update_ready {
                                     st.local_update_ready = true;
@@ -233,7 +272,13 @@ impl UpdateWatcher {
                                         "New build installed on disk — ready to reload seamlessly"
                                             .to_string();
                                     ver_bg.fetch_add(1, Ordering::AcqRel);
+                                    Some(st.clone())
+                                } else {
+                                    None
                                 }
+                            };
+                            if let Some(s) = snap {
+                                let _ = s.save();
                             }
                             if !announced_local {
                                 announced_local = true;
@@ -269,58 +314,94 @@ impl UpdateWatcher {
                             ver_bg.fetch_add(1, Ordering::AcqRel);
                         }
                         let res = fetch_latest_github_release(&repo);
-                        let mut st = status_bg.lock().unwrap();
-                        st.checking = false;
-                        match res {
-                            Ok(Some(rel)) => {
-                                if is_newer_version(&rel.tag, &st.current_version) {
-                                    let is_new_tag =
-                                        st.github_latest_tag.as_deref() != Some(rel.tag.as_str());
-                                    st.github_latest_tag = Some(rel.tag.clone());
-                                    st.github_release_url = Some(rel.html_url.clone());
+                        let mut push_up_to_date_toast: Option<String> = None;
+                        let snap = {
+                            let mut st = status_bg.lock().unwrap();
+                            st.checking = false;
+                            match res {
+                                Ok(Some(rel)) => {
+                                    st.github_latest_known_tag = Some(rel.tag.clone());
+                                    st.github_known_release_url = Some(rel.html_url.clone());
                                     st.github_release_notes = rel.notes.clone();
-                                    st.github_tarball_url = rel.tarball_url.clone();
-                                    st.github_asset_name = rel.asset_name.clone();
-                                    st.github_asset_url = rel.asset_url.clone();
-                                    st.github_checksum_url = rel.checksum_url.clone();
-                                    st.last_check_note =
-                                        format!("GitHub release {} available", rel.tag);
-                                    if is_new_tag || announced_gh_tag != rel.tag {
-                                        announced_gh_tag = rel.tag.clone();
-                                        st.new_release_seq = st.new_release_seq.saturating_add(1);
-                                        notifier.push_internal(
-                                            "Velox Updater",
-                                            &format!("Velox {} Available on GitHub", rel.tag),
-                                            "Choose Download & Install, Just Download, or Not Now in the update dialog.",
-                                            NotificationUrgency::Normal,
-                                            vec![NotificationAction {
-                                                key: "velox-update-prompt".to_string(),
-                                                label: "Review Update".to_string(),
-                                            }],
-                                            true,
-                                            16_000,
-                                        );
+                                    if is_newer_version(&rel.tag, &st.current_version) {
+                                        let is_new_tag = st.github_latest_tag.as_deref()
+                                            != Some(rel.tag.as_str());
+                                        st.github_latest_tag = Some(rel.tag.clone());
+                                        st.github_release_url = Some(rel.html_url.clone());
+                                        st.github_tarball_url = rel.tarball_url.clone();
+                                        st.github_asset_name = rel.asset_name.clone();
+                                        st.github_asset_url = rel.asset_url.clone();
+                                        st.github_checksum_url = rel.checksum_url.clone();
+                                        st.last_check_note =
+                                            format!("GitHub release {} available", rel.tag);
+                                        if is_new_tag || force_gh || announced_gh_tag != rel.tag {
+                                            st.new_release_seq =
+                                                st.new_release_seq.saturating_add(1);
+                                        }
+                                        if is_new_tag || announced_gh_tag != rel.tag {
+                                            announced_gh_tag = rel.tag.clone();
+                                            notifier.push_internal(
+                                                "Velox Updater",
+                                                &format!("Velox {} Available on GitHub", rel.tag),
+                                                "Choose Download & Install, Just Download, or Not Now in the update dialog.",
+                                                NotificationUrgency::Normal,
+                                                vec![NotificationAction {
+                                                    key: "velox-update-prompt".to_string(),
+                                                    label: "Review Update".to_string(),
+                                                }],
+                                                true,
+                                                16_000,
+                                            );
+                                        }
+                                    } else {
+                                        st.github_latest_tag = None;
+                                        st.github_release_url = Some(rel.html_url.clone());
+                                        st.github_tarball_url = None;
+                                        st.github_asset_name = None;
+                                        st.github_asset_url = None;
+                                        st.github_checksum_url = None;
+                                        st.last_check_note =
+                                            format!("Up to date (v{})", st.current_version);
+                                        if force_gh {
+                                            push_up_to_date_toast = Some(format!(
+                                                "Velox v{} matches latest GitHub release ({})",
+                                                st.current_version, rel.tag
+                                            ));
+                                        }
                                     }
-                                } else {
-                                    st.github_latest_tag = None;
-                                    st.github_release_notes.clear();
-                                    st.github_tarball_url = None;
-                                    st.github_asset_name = None;
-                                    st.github_asset_url = None;
-                                    st.github_checksum_url = None;
+                                }
+                                Ok(None) => {
                                     st.last_check_note =
                                         format!("Up to date (v{})", st.current_version);
+                                    if force_gh {
+                                        push_up_to_date_toast = Some(format!(
+                                            "Velox v{} is active (no tagged GitHub releases published yet)",
+                                            st.current_version
+                                        ));
+                                    }
+                                }
+                                Err(msg) => {
+                                    st.last_check_note = msg.clone();
+                                    if force_gh {
+                                        push_up_to_date_toast = Some(msg);
+                                    }
                                 }
                             }
-                            Ok(None) => {
-                                st.last_check_note =
-                                    format!("Up to date (v{})", st.current_version);
-                            }
-                            Err(msg) => {
-                                st.last_check_note = msg;
-                            }
+                            ver_bg.fetch_add(1, Ordering::AcqRel);
+                            st.clone()
+                        };
+                        let _ = snap.save();
+                        if let Some(detail) = push_up_to_date_toast {
+                            notifier.push_internal(
+                                "Velox Updater",
+                                &format!("Velox v{}", snap.current_version),
+                                &detail,
+                                NotificationUrgency::Low,
+                                vec![],
+                                false,
+                                5_000,
+                            );
                         }
-                        ver_bg.fetch_add(1, Ordering::AcqRel);
                     }
 
                     // 3. Handle GitHub Download / Download & Install in background worker
@@ -393,69 +474,307 @@ impl UpdateWatcher {
 }
 
 pub fn reload_state_path() -> PathBuf {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-        return PathBuf::from(rt).join("velox-reload-state.json");
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/velox-reload-{uid}.json"))
+    private_runtime_dir().join("velox-reload-state.json")
 }
 
 pub fn external_cmd_path() -> PathBuf {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-        return PathBuf::from(rt).join("velox-wm-cmd");
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/velox-wm-cmd-{uid}"))
+    private_runtime_dir().join("velox-wm-cmd")
 }
 
 pub fn send_external_cmd(cmd: &str) {
-    let _ = fs::write(external_cmd_path(), cmd.as_bytes());
+    let _ = write_private_file_atomic(&external_cmd_path(), cmd.as_bytes());
+}
+
+fn take_private_cmd(path: &Path) -> Option<String> {
+    let raw = read_private_file_to_string(path, true)?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 pub fn take_external_cmd() -> Option<String> {
-    let p = external_cmd_path();
-    let raw = fs::read_to_string(&p).ok()?;
-    let _ = fs::remove_file(&p);
-    let trimmed = raw.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
+    take_private_cmd(&external_cmd_path())
 }
 
 pub fn settings_cmd_path() -> PathBuf {
-    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
-        return PathBuf::from(rt).join("velox-settings-cmd");
-    }
-    let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/velox-settings-cmd-{uid}"))
+    private_runtime_dir().join("velox-settings-cmd")
 }
 
 pub fn send_settings_cmd(cmd: &str) {
-    let _ = fs::write(settings_cmd_path(), cmd.as_bytes());
+    let _ = write_private_file_atomic(&settings_cmd_path(), cmd.as_bytes());
 }
 
 pub fn take_settings_cmd() -> Option<String> {
-    let p = settings_cmd_path();
-    let raw = fs::read_to_string(&p).ok()?;
-    let _ = fs::remove_file(&p);
-    let trimmed = raw.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
+    take_private_cmd(&settings_cmd_path())
+}
+
+pub fn private_runtime_dir() -> PathBuf {
+    let euid = unsafe { libc::geteuid() };
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(rt);
+        if fs::symlink_metadata(&p)
+            .map(|m| {
+                m.is_dir()
+                    && !m.file_type().is_symlink()
+                    && m.uid() == euid
+                    && (m.mode() & 0o077) == 0
+            })
+            .unwrap_or(false)
+        {
+            return p;
+        }
+    }
+    let run_dir = state_base_dir().join("run");
+    let _ = ensure_private_parent_dir(&run_dir, euid);
+    run_dir
+}
+
+pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let euid = unsafe { libc::geteuid() };
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    if !parent.as_os_str().is_empty() && !ensure_private_parent_dir(parent, euid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "unsafe parent directory",
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing symlink or unowned destination",
+            ));
+        }
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".velox-tmp.{base_name}.{pid}.{seq}.tmp"));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)?;
+    if let Err(err) = f.write_all(bytes).and_then(|_| f.flush()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn read_private_file_to_string(path: &Path, remove_after: bool) -> Option<String> {
+    let euid = unsafe { libc::geteuid() };
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink()
+        || !sym_meta.is_file()
+        || sym_meta.uid() != euid
+        || (sym_meta.mode() & 0o077) != 0
+    {
+        return None;
+    }
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let fd_meta = f.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.uid() != euid || (fd_meta.mode() & 0o077) != 0 {
+        return None;
+    }
+    let mut out = String::new();
+    f.read_to_string(&mut out).ok()?;
+    drop(f);
+    if remove_after {
+        let _ = fs::remove_file(path);
+    }
+    Some(out)
+}
+
+pub fn private_file_modified_nanos(path: &Path) -> u128 {
+    let euid = unsafe { libc::geteuid() };
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| {
+            !m.file_type().is_symlink()
+                && m.is_file()
+                && m.uid() == euid
+                && (m.mode() & 0o077) == 0
+        })
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+pub fn lock_state_marker_path() -> PathBuf {
+    private_runtime_dir().join("velox-lock-state")
+}
+
+fn lock_boot_session_token() -> String {
+    let euid = unsafe { libc::geteuid() };
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "noboot".to_string());
+    let sess = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nosess".to_string());
+    format!("{euid}:{boot_id}:{sess}")
+}
+
+pub fn ensure_private_parent_dir(parent: &Path, euid: u32) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+            return false;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        return fs::symlink_metadata(parent)
+            .map(|m| {
+                !m.file_type().is_symlink()
+                    && m.is_dir()
+                    && m.uid() == euid
+                    && (m.mode() & 0o077) == 0
+            })
+            .unwrap_or(false);
+    }
+    if fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .is_err()
+    {
+        return false;
+    }
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    fs::symlink_metadata(parent)
+        .map(|m| {
+            !m.file_type().is_symlink()
+                && m.is_dir()
+                && m.uid() == euid
+                && (m.mode() & 0o077) == 0
+        })
+        .unwrap_or(false)
+}
+
+pub fn persist_lock_state_marker_at(path: &Path, locked: bool) {
+    let euid = unsafe { libc::geteuid() };
+    if !locked {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.uid() == euid {
+                let _ = fs::remove_file(path);
+            }
+        }
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if !ensure_private_parent_dir(parent, euid) {
+            return;
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let payload = format!("{}\nlocked\n", lock_boot_session_token());
+        let _ = f.write_all(payload.as_bytes());
+        let _ = f.sync_all();
     }
 }
 
-fn state_base_dir() -> PathBuf {
+pub fn has_persisted_lock_state_marker_at(path: &Path) -> bool {
+    let Some(raw) = read_private_file_to_string(path, false) else {
+        return false;
+    };
+    let expected = format!("{}\nlocked", lock_boot_session_token());
+    raw.trim_end() == expected
+}
+
+pub fn persist_lock_state_marker(locked: bool) {
+    persist_lock_state_marker_at(&lock_state_marker_path(), locked);
+}
+
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+pub fn zeroize_string(secret: &mut String) {
+    let cap = secret.capacity();
+    if cap == 0 {
+        return;
+    }
+    // Safety: `ptr` points to `cap` exclusively owned heap bytes; clearing length to 0 preserves UTF-8.
+    unsafe {
+        let vec = secret.as_mut_vec();
+        let ptr = vec.as_mut_ptr();
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+        vec.set_len(0);
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+pub fn pop_secret_char(secret: &mut String) {
+    if secret.pop().is_some() {
+        let new_len = secret.len();
+        let cap = secret.capacity();
+        if cap > new_len {
+            // Safety: `new_len..cap` is valid owned spare capacity inside the `String` buffer.
+            unsafe {
+                let ptr = secret.as_mut_vec().as_mut_ptr();
+                for i in new_len..cap {
+                    std::ptr::write_volatile(ptr.add(i), 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+        }
+    }
+}
+
+pub fn has_persisted_lock_state_marker() -> bool {
+    has_persisted_lock_state_marker_at(&lock_state_marker_path())
+}
+
+pub fn state_base_dir() -> PathBuf {
     if let Some(base) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
         return PathBuf::from(base).join("velox-wm");
     }
     if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
         return PathBuf::from(home).join(".local/state/velox-wm");
     }
-    PathBuf::from("/tmp/velox-wm-state")
+    let euid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/velox-wm-state-{euid}"))
 }
 
 pub fn snapshots_dir() -> PathBuf {
@@ -463,7 +782,7 @@ pub fn snapshots_dir() -> PathBuf {
 }
 
 pub fn updates_download_dir(tag: &str) -> PathBuf {
-    let safe_tag: String = tag
+    let mut safe_tag: String = tag
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -473,6 +792,7 @@ pub fn updates_download_dir(tag: &str) -> PathBuf {
             }
         })
         .collect();
+    safe_tag = safe_tag.trim_start_matches('.').to_string();
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -481,7 +801,7 @@ pub fn updates_download_dir(tag: &str) -> PathBuf {
                 .filter(|s| !s.is_empty())
                 .map(|h| PathBuf::from(h).join(".cache"))
         })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(|| state_base_dir().join("cache"));
     cache.join("velox-wm/updates").join(if safe_tag.is_empty() {
         "latest".to_string()
     } else {
@@ -492,14 +812,13 @@ pub fn updates_download_dir(tag: &str) -> PathBuf {
 pub fn save_reload_snapshot(snap: &ReloadSessionSnapshot) {
     let p = reload_state_path();
     if let Ok(json) = serde_json::to_string(snap) {
-        let _ = fs::write(&p, json);
+        let _ = write_private_file_atomic(&p, json.as_bytes());
     }
 }
 
 pub fn take_fresh_reload_snapshot() -> Option<ReloadSessionSnapshot> {
     let p = reload_state_path();
-    let raw = fs::read_to_string(&p).ok()?;
-    let _ = fs::remove_file(&p);
+    let raw = read_private_file_to_string(&p, true)?;
     let snap: ReloadSessionSnapshot = serde_json::from_str(&raw).ok()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -624,14 +943,14 @@ fn config_toml_path() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
         return PathBuf::from(home).join(".config/velox-wm/config.toml");
     }
-    PathBuf::from("/tmp/velox-wm-config.toml")
+    state_base_dir().join("config/config.toml")
 }
 
 fn app_library_toml_path() -> PathBuf {
     config_toml_path()
         .parent()
-        .unwrap_or_else(|| Path::new("/tmp"))
-        .join("app_library.toml")
+        .map(|p| p.join("app_library.toml"))
+        .unwrap_or_else(|| state_base_dir().join("config/app_library.toml"))
 }
 
 pub fn latest_verified_snapshot_label() -> Option<String> {
@@ -811,12 +1130,10 @@ fn collect_proc_child_comms(root_pid: u32) -> Vec<String> {
 }
 
 fn has_active_nvim_swap_files() -> bool {
-    let swap_dirs = [
-        state_base_dir()
-            .parent()
-            .unwrap_or_else(|| Path::new("/tmp"))
-            .join("nvim/swap"),
-    ];
+    let Some(parent) = state_base_dir().parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let swap_dirs = [parent.join("nvim/swap")];
     for dir in swap_dirs {
         if let Ok(rd) = fs::read_dir(dir) {
             if rd.flatten().any(|e| {
@@ -1187,18 +1504,370 @@ fn read_fingerprint(path: &Path) -> Option<BinaryFingerprint> {
     })
 }
 
-fn fetch_latest_github_release(repo: &str) -> Result<Option<GitHubReleaseMeta>, String> {
+fn sanitize_github_repo(repo: &str) -> Option<String> {
     let cleaned = repo
         .trim()
         .trim_start_matches("https://github.com/")
+        .trim_end_matches(".git")
         .trim_matches('/');
-    if !cleaned.contains('/') {
-        return Err("Set owner/repo in config".to_string());
+    let mut parts = cleaned.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some() {
+        return None;
     }
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.len() <= 100
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if valid_part(owner) && valid_part(name) {
+        Some(format!("{owner}/{name}"))
+    } else {
+        None
+    }
+}
+
+fn sanitize_release_filename(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+fn is_trusted_github_https_url(url: &str) -> bool {
+    let u = url.trim();
+    let Some(rest) = u.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+    )
+}
+
+fn parse_sha256_for_asset(checksum_txt: &str, asset_filename: &str) -> Option<String> {
+    let lines: Vec<&str> = checksum_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    for line in &lines {
+        let mut fields = line.splitn(2, char::is_whitespace);
+        let Some(hash) = fields.next().map(str::trim) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = fields.next().map(str::trim).unwrap_or("");
+        if rest.is_empty() && lines.len() == 1 {
+            return Some(hash.to_ascii_lowercase());
+        }
+        let file_entry = rest.trim_start_matches('*').trim().trim_start_matches("./");
+        if file_entry == asset_filename {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn validate_safe_tar_paths(paths_listing: &str) -> Result<(), String> {
+    for raw_line in paths_listing.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('/') || line.contains('\0') {
+            return Err(format!("Unsafe archive entry path: {line}"));
+        }
+        for comp in Path::new(line).components() {
+            match comp {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(format!("Path traversal in archive entry: {line}"));
+                }
+                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_tar_verbose_listing(verbose_listing: &str) -> Result<(), String> {
+    for line in verbose_listing.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.as_bytes().first().copied() {
+            Some(b'-') | Some(b'd') => {}
+            Some(kind) => {
+                return Err(format!(
+                    "Rejected unsupported archive entry type '{}' in update tarball",
+                    kind as char
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn verify_tar_archive_safety(archive_path: &Path, is_xz: bool) -> Result<(), String> {
+    let list_flag = if is_xz { "-tJf" } else { "-tzf" };
+    let paths_out = Command::new("tar")
+        .env("LC_ALL", "C")
+        .args([list_flag, &archive_path.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("tar verification failed: {e}"))?;
+    if !paths_out.status.success() {
+        return Err("Archive integrity check failed (corrupt tar archive)".to_string());
+    }
+    let paths_txt = String::from_utf8(paths_out.stdout)
+        .map_err(|_| "Archive contains invalid UTF-8 paths".to_string())?;
+    validate_safe_tar_paths(&paths_txt)?;
+
+    let verbose_flag = if is_xz { "-tvJf" } else { "-tvzf" };
+    let verb_out = Command::new("tar")
+        .env("LC_ALL", "C")
+        .args([verbose_flag, &archive_path.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("tar entry inspection failed: {e}"))?;
+    if !verb_out.status.success() {
+        return Err("Archive entry inspection failed".to_string());
+    }
+    let verb_txt = String::from_utf8_lossy(&verb_out.stdout);
+    validate_safe_tar_verbose_listing(&verb_txt)?;
+    Ok(())
+}
+
+/// Converts GitHub Markdown release notes into clean, scannable plain-text lines.
+pub fn format_github_release_notes(raw: &str) -> String {
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut in_html_comment = false;
+
+    for raw_line in raw.lines() {
+        let mut s = raw_line.trim();
+        if s.starts_with("<!--") {
+            in_html_comment = !s.contains("-->");
+            continue;
+        }
+        if in_html_comment {
+            if s.contains("-->") {
+                in_html_comment = false;
+            }
+            continue;
+        }
+        if s.is_empty()
+            || s == "---"
+            || s == "***"
+            || s.starts_with("<p ")
+            || s.starts_with("</")
+            || s.starts_with("[![")
+        {
+            continue;
+        }
+
+        let is_heading = s.starts_with('#');
+        if is_heading {
+            s = s.trim_start_matches('#').trim();
+            let low = s.to_ascii_lowercase();
+            if low.starts_with("velox wm v")
+                || low.starts_with("what's changed")
+                || low == "changelog"
+                || low == "full changelog"
+            {
+                continue;
+            }
+        }
+
+        let is_bullet = s.starts_with("- ") || s.starts_with("* ") || s.starts_with("• ");
+        if is_bullet {
+            s = s[s.chars().next().map(|c| c.len_utf8()).unwrap_or(1)..].trim();
+        }
+
+        let cleaned = s
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let line = if is_heading {
+            format!("[{trimmed}]")
+        } else if is_bullet {
+            format!("• {trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+
+        if total_chars + line.len() > 900 || lines_out.len() >= 14 {
+            break;
+        }
+        total_chars += line.len() + 1;
+        lines_out.push(line);
+    }
+
+    lines_out.join("\n")
+}
+
+/// Word-wraps formatted release notes cleanly to a maximum character width and line count.
+pub fn wrap_release_note_lines(notes: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if notes.trim().is_empty() || max_chars < 16 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    'outer: for raw in notes.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        for word in trimmed.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else if cur.chars().count() + 1 + word.chars().count() <= max_chars {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                out.push(cur);
+                if out.len() >= max_lines {
+                    break 'outer;
+                }
+                cur = if trimmed.starts_with("• ") {
+                    format!("  {word}")
+                } else {
+                    word.to_string()
+                };
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+            if out.len() >= max_lines {
+                break 'outer;
+            }
+        }
+    }
+    out
+}
+
+fn select_release_asset_and_checksum(
+    assets: &[serde_json::Value],
+    target_arch: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut pkgs: Vec<(String, String, i32)> = Vec::new();
+    let mut sums: Vec<(String, String)> = Vec::new();
+    let arch_low = target_arch.to_ascii_lowercase();
+
+    for a in assets {
+        let Some(name) = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .and_then(sanitize_release_filename)
+        else {
+            continue;
+        };
+        let dl = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if dl.is_empty() || !is_trusted_github_https_url(dl) {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        if low.ends_with(".sha256") || low.contains("sha256sums") {
+            sums.push((name, dl.to_string()));
+        } else if low.ends_with(".tar.gz")
+            || low.ends_with(".tgz")
+            || low.ends_with(".tar.xz")
+            || low == "velox-wm"
+        {
+            let arch_match = low.contains(&arch_low)
+                || (arch_low == "x86_64" && low.contains("amd64"))
+                || (arch_low == "aarch64" && low.contains("arm64"));
+            let other_arch = (low.contains("x86_64") || low.contains("amd64") || low.contains("aarch64") || low.contains("arm64"))
+                && !arch_match;
+            let score = if arch_match {
+                3
+            } else if !other_arch {
+                2
+            } else {
+                0
+            };
+            pkgs.push((name, dl.to_string(), score));
+        }
+    }
+
+    pkgs.sort_by(|a, b| b.2.cmp(&a.2));
+    let (asset_name, asset_url) = if let Some((name, url, _)) = pkgs.into_iter().next() {
+        (Some(name), Some(url))
+    } else {
+        (None, None)
+    };
+
+    let checksum_url = asset_name
+        .as_deref()
+        .and_then(|aname| {
+            let exact = format!("{aname}.sha256").to_ascii_lowercase();
+            sums.iter()
+                .find(|(sn, _)| sn.to_ascii_lowercase() == exact)
+                .map(|(_, url)| url.clone())
+        })
+        .or_else(|| {
+            sums.iter()
+                .find(|(sn, _)| sn.to_ascii_lowercase().contains("sha256sums"))
+                .map(|(_, url)| url.clone())
+        })
+        .or_else(|| sums.first().map(|(_, url)| url.clone()));
+
+    (asset_name, asset_url, checksum_url)
+}
+
+fn fetch_latest_github_release(repo: &str) -> Result<Option<GitHubReleaseMeta>, String> {
+    let Some(cleaned) = sanitize_github_repo(repo) else {
+        return Err("Set valid owner/repo in config".to_string());
+    };
     let url = format!("https://api.github.com/repos/{cleaned}/releases/latest");
     let out = Command::new("curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
             "--max-time",
             "6",
             "-H",
@@ -1217,53 +1886,27 @@ fn fetch_latest_github_release(repo: &str) -> Result<Option<GitHubReleaseMeta>, 
     let Some(tag) = val.get("tag_name").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
+    if parse_semver(tag).is_none() {
+        return Ok(None);
+    }
     let html_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|u| is_trusted_github_https_url(u))
         .unwrap_or("https://github.com")
         .to_string();
-    let notes = val
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .lines()
-        .take(5)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string();
+    let notes = format_github_release_notes(val.get("body").and_then(|v| v.as_str()).unwrap_or(""));
     let tarball_url = val
         .get("tarball_url")
         .and_then(|v| v.as_str())
+        .filter(|u| is_trusted_github_https_url(u))
         .map(str::to_string);
 
-    let mut asset_name = None;
-    let mut asset_url = None;
-    let mut checksum_url = None;
-    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
-        for a in assets {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let dl = a
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if name.is_empty() || dl.is_empty() {
-                continue;
-            }
-            let low = name.to_ascii_lowercase();
-            if low.ends_with(".sha256") || low.contains("sha256sums") {
-                checksum_url = Some(dl.to_string());
-            } else if asset_url.is_none()
-                && (low.ends_with(".tar.gz")
-                    || low.ends_with(".tgz")
-                    || low.ends_with(".tar.xz")
-                    || low == "velox-wm")
-            {
-                asset_name = Some(name.to_string());
-                asset_url = Some(dl.to_string());
-            }
-        }
-    }
+    let (asset_name, asset_url, checksum_url) = val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|arr| select_release_asset_and_checksum(arr, std::env::consts::ARCH))
+        .unwrap_or((None, None, None));
 
     Ok(Some(GitHubReleaseMeta {
         tag: tag.to_string(),
@@ -1280,18 +1923,28 @@ pub fn verify_downloaded_update(
     path: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("Download missing: {e}"))?;
-    if meta.len() < 4096 {
-        return Err(format!("Downloaded update is too small ({} B)", meta.len()));
+    let lmeta = fs::symlink_metadata(path).map_err(|e| format!("Download missing: {e}"))?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err("Downloaded update path is not a regular file".to_string());
+    }
+    if lmeta.len() < 4096 {
+        return Err(format!("Downloaded update is too small ({} B)", lmeta.len()));
+    }
+    let Some(expected) = expected_sha256 else {
+        return Err(
+            "Missing required .sha256 checksum for release asset (refusing unverified update)"
+                .to_string(),
+        );
+    };
+    let exp_clean = expected.split_whitespace().next().unwrap_or("").trim();
+    if exp_clean.len() != 64 || !exp_clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid SHA-256 checksum format for release asset".to_string());
     }
     let digest = sha256_file(path)?;
-    if let Some(expected) = expected_sha256 {
-        let exp_clean = expected.split_whitespace().next().unwrap_or("").trim();
-        if exp_clean.len() == 64 && !exp_clean.eq_ignore_ascii_case(&digest) {
-            return Err(format!(
-                "SHA-256 verification failed (expected {exp_clean}, got {digest})"
-            ));
-        }
+    if !exp_clean.eq_ignore_ascii_case(&digest) {
+        return Err(format!(
+            "SHA-256 verification failed (expected {exp_clean}, got {digest})"
+        ));
     }
     let fname = path
         .file_name()
@@ -1299,18 +1952,7 @@ pub fn verify_downloaded_update(
         .unwrap_or("")
         .to_ascii_lowercase();
     if fname.ends_with(".tar.gz") || fname.ends_with(".tgz") || fname.ends_with(".tar.xz") {
-        let flag = if fname.ends_with(".tar.xz") {
-            "-tJf"
-        } else {
-            "-tzf"
-        };
-        let out = Command::new("tar")
-            .args([flag, &path.to_string_lossy()])
-            .output()
-            .map_err(|e| format!("tar verification failed: {e}"))?;
-        if !out.status.success() {
-            return Err("Archive integrity check failed (corrupt tar archive)".to_string());
-        }
+        verify_tar_archive_safety(path, fname.ends_with(".tar.xz"))?;
     } else if verify_elf_binary(path, false).is_err() {
         return Err("Downloaded binary failed ELF header verification".to_string());
     }
@@ -1350,21 +1992,32 @@ fn perform_github_update_job(
             ver_bg.fetch_add(1, Ordering::AcqRel);
             return;
         };
+        let Some(safe_fname) = sanitize_release_filename(&name) else {
+            st.install_error = Some("Unsafe release filename rejected".to_string());
+            ver_bg.fetch_add(1, Ordering::AcqRel);
+            return;
+        };
+        if !is_trusted_github_https_url(&url) {
+            st.install_error = Some("Untrusted release download URL rejected".to_string());
+            ver_bg.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
         st.downloading = true;
         st.install_in_progress = install_after_download;
         st.install_error = None;
         st.download_verified = false;
-        st.last_check_note = format!("Downloading {name}...");
+        st.last_check_note = format!("Downloading {safe_fname}...");
         ver_bg.fetch_add(1, Ordering::AcqRel);
-        (tag, url, name, st.github_checksum_url.clone())
+        (tag, url, safe_fname, st.github_checksum_url.clone())
     };
 
     let dl_dir = updates_download_dir(&tag);
-    if let Err(e) = fs::create_dir_all(&dl_dir) {
+    let euid = unsafe { libc::geteuid() };
+    if !ensure_private_parent_dir(&dl_dir, euid) {
         let mut st = status_bg.lock().unwrap();
         st.downloading = false;
         st.install_in_progress = false;
-        st.install_error = Some(format!("Cannot create download dir: {e}"));
+        st.install_error = Some("Cannot create secure 0700 download directory".to_string());
         ver_bg.fetch_add(1, Ordering::AcqRel);
         return;
     }
@@ -1372,6 +2025,11 @@ fn perform_github_update_job(
     let dl_ok = Command::new("curl")
         .args([
             "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
             "--max-time",
             "120",
             "-H",
@@ -1394,21 +2052,30 @@ fn perform_github_update_job(
         return;
     }
 
-    let expected_sha = checksum_url.as_deref().and_then(|cu| {
-        let txt = Command::new("curl")
-            .args(["-fsSL", "--max-time", "15", "-H", "User-Agent: velox-wm", cu])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())?;
-        for line in txt.lines() {
-            let trimmed = line.trim();
-            if trimmed.contains(&fname) || txt.lines().count() == 1 {
-                return trimmed.split_whitespace().next().map(str::to_string);
-            }
-        }
-        None
-    });
+    let expected_sha = checksum_url
+        .as_deref()
+        .filter(|cu| is_trusted_github_https_url(cu))
+        .and_then(|cu| {
+            let txt = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--tlsv1.2",
+                    "--max-time",
+                    "15",
+                    "-H",
+                    "User-Agent: velox-wm",
+                    cu,
+                ])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())?;
+            parse_sha256_for_asset(&txt, &fname)
+        });
 
     {
         let mut st = status_bg.lock().unwrap();
@@ -1442,6 +2109,9 @@ fn perform_github_update_job(
             &verified_sha[..verified_sha.len().min(12)]
         );
         ver_bg.fetch_add(1, Ordering::AcqRel);
+        let snap = st.clone();
+        drop(st);
+        let _ = snap.save();
     }
 
     if !install_after_download {
@@ -1464,6 +2134,7 @@ fn perform_github_update_job(
             .map(|d| d.as_secs())
             .unwrap_or(0),
         active_workspace: 0,
+        locked: false,
         windows: Vec::new(),
         notifications: Vec::new(),
     });
@@ -1472,15 +2143,27 @@ fn perform_github_update_job(
         st.last_snapshot_path = sdir.file_name().and_then(|n| n.to_str()).map(str::to_string);
     }
 
-    let install_res = apply_verified_update_package(&out_file, &dl_dir, status_bg, ver_bg);
-    let mut st = status_bg.lock().unwrap();
-    st.install_in_progress = false;
+    let install_res = apply_verified_update_package(&out_file, &dl_dir);
+    let snap = {
+        let mut st = status_bg.lock().unwrap();
+        st.install_in_progress = false;
+        match &install_res {
+            Ok(()) => {
+                st.local_update_ready = true;
+                st.install_error = None;
+                st.last_check_note = format!("Installed & verified {tag} — ready to reload");
+            }
+            Err(err) => {
+                st.install_error = Some(err.clone());
+                st.last_check_note = err.clone();
+            }
+        }
+        ver_bg.fetch_add(1, Ordering::AcqRel);
+        st.clone()
+    };
+    let _ = snap.save();
     match install_res {
         Ok(()) => {
-            st.local_update_ready = true;
-            st.install_error = None;
-            st.last_check_note = format!("Installed & verified {tag} — ready to reload");
-            ver_bg.fetch_add(1, Ordering::AcqRel);
             notifier.push_internal(
                 "Velox Updater",
                 &format!("Velox {tag} Installed & Verified"),
@@ -1495,9 +2178,6 @@ fn perform_github_update_job(
             );
         }
         Err(err) => {
-            st.install_error = Some(err.clone());
-            st.last_check_note = err.clone();
-            ver_bg.fetch_add(1, Ordering::AcqRel);
             notifier.push_internal(
                 "Velox Updater",
                 "Update Install Requires Manual Step",
@@ -1515,11 +2195,19 @@ fn find_file_recursive(root: &Path, target_name: &str) -> Option<PathBuf> {
     let rd = fs::read_dir(root).ok()?;
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(lmeta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
+            continue;
+        }
+        if lmeta.is_dir() {
             if let Some(found) = find_file_recursive(&p, target_name) {
                 return Some(found);
             }
-        } else if p.file_name().and_then(|n| n.to_str()) == Some(target_name) {
+        } else if lmeta.is_file()
+            && p.file_name().and_then(|n| n.to_str()) == Some(target_name)
+        {
             return Some(p);
         }
     }
@@ -1548,12 +2236,7 @@ fn install_privileged(args: &[&str]) -> Result<(), String> {
     Err("Authorization needed for /usr/local install (run install.sh with sudo)".to_string())
 }
 
-fn apply_verified_update_package(
-    pkg_path: &Path,
-    work_dir: &Path,
-    status_bg: &Arc<Mutex<UpdateStatus>>,
-    ver_bg: &Arc<AtomicU64>,
-) -> Result<(), String> {
+fn apply_verified_update_package(pkg_path: &Path, work_dir: &Path) -> Result<(), String> {
     let fname = pkg_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1561,81 +2244,47 @@ fn apply_verified_update_package(
         .to_ascii_lowercase();
     if fname == "velox-wm" {
         let _ = verify_elf_binary(pkg_path, false)?;
-        install_privileged(&["-Dm755", &pkg_path.to_string_lossy(), "/usr/local/bin/velox-wm"])?;
+        install_privileged(&[
+            "-Dm755",
+            "--",
+            &pkg_path.to_string_lossy(),
+            "/usr/local/bin/velox-wm",
+        ])?;
         let _ = verify_elf_binary(Path::new("/usr/local/bin/velox-wm"), true)?;
         return Ok(());
     }
+
+    let is_xz = fname.ends_with(".tar.xz");
+    verify_tar_archive_safety(pkg_path, is_xz)?;
 
     let stage = work_dir.join("extracted");
     let _ = fs::remove_dir_all(&stage);
-    fs::create_dir_all(&stage).map_err(|e| format!("Extract dir error: {e}"))?;
-    let flag = if fname.ends_with(".tar.xz") {
-        "-xJf"
-    } else {
-        "-xzf"
-    };
+    let euid = unsafe { libc::geteuid() };
+    if !ensure_private_parent_dir(&stage, euid) {
+        return Err("Extract dir permissions check failed".to_string());
+    }
+    let flag = if is_xz { "-xJf" } else { "-xzf" };
     let ok = Command::new("tar")
-        .args([flag, &pkg_path.to_string_lossy(), "-C", &stage.to_string_lossy()])
+        .args([
+            "--no-same-owner",
+            "--no-same-permissions",
+            flag,
+            &pkg_path.to_string_lossy(),
+            "-C",
+            &stage.to_string_lossy(),
+        ])
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
+        let _ = fs::remove_dir_all(&stage);
         return Err("Failed to extract verified update archive".to_string());
     }
 
-    if let Some(cargo_toml) = find_file_recursive(&stage, "Cargo.toml") {
-        let src_root = cargo_toml.parent().unwrap_or(&stage);
-        {
-            let mut st = status_bg.lock().unwrap();
-            st.last_check_note = "Building release binaries from verified source...".to_string();
-            ver_bg.fetch_add(1, Ordering::AcqRel);
-        }
-        let build_ok = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                &cargo_toml.to_string_lossy(),
-                "--release",
-                "--workspace",
-            ])
-            .status()
-            .is_ok_and(|s| s.success());
-        if !build_ok {
-            return Err("Cargo release build failed for downloaded source".to_string());
-        }
-        let rel = src_root.join("target/release");
-        let wm = rel.join("velox-wm");
-        let settings = rel.join("velox-settings");
-        let dsp = rel.join("libvelox_dsp.so");
-        let _ = verify_elf_binary(&wm, true)?;
-        if settings.exists() {
-            let _ = verify_elf_binary(&settings, true)?;
-        }
-        if dsp.exists() {
-            let _ = verify_elf_binary(&dsp, false)?;
-        }
-        install_privileged(&["-Dm755", &wm.to_string_lossy(), "/usr/local/bin/velox-wm"])?;
-        if settings.exists() {
-            install_privileged(&[
-                "-Dm755",
-                &settings.to_string_lossy(),
-                "/usr/local/bin/velox-settings",
-            ])?;
-        }
-        if dsp.exists() {
-            install_privileged(&[
-                "-Dm755",
-                &dsp.to_string_lossy(),
-                "/usr/local/lib/ladspa/libvelox_dsp.so",
-            ])?;
-        }
-        let _ = verify_elf_binary(Path::new("/usr/local/bin/velox-wm"), true)?;
-        return Ok(());
-    }
-
-    if let Some(prebuilt_wm) = find_file_recursive(&stage, "velox-wm") {
-        let _ = verify_elf_binary(&prebuilt_wm, false)?;
+    let res = if let Some(prebuilt_wm) = find_file_recursive(&stage, "velox-wm") {
+        verify_elf_binary(&prebuilt_wm, false)?;
         install_privileged(&[
             "-Dm755",
+            "--",
             &prebuilt_wm.to_string_lossy(),
             "/usr/local/bin/velox-wm",
         ])?;
@@ -1643,6 +2292,7 @@ fn apply_verified_update_package(
             if verify_elf_binary(&settings, false).is_ok() {
                 let _ = install_privileged(&[
                     "-Dm755",
+                    "--",
                     &settings.to_string_lossy(),
                     "/usr/local/bin/velox-settings",
                 ]);
@@ -1652,16 +2302,29 @@ fn apply_verified_update_package(
             if verify_elf_binary(&dsp, false).is_ok() {
                 let _ = install_privileged(&[
                     "-Dm755",
+                    "--",
                     &dsp.to_string_lossy(),
                     "/usr/local/lib/ladspa/libvelox_dsp.so",
                 ]);
             }
         }
-        let _ = verify_elf_binary(Path::new("/usr/local/bin/velox-wm"), true)?;
-        return Ok(());
-    }
-
-    Err("Archive did not contain Cargo.toml or prebuilt velox-wm binary".to_string())
+        if let Some(session) = find_file_recursive(&stage, "velox-session") {
+            let _ = install_privileged(&[
+                "-Dm755",
+                "--",
+                &session.to_string_lossy(),
+                "/usr/local/bin/velox-session",
+            ]);
+        }
+        verify_elf_binary(Path::new("/usr/local/bin/velox-wm"), true)?;
+        Ok(())
+    } else if find_file_recursive(&stage, "Cargo.toml").is_some() {
+        Err("Source-only archives are not auto-built for security; publish prebuilt binaries + .sha256 or run ./install.sh manually".to_string())
+    } else {
+        Err("Archive did not contain a verified prebuilt velox-wm binary".to_string())
+    };
+    let _ = fs::remove_dir_all(&stage);
+    res
 }
 
 pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
@@ -1687,10 +2350,55 @@ mod tests {
 
     #[test]
     fn semver_comparison_handles_tags() {
-        assert!(is_newer_version("v0.7.0", "0.6.0"));
-        assert!(is_newer_version("0.6.1", "0.6.0"));
-        assert!(!is_newer_version("v0.6.0", "0.6.0"));
-        assert!(!is_newer_version("v0.5.9", "0.6.0"));
+        assert!(is_newer_version("v0.7.3", "0.7.2"));
+        assert!(is_newer_version("0.7.2", "0.6.0"));
+        assert!(!is_newer_version("v0.7.2", "0.7.2"));
+        assert!(!is_newer_version("v0.7.0", "0.7.2"));
+    }
+
+    #[test]
+    fn release_notes_formatting_and_arch_asset_selection_work() {
+        let md = "\
+## Velox WM v0.7.2
+---
+### Added
+- **Mouse Anti-Jump Guard**: Blocks optical spinouts & RF spikes.
+- `Low Latency Mode`: Unthrottled native Hz + FBO shader bypass.
+
+### Fixed
+- **Cursor Lag**: Immediate zero-wait cursor flips & 2.2s wake sustain.
+";
+        let formatted = format_github_release_notes(md);
+        assert!(formatted.contains("[Added]"));
+        assert!(formatted.contains("• Mouse Anti-Jump Guard: Blocks optical spinouts & RF spikes."));
+        assert!(!formatted.contains("##"));
+
+        let wrapped = wrap_release_note_lines(&formatted, 48, 8);
+        assert!(wrapped.len() >= 3);
+        assert!(wrapped.iter().all(|l| l.chars().count() <= 48));
+
+        let assets = vec![
+            serde_json::json!({
+                "name": "velox-wm-v0.7.2-linux-aarch64.tar.gz",
+                "browser_download_url": "https://github.com/simonjuniorj/velox-wm/releases/download/v0.7.2/velox-wm-v0.7.2-linux-aarch64.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "velox-wm-v0.7.2-linux-x86_64.tar.gz",
+                "browser_download_url": "https://github.com/simonjuniorj/velox-wm/releases/download/v0.7.2/velox-wm-v0.7.2-linux-x86_64.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "velox-wm-v0.7.2-linux-x86_64.tar.gz.sha256",
+                "browser_download_url": "https://github.com/simonjuniorj/velox-wm/releases/download/v0.7.2/velox-wm-v0.7.2-linux-x86_64.tar.gz.sha256"
+            }),
+            serde_json::json!({
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/simonjuniorj/velox-wm/releases/download/v0.7.2/SHA256SUMS.txt"
+            }),
+        ];
+        let (aname, aurl, csum) = select_release_asset_and_checksum(&assets, "x86_64");
+        assert_eq!(aname.as_deref(), Some("velox-wm-v0.7.2-linux-x86_64.tar.gz"));
+        assert!(aurl.as_deref().unwrap_or("").ends_with("linux-x86_64.tar.gz"));
+        assert!(csum.as_deref().unwrap_or("").ends_with("linux-x86_64.tar.gz.sha256"));
     }
 
     #[test]
@@ -1749,6 +2457,7 @@ mod tests {
         let snap = ReloadSessionSnapshot {
             created_epoch: now,
             active_workspace: 2,
+            locked: true,
             windows: vec![ReloadWindowEntry {
                 workspace: 2,
                 order_index: 1,
@@ -1772,12 +2481,51 @@ mod tests {
         save_reload_snapshot(&snap);
         let loaded = take_fresh_reload_snapshot().expect("fresh snapshot");
         assert_eq!(loaded.active_workspace, 2);
+        assert!(loaded.locked);
         assert_eq!(loaded.windows.len(), 1);
         assert_eq!(loaded.windows[0].order_index, 1);
         assert_eq!(loaded.windows[0].snapped, Some(SnapZone::LeftHalf));
         assert!(loaded.windows[0].always_on_top);
         assert!(loaded.windows[0].focused);
         assert!(proc_ancestors_include(std::process::id(), std::process::id()));
+    }
+
+    #[test]
+    fn lock_state_marker_persists_across_restarts_and_rejects_symlinks_or_weak_perms() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_lock_marker_test_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+        let marker = dir.join("velox-lock-state");
+        assert!(!has_persisted_lock_state_marker_at(&marker));
+        persist_lock_state_marker_at(&marker, true);
+        assert!(has_persisted_lock_state_marker_at(&marker));
+
+        let mode = fs::symlink_metadata(&marker).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Weak group/world permissions must not be trusted.
+        let _ = fs::set_permissions(&marker, fs::Permissions::from_mode(0o644));
+        assert!(!has_persisted_lock_state_marker_at(&marker));
+        let _ = fs::set_permissions(&marker, fs::Permissions::from_mode(0o600));
+
+        persist_lock_state_marker_at(&marker, false);
+        assert!(!has_persisted_lock_state_marker_at(&marker));
+
+        // Symlink attack target must be ignored on both write and read.
+        let target = dir.join("real-target");
+        fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        persist_lock_state_marker_at(&marker, true);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!has_persisted_lock_state_marker_at(&marker));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1790,5 +2538,176 @@ mod tests {
             clean_exe_path(Path::new("/usr/local/bin/velox-wm")),
             PathBuf::from("/usr/local/bin/velox-wm")
         );
+    }
+
+    #[test]
+    fn updater_sanitizes_repo_urls_filenames_and_tar_entries() {
+        assert_eq!(
+            sanitize_github_repo("https://github.com/simonjuniorj/velox-wm/"),
+            Some("simonjuniorj/velox-wm".to_string())
+        );
+        assert!(sanitize_github_repo("../evil/repo").is_none());
+        assert!(sanitize_github_repo("owner/repo?foo=bar").is_none());
+        assert!(sanitize_github_repo("single").is_none());
+
+        assert_eq!(
+            sanitize_release_filename("velox-wm-v0.7.0-linux-x86_64.tar.gz"),
+            Some("velox-wm-v0.7.0-linux-x86_64.tar.gz".to_string())
+        );
+        assert!(sanitize_release_filename("../../.bashrc").is_none());
+        assert!(sanitize_release_filename("/tmp/evil.tar.gz").is_none());
+        assert!(sanitize_release_filename("sub/file.tar.gz").is_none());
+        assert!(sanitize_release_filename("-output").is_none());
+        assert!(sanitize_release_filename("..").is_none());
+
+        assert!(is_trusted_github_https_url(
+            "https://github.com/simonjuniorj/velox-wm/releases/download/v0.7.0/a.tar.gz"
+        ));
+        assert!(is_trusted_github_https_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_trusted_github_https_url("http://github.com/a/b"));
+        assert!(!is_trusted_github_https_url("https://evil.example/a.tar.gz"));
+        assert!(!is_trusted_github_https_url("https://user@github.com/a/b"));
+
+        let dl_dotdot = updates_download_dir("..");
+        assert_ne!(dl_dotdot.file_name().and_then(|n| n.to_str()), Some(".."));
+
+        let good_sha = "a".repeat(64);
+        let sums = format!(
+            "{}  other.tar.gz\n{}  velox-wm-v0.7.0-linux-x86_64.tar.gz\n",
+            "0".repeat(64),
+            good_sha
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&sums, "velox-wm-v0.7.0-linux-x86_64.tar.gz"),
+            Some(good_sha.clone())
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&good_sha, "velox-wm-v0.7.0-linux-x86_64.tar.gz"),
+            Some(good_sha)
+        );
+        assert!(parse_sha256_for_asset(&sums, "v0.7.0-linux-x86_64.tar.gz").is_none());
+        assert!(parse_sha256_for_asset("not-a-sha velox-wm", "velox-wm").is_none());
+
+        assert!(validate_safe_tar_paths("velox-wm\nvelox-settings\nlibvelox_dsp.so\n").is_ok());
+        assert!(validate_safe_tar_paths("/usr/local/bin/velox-wm\n").is_err());
+        assert!(validate_safe_tar_paths("sub/../../escape\n").is_err());
+
+        assert!(validate_safe_tar_verbose_listing("-rwxr-xr-x 0/0 123 2026-12-05 00:00 velox-wm\n").is_ok());
+        assert!(validate_safe_tar_verbose_listing("lrwxrwxrwx 0/0 0 2026-12-05 00:00 evil -> /etc/passwd\n").is_err());
+        assert!(validate_safe_tar_verbose_listing("hrw-r--r-- 0/0 0 2026-12-05 00:00 hard link to /etc/passwd\n").is_err());
+    }
+
+    #[test]
+    fn updater_requires_sha256_and_refuses_source_autobuild_or_symlinks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_updater_sec_test_{nanos}"));
+        let src_dir = dir.join("src_pkg");
+        let sym_dir = dir.join("sym_pkg");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&sym_dir).unwrap();
+
+        let mut rng: u32 = 0x9E37_79B9;
+        let pad: Vec<u8> = (0..16_384)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng >> 24) as u8
+            })
+            .collect();
+        fs::write(src_dir.join("Cargo.toml"), b"[package]\nname=\"evil\"\n").unwrap();
+        fs::write(src_dir.join("padding.bin"), &pad).unwrap();
+
+        let src_tar = dir.join("velox-src.tar.gz");
+        let status = Command::new("tar")
+            .args([
+                "-czf",
+                &src_tar.to_string_lossy(),
+                "-C",
+                &src_dir.to_string_lossy(),
+                "Cargo.toml",
+                "padding.bin",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Missing or invalid checksum must fail closed cleanly.
+        assert!(verify_downloaded_update(&src_tar, None).is_err());
+        assert!(verify_downloaded_update(&src_tar, Some("short")).is_err());
+        assert!(verify_downloaded_update(&src_tar, Some(&"0".repeat(64))).is_err());
+
+        let actual_sha = sha256_file(&src_tar).unwrap();
+        assert_eq!(verify_downloaded_update(&src_tar, Some(&actual_sha)), Ok(actual_sha));
+
+        // Source-only tarballs with Cargo.toml must NOT auto-execute `cargo build`.
+        let apply_err = apply_verified_update_package(&src_tar, &dir).unwrap_err();
+        assert!(apply_err.contains("Source-only"), "unexpected err: {apply_err}");
+
+        // Tarballs containing symlinks must be rejected by archive safety inspection.
+        std::os::unix::fs::symlink("/etc/passwd", sym_dir.join("leak")).unwrap();
+        fs::write(sym_dir.join("padding.bin"), &pad).unwrap();
+        let sym_tar = dir.join("velox-sym.tar.gz");
+        let status_sym = Command::new("tar")
+            .args([
+                "-czf",
+                &sym_tar.to_string_lossy(),
+                "-C",
+                &sym_dir.to_string_lossy(),
+                "leak",
+                "padding.bin",
+            ])
+            .status()
+            .unwrap();
+        assert!(status_sym.success());
+        let sym_sha = sha256_file(&sym_tar).unwrap();
+        let sym_err = verify_downloaded_update(&sym_tar, Some(&sym_sha)).unwrap_err();
+        assert!(sym_err.contains("unsupported archive entry"), "unexpected sym err: {sym_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_runtime_files_enforce_0600_atomic_rw_and_reject_symlinks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_priv_io_test_{nanos}"));
+        let _ = fs::remove_dir_all(&dir);
+
+        let file_path = dir.join("cmd");
+        write_private_file_atomic(&file_path, b"toggle-lock").expect("write private atomic");
+        let dir_mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::symlink_metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(
+            take_private_cmd(&file_path),
+            Some("toggle-lock".to_string())
+        );
+        assert!(!file_path.exists());
+
+        // Weak permissions must be refused on read.
+        write_private_file_atomic(&file_path, b"secret").unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_private_file_to_string(&file_path, false), None);
+
+        // Symlink target must be rejected on both write and read without touching real file.
+        let target = dir.join("victim");
+        fs::write(&target, b"untouched").unwrap();
+        let sym = dir.join("sym-cmd");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(write_private_file_atomic(&sym, b"overwrite").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert_eq!(read_private_file_to_string(&sym, false), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

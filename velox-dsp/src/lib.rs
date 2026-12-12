@@ -241,7 +241,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("velox_dsp_shm_test_{nanos}.bin"));
+        let dir = std::env::temp_dir().join(format!("velox_dsp_shm_test_{nanos}"));
+        let path = dir.join("shm.bin");
         let map = ShmMapping::open_or_create_at(&path).expect("open test shm");
         let shm = map.as_ref();
         let mut p = DspPreset::LateNight.params();
@@ -280,7 +281,47 @@ mod tests {
         assert!((tel_back.active_power_pct - 164.0).abs() < 1e-5);
         assert!((tel_back.band_gr_db[0] - (-3.2)).abs() < 1e-5);
         assert!((tel_back.band_level_db[0] - (-12.0)).abs() < 1e-5);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shm_open_or_create_enforces_private_modes_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("velox_dsp_shm_sec_{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Private parent is created 0700 and SHM file is created 0600.
+        let shm_path = dir.join("dsp.bin");
+        let mapping = ShmMapping::open_or_create_at(&shm_path).expect("open private shm");
+        drop(mapping);
+        let dir_mode = std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::symlink_metadata(&shm_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        // Symlink SHM target must be refused cleanly.
+        let target = dir.join("real.bin");
+        std::fs::write(&target, vec![0u8; 8192]).unwrap();
+        let sym_path = dir.join("sym.bin");
+        std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+        assert!(ShmMapping::open_or_create_at(&sym_path).is_none());
+
+        // Symlink parent directory must be refused cleanly.
+        let sym_dir = dir.join("sym_parent");
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+        assert!(ShmMapping::open_or_create_at(&sym_dir.join("child.bin")).is_none());
+
+        // Bare world-writable sticky /tmp parent without a private subdir must be refused.
+        let bare_tmp_file = std::env::temp_dir().join(format!("velox_dsp_bare_{nanos}.bin"));
+        assert!(ShmMapping::open_or_create_at(&bare_tmp_file).is_none());
+        assert!(!bare_tmp_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

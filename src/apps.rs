@@ -210,6 +210,7 @@ impl DesktopApp {
         }
 
         cmd.env("XDG_CURRENT_DESKTOP", "velox")
+            .env("GTK_USE_PORTAL", "1")
             .env("GDK_BACKEND", "wayland,x11")
             .env("QT_QPA_PLATFORM", "wayland;xcb")
             .env("SDL_VIDEODRIVER", "wayland,x11")
@@ -354,16 +355,13 @@ struct AppIndexCache {
 }
 
 fn cache_file_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    base.join("velox-wm").join("apps_cache_v2.json")
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cache).join("velox-wm/apps_cache_v2.json");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".cache/velox-wm/apps_cache_v2.json");
+    }
+    crate::updates::state_base_dir().join("cache/apps_cache_v2.json")
 }
 
 fn dir_signature(dirs: &[PathBuf]) -> String {
@@ -438,21 +436,17 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
     let sig = dir_signature(&dirs);
     let cache_path = cache_file_path();
 
-    let raw_apps = fs::read_to_string(&cache_path)
-        .ok()
+    let raw_apps = crate::updates::read_private_file_to_string(&cache_path, false)
         .and_then(|raw| serde_json::from_str::<AppIndexCache>(&raw).ok())
         .filter(|cache| cache.dir_sig == sig && !cache.apps.is_empty())
         .map(|cache| cache.apps)
         .unwrap_or_else(|| {
             let scanned = scan_desktop_apps_uncached(&dirs);
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
             if let Ok(json) = serde_json::to_string(&AppIndexCache {
                 dir_sig: sig,
                 apps: scanned.clone(),
             }) {
-                let _ = fs::write(&cache_path, json);
+                let _ = crate::updates::write_private_file_atomic(&cache_path, json.as_bytes());
             }
             scanned
         });

@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -245,18 +245,22 @@ pub fn perform_cache_cleanup(deep_kernel: bool) -> (u32, bool) {
         }
     }
 
-    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+    let euid = unsafe { libc::geteuid() };
+    let runtime_dir = crate::updates::private_runtime_dir();
+    if let Ok(entries) = fs::read_dir(runtime_dir) {
         let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let p = entry.path();
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with("velox-") && name.ends_with(".tmp") {
-                let is_old = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
+            if (name.starts_with("velox-") || name.starts_with(".velox-tmp."))
+                && name.ends_with(".tmp")
+            {
+                let is_old = fs::symlink_metadata(&p)
                     .ok()
+                    .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.uid() == euid)
+                    .and_then(|m| m.modified().ok())
                     .and_then(|t| now.duration_since(t).ok())
                     .map(|age| age.as_secs() >= 300)
                     .unwrap_or(false);

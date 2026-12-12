@@ -1,0 +1,137 @@
+name: CI & Release Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build & Test Workspace
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Wayland & Smithay system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libudev-dev \
+            libinput-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libseat-dev \
+            libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace check & unit tests
+        run: |
+          cargo check --workspace --all-targets
+          cargo test --workspace
+
+  release:
+    name: Package & Publish GitHub Release
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Wayland & Smithay system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libudev-dev \
+            libinput-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libseat-dev \
+            libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & release target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries & DSP library
+        run: cargo build --release --workspace
+
+      - name: Verify release binaries & package tar.gz + SHA-256 checksums
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          STAGE="velox-wm-${TAG_NAME}-linux-x86_64"
+          ARCHIVE="${STAGE}.tar.gz"
+          mkdir -p "$STAGE/assets"
+          cp target/release/velox-wm "$STAGE/"
+          cp target/release/velox-settings "$STAGE/"
+          cp target/release/libvelox_dsp.so "$STAGE/"
+          cp assets/velox-session assets/velox-wm.desktop assets/velox-settings.desktop "$STAGE/assets/"
+          cp install.sh uninstall.sh README.md CHANGELOG.md LICENSE "$STAGE/"
+          chmod +x "$STAGE/velox-wm" "$STAGE/velox-settings" "$STAGE/libvelox_dsp.so" "$STAGE/assets/velox-session" "$STAGE/install.sh" "$STAGE/uninstall.sh"
+
+          tar -czf "$ARCHIVE" "$STAGE"
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          sha256sum "$ARCHIVE" velox-wm-"${TAG_NAME}"-linux-x86_64/velox-wm velox-wm-"${TAG_NAME}"-linux-x86_64/velox-settings velox-wm-"${TAG_NAME}"-linux-x86_64/libvelox_dsp.so | sed "s|velox-wm-${TAG_NAME}-linux-x86_64/||g" > SHA256SUMS.txt
+          cat "${ARCHIVE}.sha256"
+
+      - name: Extract structured changelog section for Release Notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          tag = os.environ["TAG_NAME"]
+          ver = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## \[{re.escape(ver)}\].*?(?=^## \[|\Z)", re.M | re.S)
+          m = pattern.search(changelog)
+          notes = m.group(0).strip() if m else f"## Velox WM {tag}\n\nSee [CHANGELOG.md](https://github.com/simonjuniorj/velox-wm/blob/{tag}/CHANGELOG.md) for full details."
+          sha_file = pathlib.Path(f"velox-wm-{tag}-linux-x86_64.tar.gz.sha256")
+          sha_line = sha_file.read_text(encoding="utf-8").strip() if sha_file.exists() else ""
+          footer = (
+              "\n\n---\n"
+              "### Verification & Upgrade\n"
+              f"- **In-app Updater:** Velox WM automatically downloads `velox-wm-{tag}-linux-x86_64.tar.gz`, verifies its SHA-256 digest cleanly, snapshots current config, and prompts for seamless reload (`exit 42`).\n"
+              f"- **Release Page:** https://simonjuniorj.github.io/velox-wm/\n"
+              + (f"- **Archive SHA-256:** `{sha_line}`\n" if sha_line else "")
+          )
+          pathlib.Path("RELEASE_NOTES.md").write_text(notes + footer, encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release with Verified Assets
+        uses: softprops/action-gh-release@v2
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        with:
+          name: Velox WM ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          files: |
+            velox-wm-${{ github.ref_name }}-linux-x86_64.tar.gz
+            velox-wm-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
+            SHA256SUMS.txt

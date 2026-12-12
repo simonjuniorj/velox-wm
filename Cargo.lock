@@ -2039,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "velox-wm"
-version = "0.6.0"
+version = "0.7.2"
 dependencies = [
  "bitflags 2.13.2",
  "calloop 0.14.5",
