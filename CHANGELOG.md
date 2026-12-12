@@ -4,35 +4,61 @@ All notable changes to **Velox WM** are documented in this file.
 
 ## [0.7.2] — 2026-12-12
 
+**Full Changelog**: https://github.com/simonjuniorj/velox-wm/compare/v0.7.0...v0.7.2
+
+---
+
 ### Added
-- **Mouse Precision, Direct Sensor Reading & Low Latency Mode (`src/backend/udev.rs`, `src/handlers/input.rs`, `src/config.rs`, `src/system_ctrl.rs`):**
-  - Added toggleable **1:1 Flat Mouse Acceleration** (`AccelProfile::Flat` vs `Adaptive`) and pointer speed (`mouse_accel_enabled`, `mouse_sensitivity`) applied dynamically via `libinput` on device hotplug (`DeviceAdded`/`DeviceRemoved`) and live config reload.
-  - Added **Direct Raw Sensor Input** (`mouse_raw_input`) reading unaccelerated optical sensor counts (`event.delta_unaccel()`) directly.
-  - Added physics-aware **Anti-Jump Spike Guard** (`filter_relative_mouse_delta`, `mouse_anti_jump`, configurable `mouse_jump_threshold_px`) to reject optical reverse spinouts, wireless teleport spikes, non-finite packets, and `60ms` post-VT-resume kernel spikes while preserving fast flicks.
-  - Added live hardware telemetry directly from connected pointer devices: measured microsecond polling rate (`Hz`), connected mouse device name(s), blocked spike count, and HID/UPower/`sysfs` mouse battery (`%` & charging state) shown in `velox-settings`.
-  - Added **Low Latency Mode** (`low_latency_mode`) across Velox Settings, Quick Settings, Control Center, and Quick Panel tiles to lock native display scanout with zero refresh downclocking and bypass post-processing FBO shader passes.
-- **Advanced Taskbar Bluetooth Popup & Whole-Device Battery (`src/shell_ui.rs`, `src/system_ctrl.rs`, `src/state.rs`):**
-  - Upgraded the taskbar Bluetooth popup with direct PipeWire audio codec selector pills (**LDAC**, **aptX HD/Adaptive**, **AAC**, **SBC**, **HFP/HSP**) plus a pre-switch confirmation prompt warning about audio-quality / latency / headset-mic effects before switching.
-  - Added whole-device multi-part battery display (merging BlueZ `Battery1`, `upower -d`, and `/sys/class/power_supply` for Left/Right earbuds, Charging Case, headsets, and wireless mice) and right-click quick Bluetooth toggle on the taskbar Bluetooth tile.
-- **GitHub Releases, GitHub Page & Verified Self-Updater (`src/updates.rs`, `.github/workflows/`, `docs/`):**
-  - Added `.github/workflows/ci-release.yml` (automated CI workspace tests + tagged release `.tar.gz`, `.tar.gz.sha256`, `SHA256SUMS.txt`, and changelog release notes publishing) and `.github/workflows/pages.yml` + `docs/index.html` for the **Velox WM** GitHub Page (`simonjuniorj.github.io/velox-wm`).
-  - Upgraded `src/updates.rs`, `src/shell_ui.rs`, and `src/bin/velox_settings.rs` with architecture-aware release asset & SHA-256 selection, structured multi-line **What Was Changed** release notes in both the update modal and Settings, atomic `velox-update-status.json` sync, and direct `Download & Install` / `Just Download` / `Open GitHub Releases` actions.
-  - Bumped workspace version from `0.6.0` to `0.7.2` (and linked D-Bus `GetServerInformation` version dynamically to `CARGO_PKG_VERSION`).
+
+**Precision Mouse Input, Direct Sensor Telemetry & Low Latency Mode**
+*(`backend/udev.rs`, `handlers/input.rs`, `config.rs`, `system_ctrl.rs`, `shell_ui.rs`, `velox_settings.rs`)*
+- Toggleable **1:1 Flat Mouse Acceleration** (`AccelProfile::Flat` vs `Adaptive`) and pointer sensitivity applied live to external pointers via `libinput` on device hotplug (`DeviceAdded`/`DeviceRemoved`) and config reload.
+- **Direct Raw Sensor Reading** (`mouse_raw_input`) consuming unaccelerated optical sensor deltas (`event.delta_unaccel()`) directly.
+- Physics-aware **Anti-Jump Spike Guard** (`filter_relative_mouse_delta`, configurable threshold `60–400 px/pkt`) blocking optical reverse spinouts, wireless RF teleport spikes, non-finite packets, and `60 ms` post-VT-resume spikes while keeping fast flicks unthrottled.
+- Live hardware sensor & power telemetry in `velox-settings`: measured microsecond polling rate (`Hz`), connected pointer device name(s), blocked spike counter, and direct HID/UPower/`sysfs` wireless mouse battery (`%` and charging state).
+- **Low Latency Mode** (`low_latency_mode`) in Velox Settings, Quick Settings, Control Center, and Quick Panel tiles (`low_latency`) locking native scanout refresh without idle/video downclocking and bypassing FBO post-processing passes.
+
+**Advanced Bluetooth Popup, Codec Switcher & Whole-Device Battery**
+*(`shell_ui.rs`, `system_ctrl.rs`, `state.rs`)*
+- Direct PipeWire Bluetooth audio codec selector pills (**LDAC**, **aptX HD/Adaptive**, **AAC**, **SBC**, **HFP/HSP**) inside the taskbar Bluetooth popup with a pre-switch confirmation prompt warning about quality/latency/microphone trade-offs.
+- Whole-device multi-part battery reporting merging BlueZ `Battery1`, `upower -d`, and `/sys/class/power_supply` (Left/Right earbuds, Charging Case, headsets, and mice).
+- Right-click Bluetooth tile quick power toggle directly on the taskbar.
+
+**GitHub Releases, GitHub Page & Verified Self-Updater**
+*(`updates.rs`, `shell_ui.rs`, `velox_settings.rs`, `.github/workflows/`, `docs/`)*
+- Added `.github/workflows/ci-release.yml` to run workspace CI tests and build tagged `.tar.gz` archives + `.sha256` / `SHA256SUMS.txt` checksums with extracted changelog notes.
+- Added `.github/workflows/pages.yml` and static GitHub Page ([docs/index.html](docs/index.html)) publishing live releases, asset links, and changelogs to `simonjuniorj.github.io/velox-wm`.
+- Upgraded in-WM **Update Available** modal and **Velox Settings → Apps & Updates** with architecture-aware tarball & `.sha256` selection, multi-line **What Was Changed** release notes, atomic `velox-update-status.json` sync, and direct download/install controls.
+- Bumped project version from `0.6.0` to `0.7.2` across manifests and D-Bus `GetServerInformation`.
+
+---
 
 ### Changed
-- **Reliable Battery-Saver Cursor & Main-Loop Pacing:** Eliminated `next_frame_due` epoll sleeps during `cursor_dirty` updates, kept `cursor_only` commits from rescheduling throttled frame timers, unified the active cursor wake window (`2.2s` sustain) across `config.rs` and `udev.rs`, rate-limited background snapshot polling (`8ms`) on `1000Hz+` mice, and woke display pacing cleanly on micro-precision unlocked motion and locked FPS mouse movement.
-- **File Pickers, Portal Routing & Steam Minimal View (`src/state.rs`, `src/apps.rs`, `src/handlers/`, `src/xwayland.rs`, `assets/velox-session`):**
-  - Deferred initial Wayland surface placement (`pending_initial_placement`), centered utility/transfer dialogs (`Copying`, `Moving`, `Deleting`) and FileChooser dialogs without triggering auto-tiling/multitasking suggestions, and configured `GTK_USE_PORTAL=1` + `velox-portals.conf` to prefer the configured default file manager or fall back to Dolphin (`kde`) before `gtk`.
-  - Fixed Steam window maximization/double-click shrinking into Minimal View unintentionally (`window_max_size`, `meta_is_minimal_active`, `clear_minimal_view_state`).
-- **Complete English Taskbar & Keyboard Localization (`src/shell_ui.rs`, `src/keyboard.rs`, `src/config.rs`, `src/bin/velox_settings.rs`):** Translated remaining Polish taskbar context menu and XKB option labels to clean English.
+
+- Eliminated idle-wake cursor delays (`Duration::ZERO` epoll wake on cursor updates, keeping `cursor_only` commits from rescheduling throttled frame timers, `8 ms` snapshot throttling during `1000 Hz+` bursts, and unified `2.2 s` active cursor wake sustain across `config.rs` and `udev.rs`).
+- Deferred initial Wayland surface placement (`pending_initial_placement`) cleanly for size-locked windows and centered utility/transfer/chooser dialogs without triggering auto-tiling or multitasking overlays.
+- Configured `GTK_USE_PORTAL=1` and `velox-portals.conf` routing to prefer the default file manager or fall back to Dolphin (`kde`) before `gtk`.
+- Translated remaining Polish taskbar context menu and XKB catalog labels cleanly to English (`shell_ui.rs`, `keyboard.rs`, `config.rs`, `velox_settings.rs`).
+
+---
 
 ### Fixed
-- **Persistent Login Bluetooth & Display Brightness State (`src/system_ctrl.rs`, `src/state.rs`, `src/config.rs`):** Persisted `saved_bluetooth_enabled` reliably across logouts/reboots and fixed `reconcile_polled_brightness` / multi-monitor `ddcutil` ID detection (`parse_ddcutil_detect_displays`) so saved `5%` brightness no longer resets to `80%` on startup.
+
+**Hardware Persistence & Window Sizing**
+- Persisted `saved_bluetooth_enabled` across logins/reboots and fixed startup brightness polling (`reconcile_polled_brightness`, multi-display `parse_ddcutil_detect_displays`) so saved brightness (such as `5%`) no longer resets to `80%`.
+- Fixed Steam maximization and double-click resize shrinking unexpectedly into Minimal View (`window_max_size`, `meta_is_minimal_active`).
+- Woke battery-saver refresh pacing immediately on sub-2px unlocked cursor motion and locked FPS pointer movement.
+
+---
 
 ### Security
-- **Private Runtime State, Archive Verification & Auth/IPC Hardening (`src/updates.rs`, `src/system_ctrl.rs`, `src/main.rs`, `src/mem_cache.rs`, `src/apps.rs`, `velox-dsp/src/shm.rs`, `install.sh`):**
-  - Moved runtime command/reload/telemetry/cache/crash/SHM files into `0700` `O_NOFOLLOW` private directories rejecting symlinks and group/world-readable modes (`0600`).
-  - Added mandatory `.sha256` / `SHA256SUMS` verification, HTTPS-only trusted GitHub URL enforcement, tar traversal/symlink rejection, filename sanitization, ephemeral `0600` `nmcli` Wi-Fi password files, and VT lock state preservation (`lock_state_on_vt_activate`, `external_cmd_allowed_while_locked`).
+
+**Runtime State Isolation, Updater Safety & Wi-Fi/Lock Hardening**
+*(`updates.rs`, `system_ctrl.rs`, `main.rs`, `mem_cache.rs`, `apps.rs`, `velox-dsp/src/shm.rs`, `state.rs`, `install.sh`)*
+- Moved runtime commands, reload snapshots, telemetry, crash logs, app index caches, and `VeloxDspShm` shared memory out of world-writable `/tmp` into `0700` `O_NOFOLLOW` private directories enforcing `0600` modes and rejecting symlinks or weak permissions.
+- Enforced HTTPS-only trusted GitHub URLs, sanitized release filenames, mandatory SHA-256 verification, tar path-traversal/symlink/hardlink rejection, and refusal of source-tarball auto-builds.
+- Switched `nmcli` Wi-Fi password provisioning from CLI arguments to ephemeral `0600` `O_NOFOLLOW` files with strict SSID/password validation.
+- Preserved active lock state across VT/LightDM session switches (`lock_state_on_vt_activate`) and blocked unprivileged external IPC commands while locked (`external_cmd_allowed_while_locked`).
 
 ---
 
